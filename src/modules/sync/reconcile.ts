@@ -1,4 +1,4 @@
-import { Settings } from '../../settings/settings';
+import { syncGet } from './state';
 import { SyncMediaType, AniListSyncEntry } from './types';
 
 export const STATUS_MAP: Record<SyncMediaType, Record<string, string>> = {
@@ -22,9 +22,8 @@ export const STATUS_MAP: Record<SyncMediaType, Record<string, string>> = {
 
 export const PROGRESS_KEYS = ['num_watched_episodes', 'num_chapters_read', 'num_volumes_read'];
 
-export function convertScore(score100: any): number {
+export function convertScore(score100: any, mode: string = syncGet<string>('syncScoreRounding') || 'round'): number {
   if (!score100 || score100 <= 0) return 0;
-  const mode = Settings.get('syncScoreRounding');
   const fn = mode === 'ceil' ? Math.ceil : mode === 'floor' ? Math.floor : Math.round;
   return Math.max(1, Math.min(10, fn(Number(score100) / 10)));
 }
@@ -117,15 +116,6 @@ export function reconcile(type: SyncMediaType, entry: AniListSyncEntry, mal: any
 }
 
 export function fallbackPatch(type: SyncMediaType, patch: Record<string, any>, mal: any, tried: Set<string>): Record<string, any> | null {
-  if (!tried.has('dates')) {
-    tried.add('dates');
-    if ('start_date' in patch || 'finish_date' in patch) {
-      const out = { ...patch };
-      delete out.start_date;
-      delete out.finish_date;
-      if (Object.keys(out).length) return out;
-    }
-  }
   if (!tried.has('cap')) {
     tried.add('cap');
     const caps: Record<string, any> =
@@ -141,6 +131,15 @@ export function fallbackPatch(type: SyncMediaType, patch: Record<string, any>, m
       }
     }
     if (changed) return out;
+  }
+  if (!tried.has('dates')) {
+    tried.add('dates');
+    if ('start_date' in patch || 'finish_date' in patch) {
+      const out = { ...patch };
+      delete out.start_date;
+      delete out.finish_date;
+      if (Object.keys(out).length) return out;
+    }
   }
   return null;
 }

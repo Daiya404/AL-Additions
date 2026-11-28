@@ -1,6 +1,11 @@
-import { store, logDebug } from '../utils/helpers';
+import { createCoreLogger, store } from '../utils/helpers';
 import { ROWS, TYPES, PREFIX } from './settings';
 import { promptPasswordModal } from './passwordModal';
+import { getAccountSecretKeys } from '../core/accounts';
+import { CoreHooks } from '../core/bus';
+import { ANILIST_SESSION_KEYS } from '../types';
+
+const settingsLog = createCoreLogger('settings');
 
 export const BACKUP_VERSION = 1;
 export const BACKUP_FILENAME = 'al-additions.settings';
@@ -10,20 +15,6 @@ export const MAGIC_ENCRYPTED = new Uint8Array([0x41, 0x4c, 0x41, 0x45]); // 'ALA
 export const FORMAT_VERSION = 1;
 export const SALT_LENGTH = 16;
 export const IV_LENGTH = 12;
-
-export const SENSITIVE_KEYS = [
-  'mal_code_verifier',
-  'mal_token',
-  'mal_refresh_token',
-  'mal_expires_at'
-] as const;
-
-export const SESSION_CACHE_KEYS = [
-  'al_token',
-  'al_username',
-  'al_user_id',
-  'al_score_format'
-] as const;
 
 export interface CryptoEnvelope {
   salt: string;
@@ -46,6 +37,66 @@ export interface ImportResult {
 }
 
 const PBKDF2_ITERATIONS = 100_000;
+
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateBackupPayloadEnvelope(payload: unknown): asserts payload is Record<string, any> {
+  if (!isPlainObject(payload)) {
+    throw new Error('Invalid backup file: root must be an object.');
+  }
+
+  if (typeof payload.version === 'number' && payload.version !== 1) {
+    throw new Error(
+      `Unsupported backup version: ${payload.version}. This version of AL Additions only supports version 1.`
+    );
+  }
+}
+
+function extractBackupPayloadData(payload: unknown): Record<string, any> {
+  validateBackupPayloadEnvelope(payload);
+
+  if (hasOwn(payload, 'version') || hasOwn(payload, 'data')) {
+    if (!isPlainObject(payload.data)) {
+      throw new Error('Backup data is invalid or empty.');
+    }
+    return payload.data;
+  }
+
+  return payload;
+}
+
+function isValidSecretValue(key: string, value: unknown): boolean {
+  if (key.endsWith('_at')) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  }
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function collectBackupData(includeSecrets: boolean, overrides?: Record<string, any>): Record<string, any> {
+  const data: Record<string, any> = {};
+
+  for (const r of Object.values(ROWS)) {
+    const rawVal = overrides && hasOwn(overrides, r.key) ? overrides[r.key] : store.get(PREFIX + r.key, r.def);
+    data[r.key] = rawVal;
+  }
+
+  if (includeSecrets) {
+    for (const key of getAccountSecretKeys()) {
+      const val = store.get(key, undefined);
+      if (val !== undefined && val !== null) {
+        data[key] = val;
+      }
+    }
+  }
+
+  return data;
+}
 
 function matchesMagic(bytes: Uint8Array, magic: Uint8Array): boolean {
   if (bytes.length < magic.length) return false;
@@ -161,22 +212,11 @@ export async function createBackup(
   if (includeSecrets && !(password && password.trim().length > 0)) {
     throw new Error('A password is required to export credentials.');
   }
-
-  const data: Record<string, any> = {};
-
-  for (const r of Object.values(ROWS)) {
-    const rawVal = overrides && r.key in overrides ? overrides[r.key] : store.get(PREFIX + r.key, r.def);
-    data[r.key] = rawVal;
+  if (typeof password === 'string' && password.length > 0 && !password.trim()) {
+    throw new Error('Password cannot contain only whitespace.');
   }
 
-  if (includeSecrets) {
-    for (const key of SENSITIVE_KEYS) {
-      const val = store.get(key, undefined);
-      if (val !== undefined && val !== null) {
-        data[key] = val;
-      }
-    }
-  }
+  const data = collectBackupData(includeSecrets, overrides);
 
   const exportedAt = Date.now();
   const plainPayload = {
@@ -206,7 +246,7 @@ export async function createBackup(
     out.set(iv, 5 + SALT_LENGTH);
     out.set(ciphertext, 5 + SALT_LENGTH + IV_LENGTH);
 
-    logDebug('[CORE]', `Created encrypted backup (${out.length} bytes, compressed from ${jsonBytes.length} bytes)`);
+    settingsLog.debug(`Created encrypted backup (${out.length} bytes, compressed from ${jsonBytes.length} bytes)`);
     return out;
   } else {
     const out = new Uint8Array(5 + compressedBytes.length);
@@ -214,25 +254,13 @@ export async function createBackup(
     out[4] = FORMAT_VERSION;
     out.set(compressedBytes, 5);
 
-    logDebug('[CORE]', `Created plain backup (${out.length} bytes, compressed from ${jsonBytes.length} bytes)`);
+    settingsLog.debug(`Created plain backup (${out.length} bytes, compressed from ${jsonBytes.length} bytes)`);
     return out;
   }
 }
 
 export function createRawBackup(overrides?: Record<string, any>): string {
-  const data: Record<string, any> = {};
-
-  for (const r of Object.values(ROWS)) {
-    const rawVal = overrides && r.key in overrides ? overrides[r.key] : store.get(PREFIX + r.key, r.def);
-    data[r.key] = rawVal;
-  }
-
-  for (const key of SENSITIVE_KEYS) {
-    const val = store.get(key, undefined);
-    if (val !== undefined && val !== null) {
-      data[key] = val;
-    }
-  }
+  const data = collectBackupData(true, overrides);
 
   const exportedAt = Date.now();
   const plainPayload = {
@@ -264,27 +292,59 @@ export function applyVersion1Settings(data: Record<string, any>): ImportResult {
   let applied = 0;
   let secretsApplied = 0;
 
-  for (const k of SESSION_CACHE_KEYS) {
-    store.del(k);
-  }
+  CoreHooks.setSessionClearing(true);
+  try {
+    // @migration(from: "v0.9.0", kind: "cleanup", sunset: "keep-long")
+    for (const k of ANILIST_SESSION_KEYS) {
+      store.del(k);
+    }
 
-  for (const [key, rawValue] of Object.entries(data)) {
-    if ((SESSION_CACHE_KEYS as readonly string[]).includes(key)) continue;
-    if ((SENSITIVE_KEYS as readonly string[]).includes(key)) {
-      if (rawValue !== undefined && rawValue !== null) {
-        store.set(key, rawValue);
-        secretsApplied++;
+    const secretKeys = new Set(getAccountSecretKeys());
+    for (const [key, rawValue] of Object.entries(data)) {
+      if ((ANILIST_SESSION_KEYS as readonly string[]).includes(key)) continue;
+      if (secretKeys.has(key)) {
+        if (isValidSecretValue(key, rawValue)) {
+          store.set(key, rawValue);
+          secretsApplied++;
+        }
+        continue;
       }
-      continue;
+
+      const settingKey = key.startsWith(PREFIX) ? key.slice(PREFIX.length) : key;
+      const r = hasOwn(ROWS, settingKey) ? ROWS[settingKey] : undefined;
+      if (r) {
+        const normalized = TYPES[r.type].normalize(rawValue, r);
+        store.set(PREFIX + settingKey, normalized);
+        applied++;
+      }
     }
 
-    const settingKey = key.startsWith(PREFIX) ? key.slice(PREFIX.length) : key;
-    const r = ROWS[settingKey];
-    if (r) {
-      const normalized = TYPES[r.type].normalize(rawValue, r);
-      store.set(PREFIX + settingKey, normalized);
-      applied++;
+    // @migration(from: "v0.8.0", kind: "import", sunset: "keep-long")
+    const hasExplicitOverridesFlag =
+      hasOwn(data, 'manualOverridesEnabled') || hasOwn(data, `${PREFIX}manualOverridesEnabled`);
+    const rawOverrides =
+      (hasOwn(data, 'syncManualOverrides') ? data.syncManualOverrides : undefined) ??
+      (hasOwn(data, `${PREFIX}syncManualOverrides`) ? data[`${PREFIX}syncManualOverrides`] : undefined);
+    if (
+      !hasExplicitOverridesFlag &&
+      rawOverrides !== undefined &&
+      hasOwn(ROWS, 'syncManualOverrides') &&
+      hasOwn(ROWS, 'manualOverridesEnabled')
+    ) {
+      const overridesRow = ROWS.syncManualOverrides;
+      const normalizedOverrides = TYPES[overridesRow.type].normalize(rawOverrides, overridesRow);
+      if (
+        normalizedOverrides &&
+        typeof normalizedOverrides === 'object' &&
+        !Array.isArray(normalizedOverrides) &&
+        Object.keys(normalizedOverrides).length > 0
+      ) {
+        store.set(`${PREFIX}manualOverridesEnabled`, true);
+        applied++;
+      }
     }
+  } finally {
+    CoreHooks.setSessionClearing(false);
   }
 
   if (applied === 0 && secretsApplied === 0) {
@@ -296,6 +356,7 @@ export function applyVersion1Settings(data: Record<string, any>): ImportResult {
 
 export type PasswordPromptFn = (hint?: string) => Promise<string | null>;
 
+// @migration(from: "v0.8.0", kind: "import", sunset: "keep-long")
 async function handleLegacyJsonBackup(jsonText: string, promptPassword: PasswordPromptFn): Promise<ImportResult> {
   let payload: any;
   try {
@@ -304,13 +365,7 @@ async function handleLegacyJsonBackup(jsonText: string, promptPassword: Password
     throw new Error('Invalid backup file: corrupted JSON content.');
   }
 
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Invalid backup file: root must be an object.');
-  }
-
-  if (typeof payload.version === 'number' && payload.version !== 1) {
-    throw new Error(`Unsupported backup version: ${payload.version}. This version of AL Additions only supports version 1.`);
-  }
+  validateBackupPayloadEnvelope(payload);
 
   if (payload.encrypted === true) {
     if (
@@ -348,8 +403,7 @@ async function handleLegacyJsonBackup(jsonText: string, promptPassword: Password
     return applyVersion1Settings(data);
   }
 
-  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-  return applyVersion1Settings(data);
+  return applyVersion1Settings(extractBackupPayloadData(payload));
 }
 
 export async function importBackup(
@@ -426,9 +480,8 @@ export async function importBackup(
       throw new Error('Decrypted content is not valid JSON.');
     }
 
-    logDebug('[CORE]', 'Imported encrypted binary backup successfully.');
-    const data = payload && typeof payload === 'object' && payload.data ? payload.data : payload;
-    return applyVersion1Settings(data);
+    settingsLog.debug('Imported encrypted binary backup successfully.');
+    return applyVersion1Settings(extractBackupPayloadData(payload));
   }
 
   if (matchesMagic(bytes, MAGIC_PLAIN)) {
@@ -454,11 +507,11 @@ export async function importBackup(
       throw new Error('Corrupted backup file: invalid JSON content.');
     }
 
-    logDebug('[CORE]', 'Imported plain binary backup successfully.');
-    const data = payload && typeof payload === 'object' && payload.data ? payload.data : payload;
-    return applyVersion1Settings(data);
+    settingsLog.debug('Imported plain binary backup successfully.');
+    return applyVersion1Settings(extractBackupPayloadData(payload));
   }
 
+  // @migration(from: "v0.8.0", kind: "import", sunset: "keep-long")
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
     let jsonText: string;
     try {
@@ -466,18 +519,19 @@ export async function importBackup(
     } catch {
       throw new Error('Corrupted or invalid GZIP backup file.');
     }
-    logDebug('[CORE]', 'Imported legacy GZIP backup.');
+    settingsLog.debug('Imported legacy GZIP backup.');
     return handleLegacyJsonBackup(jsonText, promptPassword);
   }
 
+  // @migration(from: "v0.8.0", kind: "import", sunset: "keep-long")
   let jsonText: string;
   try {
-    jsonText = new TextDecoder().decode(bytes);
+    jsonText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
     throw new Error('Failed to decode backup file as UTF-8 text.');
   }
 
-  logDebug('[CORE]', 'Imported legacy JSON/text backup.');
+  settingsLog.debug('Imported legacy JSON/text backup.');
   return handleLegacyJsonBackup(jsonText, promptPassword);
 }
 

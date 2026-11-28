@@ -1,17 +1,21 @@
 import {
   win,
+  coreHooks,
+  coreStorage,
+  fastLoadLog,
   store,
   inflight,
   bytes,
   epoch,
+  pausedUntil,
   freshFloor,
   setBytes,
   setPausedUntil,
-  clearGlobalCache,
-  getViewerFromWindow
+  clearGlobalCache
 } from './state';
 import { CFG, stats, attempt } from './config';
 import {
+  getTaxonomyKind,
   isMediaListQuery,
   isTaxonomyQuery,
   isViewerQuery,
@@ -19,17 +23,19 @@ import {
   isVolatile,
   noStore,
   normalizeVariables,
-  normalizeGqlQuery,
+  hashGqlQuery,
   stableStringify,
-  parseBody
+  parseBody,
+  buildQueryCacheKey,
+  isRpcBlocked
 } from './helpers';
 import { extractUsersFromRpcResult } from './worker';
 import { rememberQuery } from './routes';
-import { logDebug, store as gmStore } from '../../utils/helpers';
 
 export const isGraphQL = (u: any): boolean => {
   try {
-    const url = new URL(u, win.location.href);
+    const raw = u && typeof u === 'object' && typeof u.href === 'string' ? u.href : u;
+    const url = new URL(raw, win.location.href);
     return (
       url.origin === 'https://graphql.anilist.co' ||
       (url.origin === win.location.origin && url.pathname.replace(/\/$/, '') === '/graphql')
@@ -51,7 +57,9 @@ function toResponse(snap: any, live?: Response) {
       if (RATE_HEADERS.test(k)) headers.set(k, v);
     }
   }
-  return new ResponseCtor(snap.buf, { status: snap.status || 200, statusText: snap.statusText || 'OK', headers });
+  const status = snap.status || 200;
+  const body = status === 204 || status === 304 ? null : snap.buf;
+  return new ResponseCtor(body, { status, statusText: snap.statusText || 'OK', headers });
 }
 
 function abortable(promise: Promise<any>, signal?: AbortSignal | null) {
@@ -102,37 +110,30 @@ function put(key: string, snap: any) {
 }
 
 const decoder = new TextDecoder();
-const ERROR_SCAN_BYTES = 2048;
-function hasGraphQLErrors(buf: ArrayBuffer) {
+function hasGraphQLErrors(buf: ArrayBuffer): boolean {
   try {
-    const view = new Uint8Array(buf);
-    const head = decoder.decode(view.subarray(0, ERROR_SCAN_BYTES));
-    return /^\s*\{\s*"errors"\s*:/.test(head);
+    const json = JSON.parse(decoder.decode(buf));
+    if (!json || typeof json !== 'object') return true;
+    return Array.isArray(json.errors) && json.errors.length > 0;
   } catch {
-    return false;
+    return true;
   }
 }
 
 export function makeKey(d: any, parsed: any): string {
-  if (isMediaListQuery(parsed)) {
-    const { type = 'ANIME', userId, userName, ...rest } = normalizeVariables(parsed?.variables);
-    const who = userId || (userName ? String(userName).toLowerCase() : getViewerFromWindow().id || 'me');
-    return `gql:MediaListCollection:${String(type).toUpperCase()}:${who}:${stableStringify(rest)}`;
-  }
-  if (isTaxonomyQuery(parsed)) {
-    return 'gql:Taxonomy';
-  }
-  if (isViewerQuery(parsed)) {
-    return 'gql:Viewer';
-  }
-  const normQuery = normalizeGqlQuery(parsed?.query || '');
-  const normVars = stableStringify(normalizeVariables(parsed?.variables));
-  const auth = d.headers?.get?.('authorization') ? 'a' : '';
-  return `${d.url}\u0001${auth}\u0001${normQuery}\u0001${normVars}`;
+  const authHeader = String(d.headers?.get?.('authorization') || '');
+  return buildQueryCacheKey('gql', d.url, parsed?.query || '', parsed?.variables, authHeader);
 }
 
-const TAXONOMY_STORAGE_KEY = 'alfl:taxonomy:v1';
 const TAXONOMY_TTL = 24 * 3600 * 1000;
+
+function getTaxonomyStorageKey(parsed: any): string | null {
+  const taxKind = getTaxonomyKind(parsed);
+  if (!taxKind) return null;
+  const normVars = stableStringify(normalizeVariables(parsed?.variables));
+  if (normVars !== '{}') return null;
+  return `taxonomy:v2:${taxKind}:${hashGqlQuery(parsed?.query || '')}`;
+}
 
 function getQueryTtl(parsed: any): number {
   if (isTaxonomyQuery(parsed)) return TAXONOMY_TTL;
@@ -141,7 +142,7 @@ function getQueryTtl(parsed: any): number {
   return CFG.gqlTtl;
 }
 
-function loadStoredTaxonomy(): {
+function loadStoredTaxonomy(storageKey: string): {
   time: number;
   text: string;
   status: number;
@@ -149,27 +150,24 @@ function loadStoredTaxonomy(): {
   headers: [string, string][];
 } | null {
   try {
-    const raw = win.localStorage?.getItem(TAXONOMY_STORAGE_KEY);
+    const raw = coreStorage?.get<any>(storageKey, null);
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (parsed && typeof parsed.time === 'number' && typeof parsed.text === 'string') return parsed;
   } catch {}
   return null;
 }
 
-function persistStoredTaxonomy(snap: any) {
+function persistStoredTaxonomy(storageKey: string, snap: any) {
   attempt(() => {
     const text = decoder.decode(snap.buf);
-    win.localStorage?.setItem(
-      TAXONOMY_STORAGE_KEY,
-      JSON.stringify({
-        time: Date.now(),
-        text,
-        status: snap.status,
-        statusText: snap.statusText,
-        headers: snap.headers
-      })
-    );
+    coreStorage?.set(storageKey, {
+      time: Date.now(),
+      text,
+      status: snap.status,
+      statusText: snap.statusText,
+      headers: snap.headers
+    });
   });
 }
 
@@ -178,12 +176,21 @@ const note429 = (res: Response) => {
 };
 
 export async function classify(input: any, init?: RequestInit) {
-  const RequestCtor = win.Request || Request;
-  const isRequest = input instanceof RequestCtor;
-  const method = String(init?.method || (isRequest ? input.method : 'GET')).toUpperCase();
+  const isRequest =
+    Boolean(input && typeof input === 'object') &&
+    ((typeof win.Request === 'function' && input instanceof win.Request) ||
+      (typeof Request === 'function' && input instanceof Request));
+  const method = String(init?.method || (typeof input?.method === 'string' ? input.method : 'GET')).toUpperCase();
   if (method !== 'POST') return null;
 
-  const rawUrl = isRequest ? input.url : input instanceof URL ? input.href : String(input);
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : typeof input?.url === 'string'
+      ? input.url
+      : typeof input?.href === 'string'
+      ? input.href
+      : String(input);
   if (!isGraphQL(rawUrl)) return null;
 
   let resolvedUrl = rawUrl;
@@ -194,7 +201,7 @@ export async function classify(input: any, init?: RequestInit) {
   let body: string | null = null;
   if (typeof init?.body === 'string') {
     body = init.body;
-  } else if (isRequest) {
+  } else if (isRequest && !input.bodyUsed && typeof input.clone === 'function') {
     try {
       body = await input.clone().text();
     } catch {}
@@ -216,25 +223,28 @@ export async function classify(input: any, init?: RequestInit) {
   };
 
   const authHeader = desc.headers.get('authorization');
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (token) {
-      gmStore.set('al_token_auth', authHeader);
-    }
+  if (authHeader && /^Bearer\s+/i.test(authHeader) && !coreHooks?.isSessionClearing()) {
+    coreHooks?.setAuthHeader(authHeader);
   }
   const mediaList = isMediaListQuery(parsed);
   const bypass = noStore(desc) || (!mediaList && isVolatile(parsed));
   return { desc, parsed, mutation: isMutation(parsed), bypass };
 }
 
-export function cachedFetch(nativeFetch: any, job: any, input: any, init?: RequestInit, replay = false) {
+export function cachedFetch(
+  nativeFetch: any,
+  job: any,
+  input: any,
+  init?: RequestInit,
+  alflMode?: string | boolean
+) {
   const { desc, parsed } = job;
   if (init?.signal?.aborted) return nativeFetch(input, init);
-  if (!replay) attempt(() => rememberQuery(desc, parsed));
+  const skipLearn = alflMode === true || alflMode === 'replay' || alflMode === 'internal';
+  if (!skipLearn) attempt(() => rememberQuery(desc, parsed));
 
-  const blocker = (win as any).__ALFL_RPC_BLOCK__;
-  if (typeof blocker === 'function' && blocker(parsed?.query, parsed?.variables)) {
-    logDebug('[FASTLOAD] Blocked GQL fetch via __ALFL_RPC_BLOCK__:', JSON.stringify(parsed?.variables));
+  if (isRpcBlocked(parsed?.query, parsed?.variables)) {
+    fastLoadLog?.debug('Blocked GQL fetch:', JSON.stringify(parsed?.variables));
     const dummy = {
       data: {
         Page: {
@@ -263,12 +273,13 @@ export function cachedFetch(nativeFetch: any, job: any, input: any, init?: Reque
   const now = Date.now();
 
   const cached = store.get(key);
+  const taxStorageKey = getTaxonomyStorageKey(parsed);
 
-  if (isTaxonomyQuery(parsed)) {
-    const storedTax = loadStoredTaxonomy();
+  if (taxStorageKey) {
+    const storedTax = loadStoredTaxonomy(taxStorageKey);
     if (storedTax && now - storedTax.time < TAXONOMY_TTL) {
       stats.cacheHits++;
-      logDebug('[FASTLOAD] Cache HIT (24h localStorage): GenreCollection & MediaTagCollection');
+      fastLoadLog?.debug('Cache HIT (24h storage):', getTaxonomyKind(parsed));
       const HeadersCtor = win.Headers || Headers;
       const ResponseCtor = win.Response || Response;
       return Promise.resolve(
@@ -283,25 +294,43 @@ export function cachedFetch(nativeFetch: any, job: any, input: any, init?: Reque
 
   if (cached && cached.time >= freshFloor && now - cached.time < ttl) {
     stats.cacheHits++;
-    logDebug(
-      '[FASTLOAD] Cache HIT (RAM):',
+    fastLoadLog?.debug(
+      'Cache HIT (RAM):',
       isMediaListQuery(parsed) ? 'MediaListCollection' : 'GraphQL query',
       `${Math.round((now - cached.time) / 1000)}s old`
     );
     return Promise.resolve(toResponse(cached.snap));
   }
 
-  const flying = inflight.get(key);
+  type SnapshotResult = { snap: any; cacheable: boolean };
+  const flying = inflight.get(key) as Promise<SnapshotResult | null> | undefined;
   if (flying) {
     stats.deduped++;
-    logDebug(
-      '[FASTLOAD] Attached to in-flight request:',
+    fastLoadLog?.debug(
+      'Attached to in-flight request:',
       isMediaListQuery(parsed) ? 'MediaListCollection' : 'GraphQL query'
     );
     return abortable(
       flying.then(
-        (snap) => toResponse(snap),
-        () => nativeFetch(input, init)
+        (result) => {
+          if (result) return toResponse(result.snap);
+          if (init?.signal?.aborted) {
+            throw (init.signal as any).reason ?? new DOMException('The operation was aborted.', 'AbortError');
+          }
+          if (Date.now() < pausedUntil) {
+            throw new Error('FastLoad paused due to rate limit');
+          }
+          return nativeFetch(input, init);
+        },
+        (err: any) => {
+          if (init?.signal?.aborted) {
+            throw (init.signal as any).reason ?? new DOMException('The operation was aborted.', 'AbortError');
+          }
+          if (Date.now() < pausedUntil) {
+            throw err;
+          }
+          return nativeFetch(input, init);
+        }
       ),
       init?.signal
     );
@@ -310,46 +339,59 @@ export function cachedFetch(nativeFetch: any, job: any, input: any, init?: Reque
   const myEpoch = epoch;
   const stale = cached && now - cached.time < CFG.gqlStaleTtl ? cached.snap : null;
   const opName = parsed.operationName || (isMediaListQuery(parsed) ? 'MediaListCollection' : 'query');
-  logDebug('[FASTLOAD] Cache MISS (network fetch):', opName, 'key:', key);
-  const original = nativeFetch(input, init);
+  fastLoadLog?.debug(
+    alflMode === 'replay' ? 'Cache MISS (prefetch fetch):' : 'Cache MISS (network fetch):',
+    opName,
+    'key:',
+    key
+  );
+  const original = trackedNativeFetch(nativeFetch, job, input, init);
 
-  const snapshot = original.then(async (res: Response) => {
+  const snapshot: Promise<SnapshotResult | null> = original.then(async (res: Response) => {
     note429(res);
-    if (res.status !== 200) {
-      logDebug('[FASTLOAD] Response not 200:', res.status, opName);
-      throw new Error('not cacheable');
+    if (res.bodyUsed || typeof res.clone !== 'function') {
+      fastLoadLog?.debug('Response not cacheable:', res.status, opName);
+      return null;
     }
     const copy = res.clone();
     const buf = await copy.arrayBuffer();
-    if (hasGraphQLErrors(buf)) {
-      logDebug('[FASTLOAD] Response had GraphQL errors:', opName);
-      throw new Error('graphql errors');
+    const hasErrors = res.status === 200 ? hasGraphQLErrors(buf) : false;
+    const cacheable = res.status === 200 && !hasErrors;
+    if (!cacheable) {
+      fastLoadLog?.debug(
+        res.status !== 200 ? 'Response not cacheable:' : 'Response had GraphQL errors:',
+        res.status,
+        opName
+      );
     }
-    return {
+    const snap = {
       buf,
       status: res.status,
       statusText: res.statusText,
       headers: [...(res.headers as any).entries()].filter(
-        ([k]: [string]) => !SKIP_HEADERS.test(k) && !RATE_HEADERS.test(k)
+        ([k]: [string]) => !SKIP_HEADERS.test(k) && (!cacheable || !RATE_HEADERS.test(k))
       )
     };
+    return { snap, cacheable };
   });
 
   inflight.set(key, snapshot);
   snapshot.then(
-    (snap: any) => {
+    (result) => {
       if (inflight.get(key) === snapshot) inflight.delete(key);
+      if (!result || !result.cacheable) return;
+      const { snap } = result;
       if (epoch === myEpoch) {
         put(key, snap);
-        logDebug('[FASTLOAD] Cached in RAM:', opName, `${Math.round(snap.buf.byteLength / 1024)} KB`);
+        fastLoadLog?.debug('Cached in RAM:', opName, `${Math.round(snap.buf.byteLength / 1024)} KB`);
       }
       attempt(() => {
         if (isViewerQuery(parsed)) {
           extractUsersFromRpcResult(JSON.parse(decoder.decode(snap.buf))?.data);
         }
       });
-      if (isTaxonomyQuery(parsed) && snap.status === 200) {
-        persistStoredTaxonomy(snap);
+      if (taxStorageKey && snap.status === 200) {
+        persistStoredTaxonomy(taxStorageKey, snap);
       }
     },
     () => {
@@ -375,10 +417,61 @@ export function cachedFetch(nativeFetch: any, job: any, input: any, init?: Reque
   );
 }
 
-export function installGraphQLLayer(yielded: () => boolean) {
+function trackedNativeFetch(nativeFetch: any, job: any, input: any, init?: RequestInit): Promise<Response> {
+  const subscribeActive = coreHooks?.hasGqlFetchSubscribers();
+  const { desc, parsed } = job;
+  const query = String(parsed?.query || '');
+  const variables = parsed?.variables && typeof parsed.variables === 'object' ? parsed.variables : {};
+  const operationName = typeof parsed?.operationName === 'string' ? parsed.operationName : undefined;
+  const url = String(desc?.url || '');
+
+  if (subscribeActive && query) {
+    coreHooks!.emitGqlFetch({
+      phase: 'request',
+      url,
+      query,
+      variables,
+      operationName
+    });
+  }
+
+  const p: Promise<Response> = nativeFetch(input, init);
+
+  if (subscribeActive && query) {
+    p.then(
+      async (res: Response) => {
+        let data: any = undefined;
+        let errors: readonly { message?: string; [key: string]: any }[] | undefined = undefined;
+        if (res && !res.bodyUsed && typeof res.clone === 'function') {
+          try {
+            const json = await res.clone().json();
+            data = json?.data;
+            errors = Array.isArray(json?.errors) ? json.errors : undefined;
+          } catch {}
+        }
+        coreHooks?.emitGqlFetch({
+          phase: 'response',
+          url,
+          query,
+          variables,
+          operationName,
+          status: res.status,
+          ok: res.ok,
+          data,
+          errors
+        });
+      },
+      () => {}
+    );
+  }
+
+  return p;
+}
+
+export function installGraphQLLayer(yielded: () => boolean): () => void {
   const nativeFetch = win.fetch.bind(win);
 
-  win.fetch = async function fetch(input: any, init?: RequestInit) {
+  const wrappedFetch = async function fetch(input: any, init?: RequestInit) {
     if (yielded()) return nativeFetch(input, init);
     let job = null;
     try {
@@ -391,7 +484,7 @@ export function installGraphQLLayer(yielded: () => boolean) {
 
     if (job.mutation) {
       clearGlobalCache();
-      const p = nativeFetch(input, init);
+      const p = trackedNativeFetch(nativeFetch, job, input, init);
       p.then(
         (res: Response) => {
           note429(res);
@@ -402,10 +495,17 @@ export function installGraphQLLayer(yielded: () => boolean) {
       return p;
     }
     if (job.bypass) {
-      const p = nativeFetch(input, init);
+      const p = trackedNativeFetch(nativeFetch, job, input, init);
       p.then(note429, () => {});
       return p;
     }
-    return cachedFetch(nativeFetch, job, input, init, (init as any)?.__alfl === 'replay');
+    return cachedFetch(nativeFetch, job, input, init, (init as any)?.__alfl);
+  };
+
+  win.fetch = wrappedFetch;
+  return () => {
+    if (win.fetch === wrappedFetch) {
+      win.fetch = nativeFetch;
+    }
   };
 }

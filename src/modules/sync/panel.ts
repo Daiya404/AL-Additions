@@ -1,25 +1,35 @@
-import { Settings } from '../../settings/settings';
-import { AniList } from '../../api/anilist';
 import {
   malLimiter,
   log,
   lastNotice,
   logLines,
-  malConnect,
-  exchangeMalCode
+  exchangeMalCode,
+  setMalUiSink
 } from '../../api/mal';
-import { store, tryOr, esc, debounce } from '../../utils/helpers';
-import { addStyle, icon } from '../../utils/dom';
-import { Core } from '../../core/observer';
-import { progress, syncStatus, onProgressChange, onStateChange } from './state';
-import { startManualSync, fullResync, currentListType, maybeAutoSync, LIST_PATH_RE } from './engine';
+import { tryOr, esc } from '../../utils/helpers';
+import { icon } from '../../utils/dom';
+import type { CleanupFn, FeatureContext, MountHandle } from '../../types';
+import { progress, syncStatus, syncStore, onProgressChange, onStateChange } from './state';
+import {
+  startManualSync,
+  fullResync,
+  currentListType,
+  maybeAutoSync,
+  setSyncConfirm,
+  LIST_PATH_RE
+} from './engine';
 
-addStyle(
-  'almal-style',
-  `
-  #almal-panel{box-sizing:border-box;width:100%;margin-top:12px;padding:12px;border-radius:4px;background:rgb(var(--color-foreground));color:rgb(var(--color-text));font-size:13px;line-height:1.45}
-  #almal-panel *{box-sizing:border-box}
-  #almal-panel :focus-visible{outline:2px solid rgb(var(--color-blue));outline-offset:2px}
+type PanelElement = HTMLElement & { _limitCancel?: CleanupFn | null };
+
+let panelCtx: FeatureContext<true, 'mal'> | null = null;
+let activeMount: MountHandle<PanelElement> | null = null;
+let routeOwner: string | null = null;
+let pendingConfirm = false;
+
+const buildPanelCss = (sel: string): string => `
+  ${sel}{box-sizing:border-box;width:100%;margin-top:12px;padding:12px;border-radius:4px;background:rgb(var(--color-foreground));color:rgb(var(--color-text));font-size:13px;line-height:1.45}
+  ${sel} *{box-sizing:border-box}
+  ${sel} :focus-visible{outline:2px solid rgb(var(--color-blue));outline-offset:2px}
   .almal-head{display:flex;justify-content:center;margin-bottom:12px}
   .almal-flow{display:flex;align-items:center;gap:8px;min-width:0}
   .almal-arrow{flex:0 0 auto;color:rgb(var(--color-text-lighter));transition:color .2s,opacity .2s}
@@ -84,24 +94,25 @@ addStyle(
     .almal-manual input{height:40px;font-size:16px}
     .almal-link{padding:8px 0}
   }
-  @media (prefers-reduced-motion:reduce){.almal-arrow-line,#almal-progress-fill.indeterminate{animation:none}}`
-);
+  @media (prefers-reduced-motion:reduce){.almal-arrow-line,#almal-progress-fill.indeterminate{animation:none}}`;
 
 const ui = { manual: false, showLogs: false };
-let progressTimer: ReturnType<typeof setTimeout> | 0 = 0;
+let progressTimer: CleanupFn | null = null;
 
-export function updateProgressUI(force = false): void {
+export function updateProgressUI(force = false, targetEl?: PanelElement | null): void {
+  if (!panelCtx || panelCtx.signal.aborted) return;
   if (!force) {
     if (!progressTimer)
-      progressTimer = setTimeout(() => {
-        progressTimer = 0;
+      progressTimer = panelCtx.timeout(() => {
+        progressTimer = null;
         updateProgressUI(true);
       }, 120);
     return;
   }
-  const fill = document.getElementById('almal-progress-fill');
-  const text = document.getElementById('almal-progress-text');
-  renderRateLimitWarning(document.getElementById('almal-panel'));
+  const panelEl = targetEl ?? activeMount?.el() ?? null;
+  renderRateLimitWarning(panelEl);
+  const fill = panelEl?.querySelector<HTMLElement>('#almal-progress-fill') ?? null;
+  const text = panelEl?.querySelector<HTMLElement>('#almal-progress-text') ?? null;
   if (!fill || !text) return;
   if (progress.phase === 'fetching') {
     fill.style.width = '100%';
@@ -114,15 +125,17 @@ export function updateProgressUI(force = false): void {
   }
 }
 
-export function renderRateLimitWarning(panelEl: HTMLElement | null): void {
-  if (!panelEl || !panelEl.isConnected) return;
+export function renderRateLimitWarning(panelEl: PanelElement | null): void {
+  if (!panelEl || !panelEl.isConnected || panelCtx?.signal.aborted) return;
   const now = Date.now();
   const limited = [
-    ['AniList', AniList.resumeAt()],
+    ['AniList', panelCtx?.api.resumeAt() ?? 0],
     ['MAL', malLimiter.resumeAt]
   ].filter(([, at]) => Number(at) > now);
   let warn = panelEl.querySelector<HTMLElement>('#almal-api-limit-warning');
   if (!limited.length) {
+    panelEl._limitCancel?.();
+    panelEl._limitCancel = null;
     warn?.remove();
     return;
   }
@@ -139,8 +152,12 @@ export function renderRateLimitWarning(panelEl: HTMLElement | null): void {
         `<b>${name} API limit reached.</b> Requests resume in <b>${Math.ceil((Number(at) - now) / 1000)}s</b>.`
     )
     .join('<br>');
-  clearTimeout((panelEl as any)._limitTimer);
-  (panelEl as any)._limitTimer = setTimeout(() => renderRateLimitWarning(panelEl), 1000);
+  panelEl._limitCancel?.();
+  panelEl._limitCancel =
+    panelCtx?.timeout(() => {
+      panelEl._limitCancel = null;
+      renderRateLimitWarning(panelEl);
+    }, 1000) ?? null;
 }
 
 const LOGOS = {
@@ -177,7 +194,7 @@ const timeEl = (sec: number): string =>
   `<time data-ts="${sec || 0}" title="${sec ? esc(new Date(sec * 1000).toLocaleString()) : ''}">${ago(sec)}</time>`;
 
 const refreshTimes = (): void =>
-  document.querySelectorAll<HTMLElement>('#almal-panel time[data-ts]').forEach((el) => {
+  activeMount?.el()?.querySelectorAll<HTMLElement>('time[data-ts]').forEach((el) => {
     el.textContent = ago(Number(el.dataset.ts));
   });
 
@@ -196,11 +213,10 @@ function connItem(connected: boolean): string {
   )}<span class="almal-conn-name"><span>MyAnimeList</span>${status}</span></div>${connect}${manual}</div>`;
 }
 
-export function renderPanel(): void {
-  const panelEl = document.getElementById('almal-panel');
-  if (!panelEl) return;
-  const alOk = AniList.hasAuth();
-  const malOk = !!store.get('mal_token', null);
+function renderPanelTo(panelEl: PanelElement): void {
+  if (!panelCtx || panelCtx.signal.aborted) return;
+  const alOk = panelCtx.api.hasAuth();
+  const malOk = panelCtx.accounts.isConnected('mal');
   const ready = alOk && malOk;
   const tone = syncStatus.syncing ? 'busy' : ready ? 'ok' : 'idle';
   const said = {
@@ -219,19 +235,19 @@ export function renderPanel(): void {
       ['ANIME', 'Anime sync'],
       ['MANGA', 'Manga sync']
     ])
-      .map(([type, label]) => `<div class="almal-meta-row">${label}: ${timeEl(store.get('last_run_' + type, 0))}</div>`)
+      .map(([type, label]) => `<div class="almal-meta-row">${label}: ${timeEl(syncStore.get('last_run_' + type, 0))}</div>`)
       .join('');
     html += `<div class="almal-actions">
         ${
           syncStatus.syncing
             ? `<button class="almal-btn almal-btn--icon almal-btn--danger" data-act="stop" ${ syncStatus.cancelled ? 'disabled' : '' } aria-label="${syncStatus.cancelled ? 'Stopping' : 'Stop sync'}" title="${ syncStatus.cancelled ? 'Stopping…' : 'Stop sync' }">${icon('stop', 16)}</button>`
-            : `<button class="almal-btn almal-btn--icon" data-act="resync" aria-label="Full resync" title="Full resync">${icon(
+            : `<button class="almal-btn almal-btn--icon" data-act="resync" ${pendingConfirm ? 'disabled' : ''} aria-label="Full resync" title="Full resync">${icon(
                 'resync',
                 16
               )}</button>`
         }
         <button class="almal-btn almal-btn--primary almal-btn--grow" data-act="sync" ${
-          syncStatus.syncing ? 'disabled' : ''
+          syncStatus.syncing || pendingConfirm ? 'disabled' : ''
         }><span>${syncStatus.syncing ? 'Syncing…' : 'Sync'}</span></button>
         <button class="almal-btn almal-btn--icon${ui.showLogs ? ' is-on' : ''}" data-act="logs" aria-label="Show logs" aria-pressed="${
       ui.showLogs
@@ -277,14 +293,23 @@ export function renderPanel(): void {
       c.textContent = img.dataset.fallback || '';
     })
   );
-  const logBox = document.getElementById('almal-log');
+  const logBox = panelEl.querySelector<HTMLElement>('#almal-log');
   if (logBox) logBox.textContent = logLines.join('\n') || 'No activity yet.';
-  if (syncStatus.syncing) updateProgressUI(true);
+  if (syncStatus.syncing) updateProgressUI(true, panelEl);
   renderRateLimitWarning(panelEl);
 }
 
+export function renderPanel(): void {
+  const panelEl = activeMount?.el() ?? null;
+  if (panelEl) renderPanelTo(panelEl);
+}
+
+const tryAutoSync = (signal?: AbortSignal): void => {
+  if (!pendingConfirm) maybeAutoSync(signal);
+};
+
 const ACTIONS: Record<string, () => void> = {
-  'mal-connect': malConnect,
+  'mal-connect': () => panelCtx?.accounts.connect('mal'),
   'manual-toggle': () => {
     ui.manual = !ui.manual;
     renderPanel();
@@ -292,16 +317,46 @@ const ACTIONS: Record<string, () => void> = {
   'mal-manual-save': async () => {
     const code = (document.getElementById('almal-mal-manual') as HTMLInputElement | null)?.value.trim();
     if (!code) return;
+    const ctxRef = panelCtx;
+    const btn = activeMount?.el()?.querySelector<HTMLButtonElement>('[data-act="mal-manual-save"]');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
     try {
       await exchangeMalCode(code);
       log('MAL connected (manual).');
+      if (panelCtx !== ctxRef || ctxRef?.signal.aborted) return;
       renderPanel();
-      maybeAutoSync();
+      tryAutoSync(ctxRef?.signal);
     } catch (e: any) {
-      log('MAL token exchange failed: ' + e.message);
+      log('MAL token exchange failed: ' + (e?.message || e), 'error');
+    } finally {
+      if (panelCtx === ctxRef && !ctxRef?.signal.aborted && btn?.isConnected) btn.disabled = false;
     }
   },
-  sync: startManualSync,
+  sync: async () => {
+    const ctxRef = panelCtx;
+    if (!ctxRef || ctxRef.signal.aborted || pendingConfirm) return;
+    pendingConfirm = true;
+    const panelEl = activeMount?.el();
+    const syncBtn = panelEl?.querySelector<HTMLButtonElement>('[data-act="sync"]');
+    const resyncBtn = panelEl?.querySelector<HTMLButtonElement>('[data-act="resync"]');
+    if (syncBtn) syncBtn.disabled = true;
+    if (resyncBtn) resyncBtn.disabled = true;
+    try {
+      await startManualSync(ctxRef.signal);
+    } finally {
+      if (panelCtx === ctxRef) {
+        pendingConfirm = false;
+        if (!ctxRef.signal.aborted && !syncStatus.syncing) {
+          const curPanel = activeMount?.el();
+          const curSync = curPanel?.querySelector<HTMLButtonElement>('[data-act="sync"]');
+          const curResync = curPanel?.querySelector<HTMLButtonElement>('[data-act="resync"]');
+          if (curSync) curSync.disabled = false;
+          if (curResync) curResync.disabled = false;
+        }
+      }
+    }
+  },
   stop: () => {
     if (syncStatus.syncing && !syncStatus.cancelled) {
       syncStatus.cancelled = true;
@@ -309,8 +364,37 @@ const ACTIONS: Record<string, () => void> = {
       renderPanel();
     }
   },
-  resync: () => {
-    if (confirm('This will re-check your entire AniList library against MAL. Continue?')) fullResync();
+  resync: async () => {
+    const ctxRef = panelCtx;
+    if (!ctxRef || ctxRef.signal.aborted || pendingConfirm) return;
+    pendingConfirm = true;
+    const panelEl = activeMount?.el();
+    const resyncBtn = panelEl?.querySelector<HTMLButtonElement>('[data-act="resync"]');
+    const syncBtn = panelEl?.querySelector<HTMLButtonElement>('[data-act="sync"]');
+    if (resyncBtn) resyncBtn.disabled = true;
+    if (syncBtn) syncBtn.disabled = true;
+    try {
+      const confirmed = await ctxRef.confirm({
+        id: 'full-resync-confirm',
+        title: 'Full Resync',
+        message: 'This will re-check your entire AniList library against MAL. Continue?',
+        confirmText: 'Continue',
+        cancelText: 'Cancel'
+      });
+      if (panelCtx !== ctxRef || ctxRef.signal.aborted || !confirmed) return;
+      await fullResync(ctxRef.signal);
+    } finally {
+      if (panelCtx === ctxRef) {
+        pendingConfirm = false;
+        if (!ctxRef.signal.aborted && !syncStatus.syncing) {
+          const curPanel = activeMount?.el();
+          const curResync = curPanel?.querySelector<HTMLButtonElement>('[data-act="resync"]');
+          const curSync = curPanel?.querySelector<HTMLButtonElement>('[data-act="sync"]');
+          if (curResync) curResync.disabled = false;
+          if (curSync) curSync.disabled = false;
+        }
+      }
+    }
   },
   logs: () => {
     ui.showLogs = !ui.showLogs;
@@ -318,66 +402,58 @@ const ACTIONS: Record<string, () => void> = {
   }
 };
 
+let selfLookup = false;
+
+function decodeOwner(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function findPanelAnchor(): HTMLElement | null {
-  const shuffle = document.querySelector<HTMLElement>(
-    '[title*="Random List Entry" i], [aria-label*="Random List Entry" i]'
-  );
+  const shuffle = document.querySelector<HTMLElement>('[title*="Random List Entry" i], [aria-label*="Random List Entry" i]');
   if (shuffle) return shuffle.parentElement || shuffle;
+  if (!document.body) return null;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let t: Node | null; (t = walker.nextNode()); ) {
     const el = t.parentElement;
-    if (t.nodeValue?.trim() === 'Sort' && el?.matches('div, section, aside') && el.parentElement)
+    if (t.nodeValue?.trim() === 'Sort' && el?.matches('div, section, aside') && el.parentElement) {
       return el.parentElement;
+    }
   }
   return null;
 }
 
-let lastMountTry = 0;
-let retryTimer: ReturnType<typeof setTimeout> | 0 = 0;
-let selfLookup = false;
-
-const OWNER_RE = /^\/user\/([^/]+)\/(?:anime|manga)list/;
-const decodeName = (s: string): string => {
-  try {
-    return decodeURIComponent(s);
-  } catch (_) {
-    return s;
-  }
-};
-
-function navUser(): string {
-  const href = document
-    .querySelector('nav a[href^="/user/"], .nav-wrap a[href^="/user/"], .nav a[href^="/user/"]')
-    ?.getAttribute('href');
-  const m = href && href.match(/^\/user\/([^/?#]+)/);
-  return m ? decodeName(m[1]) : '';
-}
-
 function isOwnList(): boolean {
-  const owner = decodeName(location.pathname.match(OWNER_RE)?.[1] || '');
-  if (!owner) return false;
-  const me = store.get<string | null>('al_username', null) || navUser();
-  if (!me && AniList.hasAuth() && !selfLookup) {
+  let owner = routeOwner || '';
+  if (!owner) {
+    const m = location.pathname.match(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i);
+    if (!m) return false;
+    owner = decodeOwner(m[1]);
+  }
+  const me = panelCtx?.session.username || '';
+  if (!me && panelCtx?.api.hasAuth() && !selfLookup) {
     selfLookup = true;
-    tryOr(() => AniList.viewer()).then(() => mountSoon());
+    const ctxRef = panelCtx;
+    void tryOr(() => ctxRef.api.viewer())
+      .then((v) => {
+        if (panelCtx !== ctxRef || ctxRef.signal.aborted) return;
+        if (v) activeMount?.refresh();
+      })
+      .finally(() => {
+        if (panelCtx === ctxRef) selfLookup = false;
+      });
   }
   return !!me && me.toLowerCase() === owner.toLowerCase();
 }
 
 const onListRoute = (): boolean =>
-  Settings.get('syncEnabled') && LIST_PATH_RE.test(location.pathname) && isOwnList();
+  !!panelCtx && !panelCtx.signal.aborted && !!panelCtx.get('syncEnabled') && LIST_PATH_RE.test(location.pathname) && isOwnList();
 
-export function mountPanel(): void {
-  clearTimeout(retryTimer);
-  if (!onListRoute() || document.getElementById('almal-panel')) return;
-  lastMountTry = Date.now();
-  const anchor = findPanelAnchor();
-  if (!anchor) {
-    retryTimer = setTimeout(mountSoon, 700);
-    return;
-  }
-  const panelEl = document.createElement('div');
-  panelEl.id = 'almal-panel';
+function createPanelEl(): PanelElement {
+  const panelEl = document.createElement('div') as PanelElement;
   panelEl.addEventListener('click', (e) => {
     const a = (e.target as Element | null)?.closest<HTMLElement>('[data-act]');
     if (a && a.dataset.act && ACTIONS[a.dataset.act]) ACTIONS[a.dataset.act]();
@@ -386,37 +462,91 @@ export function mountPanel(): void {
     const target = e.target as HTMLElement | null;
     if (e.key === 'Enter' && target?.id === 'almal-mal-manual') ACTIONS['mal-manual-save']();
   });
-  anchor.insertAdjacentElement('afterend', panelEl);
-  renderPanel();
+  return panelEl;
 }
-const mountSoon = debounce(mountPanel, 250);
 
-export function initSyncPanel(): void {
-  onProgressChange((force) => updateProgressUI(force));
-  onStateChange(renderPanel);
+export function mountPanel(): void {
+  activeMount?.refresh();
+}
 
-  Core.onBodyMutation(() => {
-    if (!document.getElementById('almal-panel') && Date.now() - lastMountTry > 1000 && onListRoute()) mountSoon();
+export function initSyncPanel(ctx: FeatureContext<true, 'mal'>): void {
+  panelCtx = ctx;
+  pendingConfirm = false;
+  setSyncConfirm((opts) => ctx.confirm(opts));
+  ctx.onCleanup(
+    setMalUiSink({
+      onLog: () => {
+        const panelEl = activeMount?.el() ?? null;
+        const hint = panelEl?.querySelector<HTMLElement>('#almal-hint');
+        if (hint) hint.textContent = lastNotice;
+        const logBox = panelEl?.querySelector<HTMLElement>('#almal-log');
+        if (logBox) logBox.textContent = logLines.join('\n') || 'No activity yet.';
+      },
+      onToast: (msg, isError, closeTab) => {
+        ctx.toast.show(msg, { type: isError ? 'error' : 'success', closeTab });
+      }
+    })
+  );
+  ctx.onCleanup(onProgressChange((force) => updateProgressUI(force)));
+  ctx.onCleanup(onStateChange(renderPanel));
+
+  ctx.interval(() => tryAutoSync(ctx.signal), 60_000);
+  ctx.ready(() => tryAutoSync(ctx.signal));
+
+  ctx.onRoute(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i, (rc) => {
+    routeOwner = decodeOwner(rc.match![1]);
+    activeMount = rc.mount<PanelElement>({
+      id: 'panel',
+      anchor: findPanelAnchor,
+      position: 'afterend',
+      match: onListRoute,
+      ownUi: true,
+      style: buildPanelCss,
+      create: createPanelEl,
+      onMount: (el) => {
+        renderPanelTo(el);
+        return () => {
+          el._limitCancel?.();
+          el._limitCancel = null;
+        };
+      }
+    });
+
+    rc.onCleanup(ctx.accounts.watch('mal', () => renderPanel()));
+
+    let lastAl: boolean | null = null;
+    let lastMal: boolean | null = null;
+    rc.interval(() => {
+      const al = ctx.api.hasAuth();
+      const mal = ctx.accounts.isConnected('mal');
+      if (al !== lastAl || mal !== lastMal) {
+        lastAl = al;
+        lastMal = mal;
+        renderPanel();
+      }
+      refreshTimes();
+      activeMount?.refresh();
+      tryAutoSync(ctx.signal);
+    }, 2000);
+
+    return () => {
+      progressTimer?.();
+      progressTimer = null;
+      routeOwner = null;
+      activeMount = null;
+    };
   });
-  Core.onNavigate(() => {
-    clearTimeout(retryTimer);
-    document.getElementById('almal-panel')?.remove();
-    mountSoon();
-  });
-  mountSoon();
 
-  let lastAl: boolean | null = null;
-  let lastMal: boolean | null = null;
-  setInterval(() => {
-    const al = AniList.hasAuth();
-    const mal = !!store.get('mal_token', null);
-    if (al !== lastAl || mal !== lastMal) {
-      lastAl = al;
-      lastMal = mal;
-      renderPanel();
+  ctx.onCleanup(() => {
+    progressTimer?.();
+    progressTimer = null;
+    routeOwner = null;
+    activeMount = null;
+    selfLookup = false;
+    pendingConfirm = false;
+    if (panelCtx === ctx) {
+      setSyncConfirm(null);
+      panelCtx = null;
     }
-    refreshTimes();
-    if (onListRoute() && !document.getElementById('almal-panel')) mountSoon();
-    maybeAutoSync();
-  }, 2000);
+  });
 }

@@ -1,4 +1,3 @@
-import { AniList } from '../../api/anilist';
 import {
   malUpdateEntry,
   malDeleteEntry,
@@ -7,12 +6,14 @@ import {
   malLimiter,
   breaker,
   log,
-  clearMalAuth
+  clearMalAuth,
+  isMalConnected,
+  strictTitle,
+  type MalCallOptions
 } from '../../api/mal';
-import { hooks } from '../../api/mal';
-import { store, tryOr, authError, logDebug } from '../../utils/helpers';
-import { strictTitle } from '../../utils/matching';
-import { Settings } from '../../settings/settings';
+import { tryOr, authError, isAbortError } from '../../utils/helpers';
+import { getOverride } from '../../api/malOverrides';
+import type { ConfirmOptions, FeatureContext } from '../../types';
 import {
   TYPES,
   SyncMediaType,
@@ -26,6 +27,11 @@ import {
 import {
   progress,
   syncStatus,
+  syncStore,
+  syncGet,
+  syncApi,
+  syncLog,
+  syncEpoch,
   stores,
   markDone,
   checkCancel,
@@ -41,12 +47,20 @@ import {
 import { reconcile, fallbackPatch, describePatch, malKey, PROGRESS_KEYS } from './reconcile';
 import { resolveTargets, dedupeTargets, runPool, rememberId, cachedId } from './targets';
 
-hooks.checkCancel = checkCancel;
+let syncConfirm: ((opts: ConfirmOptions) => Promise<boolean>) | null = null;
+export function setSyncConfirm(confirm: ((opts: ConfirmOptions) => Promise<boolean>) | null): void {
+  syncConfirm = confirm;
+}
+
+const makeMalOpts = (signal?: AbortSignal): MalCallOptions => ({
+  checkCancel: () => checkSyncCancel(signal),
+  signal
+});
 
 const FULL_COMPARE_MS = 7 * 86400e3;
 const BREAKER_MAX_TRIPS = 3;
 const RETRY_AFTER_FAILURE_MS = 10 * 60e3;
-export const LIST_PATH_RE = /^\/user\/[^/]+\/(anime|manga)list/;
+export const LIST_PATH_RE = /^\/user\/[^/]+\/(anime|manga)list\/?$/i;
 
 const onAniList = (): boolean => location.hostname === 'anilist.co';
 
@@ -72,13 +86,19 @@ const toEntry = (row: any, media: any): AniListSyncEntry => {
   };
 };
 
-export async function alFetchIncremental(userId: number, type: SyncMediaType, since: number): Promise<AniListSyncEntry[]> {
+export async function alFetchIncremental(
+  userId: number,
+  type: SyncMediaType,
+  since: number,
+  signal?: AbortSignal
+): Promise<AniListSyncEntry[]> {
   const q = `query ($userId: Int, $type: MediaType, $page: Int) { Page(page: $page, perPage: 50) {
     pageInfo { hasNextPage } mediaList(userId: $userId, type: $type, sort: UPDATED_TIME_DESC) { ${ENTRY_FIELDS} media { ${MEDIA_FIELDS} } } } }`;
   const out: AniListSyncEntry[] = [];
   for (let page = 1; page <= 400; page++) {
-    checkCancel();
-    const p = (await AniList.query(q, { userId, type, page }, { forceFresh: true }))?.Page;
+    checkSyncCancel(signal);
+    const p = (await syncApi?.query(q, { userId, type, page }, { forceFresh: true, signal }))?.Page;
+    checkSyncCancel(signal);
     let stop = false;
     for (const row of p?.mediaList || []) {
       if ((Number(row.updatedAt) || 0) < since) {
@@ -92,15 +112,26 @@ export async function alFetchIncremental(userId: number, type: SyncMediaType, si
   return out;
 }
 
-export async function alFetchAll(userId: number, type: SyncMediaType): Promise<AniListSyncEntry[]> {
+export async function alFetchAll(
+  userId: number,
+  type: SyncMediaType,
+  api: FeatureContext['api'] | null = syncApi,
+  signal?: AbortSignal
+): Promise<AniListSyncEntry[]> {
+  if (!api) throw new Error('AniList API client is unavailable.');
   const q = `query ($userId: Int, $type: MediaType, $chunk: Int, $perChunk: Int) {
     MediaListCollection(userId: $userId, type: $type, chunk: $chunk, perChunk: $perChunk) { hasNextChunk lists { entries { ${ENTRY_FIELDS} media { ${MEDIA_FIELDS} } } } } }`;
   const out: AniListSyncEntry[] = [];
   const seen = new Set<number>();
   for (let chunk = 1; chunk <= 100; chunk++) {
-    checkCancel();
-    const c = (await AniList.query(q, { userId, type, chunk, perChunk: 500 }, { forceFresh: true }))?.MediaListCollection;
-    for (const list of c?.lists || []) {
+    checkSyncCancel(signal);
+    const res = await api.query(q, { userId, type, chunk, perChunk: 500 }, { forceFresh: true, signal });
+    checkSyncCancel(signal);
+    const c = res?.MediaListCollection;
+    if (!c || !Array.isArray(c.lists)) {
+      throw new Error('AniList returned an invalid MediaListCollection response.');
+    }
+    for (const list of c.lists) {
       for (const row of list.entries || []) {
         const e = toEntry(row, row.media);
         if (!e.mediaId || seen.has(e.mediaId)) continue;
@@ -108,9 +139,18 @@ export async function alFetchAll(userId: number, type: SyncMediaType): Promise<A
         out.push(e);
       }
     }
-    if (!c?.hasNextChunk) return out;
+    if (!c.hasNextChunk) return out;
   }
   throw new Error('AniList collection exceeded the 100-chunk safety limit.');
+}
+
+function checkSyncCancel(signal?: AbortSignal): void {
+  checkCancel();
+  if (signal?.aborted) {
+    const e: FlaggedError = new Error('Sync stopped.');
+    e.cancelled = true;
+    throw e;
+  }
 }
 
 const isTransient = (e: any): boolean => !(e && (e.status === 400 || e.status === 404 || (e.status === 403 && !e.html)));
@@ -119,12 +159,14 @@ export async function pushJob(
   type: SyncMediaType,
   { entry, malId, patch }: SyncJob,
   mal: Record<number, any>,
-  c: SyncCounters
+  c: SyncCounters,
+  signal?: AbortSignal
 ): Promise<void> {
   const settled = stores[type].settled;
+  const malOpts = makeMalOpts(signal);
   try {
-    await breaker.wait(checkCancel);
-    checkCancel();
+    await breaker.wait(malOpts);
+    checkSyncCancel(signal);
     if (breaker.trips >= BREAKER_MAX_TRIPS) {
       const e: FlaggedError = new Error('MAL keeps failing — stopping this run; it will retry automatically.');
       e.abort = true;
@@ -135,7 +177,7 @@ export async function pushJob(
     const tried = new Set<string>();
     for (;;) {
       try {
-        res = await malUpdateEntry(type, malId, sent);
+        res = await malUpdateEntry(type, malId, sent, malOpts);
         break;
       } catch (e: any) {
         const alt = e.status === 400 ? fallbackPatch(type, sent, mal[malId], tried) : null;
@@ -208,12 +250,13 @@ export function planJobs(
   type: SyncMediaType,
   targets: SyncTarget[],
   mal: Record<number, any>,
-  c: SyncCounters
+  c: SyncCounters,
+  signal?: AbortSignal
 ): SyncJob[] {
   const settled = stores[type].settled.data;
   const jobs: SyncJob[] = [];
   for (const t of targets) {
-    checkCancel();
+    checkSyncCancel(signal);
     const patch = reconcile(type, t.entry, mal[t.malId]);
     if (!patch) {
       c.skipped++;
@@ -237,22 +280,29 @@ export function planJobs(
   return jobs;
 }
 
-export async function syncType(type: SyncMediaType, userId: number, full: boolean): Promise<{ ok: boolean }> {
+export async function syncType(
+  type: SyncMediaType,
+  userId: number,
+  full: boolean,
+  signal?: AbortSignal
+): Promise<{ ok: boolean }> {
   const label = typeLabel(type);
   const c: SyncCounters = { pushed: 0, deleted: 0, unchanged: 0, settled: 0, skipped: 0, unmatched: 0, conflicts: 0, transient: 0, permanent: 0 };
-  const lastSync = Number(store.get(`last_sync_${type}`, 0)) || 0;
-  const fullPass = full || !lastSync || Date.now() - Number(store.get(`last_compare_${type}`, 0)) > FULL_COMPARE_MS;
-  const isExact = Settings.get('syncMode') === 'exact';
+  const lastSync = Number(syncStore.get(`last_sync_${type}`, 0)) || 0;
+  const fullPass = full || !lastSync || Date.now() - Number(syncStore.get(`last_compare_${type}`, 0)) > FULL_COMPARE_MS;
+  const isExact = syncGet('syncMode') === 'exact';
 
+  const malOpts = makeMalOpts(signal);
   log(`${label}: starting ${fullPass ? 'full library comparison' : 'incremental sync'} — fetching AniList entries and your current MAL list.`);
-  logDebug('[SYNC]', `${label}: starting sync pass:`, { fullPass, lastSync, isExact });
+  syncLog?.debug(`${label}: starting sync pass:`, { fullPass, lastSync, isExact });
   const [entries, mal] = await Promise.all([
-    fullPass ? alFetchAll(userId, type) : alFetchIncremental(userId, type, lastSync),
-    malFetchList(type)
+    fullPass ? alFetchAll(userId, type, syncApi, signal) : alFetchIncremental(userId, type, lastSync, signal),
+    malFetchList(type, malOpts)
   ]);
+  checkSyncCancel(signal);
   const newest = entries.reduce((m, e) => Math.max(m, e.updatedAt), 0);
   log(`${label}: found ${entries.length} AniList entr${entries.length === 1 ? 'y' : 'ies'} to check and ${Object.keys(mal).length} entr${Object.keys(mal).length === 1 ? 'y' : 'ies'} on MAL.`);
-  logDebug('[SYNC]', `${label}: AniList entries=${entries.length}, MAL entries=${Object.keys(mal).length}`);
+  syncLog?.debug(`${label}: AniList entries=${entries.length}, MAL entries=${Object.keys(mal).length}`);
   progress.total += entries.length;
   progress.phase = 'pushing';
   notifyProgress(true);
@@ -260,12 +310,47 @@ export async function syncType(type: SyncMediaType, userId: number, full: boolea
   if (isExact) {
     const pending = getPendingDeletes().filter((p) => p.type === type);
     for (const p of pending) {
-      checkCancel();
+      checkSyncCancel(signal);
       const readded = entries.some((e) => e.mediaId === p.mediaId);
       if (readded) {
         removePendingDelete(p.mediaId, type);
         log(`${label}: deletion cancelled for "${p.title}" — entry is present on AniList.`);
         continue;
+      }
+
+      if (!fullPass) {
+        if (!syncApi) {
+          c.transient++;
+          log(`${label}: skipping pending deletion for "${p.title}" — AniList client unavailable.`, 'warn');
+          continue;
+        }
+        let stillOnAniList: boolean | null = null;
+        try {
+          const res = await syncApi.query(
+            'query ($id: Int, $type: MediaType) { Media(id: $id, type: $type) { id mediaListEntry { id } } }',
+            { id: p.mediaId, type },
+            { forceFresh: true, signal }
+          );
+          checkSyncCancel(signal);
+          if (res?.Media) {
+            stillOnAniList = !!res.Media.mediaListEntry;
+          }
+        } catch (e: any) {
+          if (e?.auth || e?.cancelled || e?.abort || isAbortError(e)) throw e;
+          c.transient++;
+          log(`${label}: could not verify AniList absence for "${p.title}": ${e?.message || e}. Keeping queued.`, 'warn');
+          continue;
+        }
+        if (stillOnAniList === true) {
+          removePendingDelete(p.mediaId, type);
+          log(`${label}: deletion cancelled for "${p.title}" — entry is present on AniList.`);
+          continue;
+        }
+        if (stillOnAniList === null) {
+          c.transient++;
+          log(`${label}: could not verify AniList absence for "${p.title}"; keeping pending deletion queued.`, 'warn');
+          continue;
+        }
       }
 
       let malId = p.malId || cachedId(type, { mediaId: p.mediaId } as any) || stores[type].ids.data[p.mediaId]?.m;
@@ -278,73 +363,120 @@ export async function syncType(type: SyncMediaType, userId: number, full: boolea
         }
       }
 
+      let shouldRemovePending = false;
       if (malId) {
         try {
-          await breaker.wait(checkCancel);
-          checkCancel();
-          await malDeleteEntry(type, Number(malId));
+          await breaker.wait(malOpts);
+          checkSyncCancel(signal);
+          await malDeleteEntry(type, Number(malId), malOpts);
           if (mal[malId]) delete mal[malId];
           c.deleted++;
+          shouldRemovePending = true;
           log(`${label}: deleted "${p.title}" from MAL (Exact Match).`, 'success');
         } catch (e: any) {
-          if (e.status === 404) {
+          if (e?.cancelled || e?.auth || e?.abort) throw e;
+          if (e?.status === 404) {
             if (mal[malId]) delete mal[malId];
+            shouldRemovePending = true;
+          } else if (isTransient(e)) {
+            c.transient++;
+            breaker.fail();
+            log(`${label}: failed to delete "${p.title}" from MAL (will retry): ${e?.message || e}`, 'warn');
           } else {
-            log(`${label}: failed to delete "${p.title}" from MAL: ${e.message}`, 'warn');
+            c.permanent++;
+            shouldRemovePending = true;
+            log(`${label}: failed to delete "${p.title}" from MAL: ${e?.message || e}`, 'warn');
           }
         }
       } else {
+        shouldRemovePending = true;
         log(`${label}: could not find MAL ID for deleted title "${p.title}".`, 'warn');
       }
-      removePendingDelete(p.mediaId, type);
+      if (shouldRemovePending) {
+        removePendingDelete(p.mediaId, type);
+      }
     }
   }
 
-  const targets = dedupeTargets(type, await resolveTargets(type, entries, mal, c), c);
-  const jobs = planJobs(type, targets, mal, c);
-  await runPool(jobs, (job) => pushJob(type, job, mal, c), Math.max(2, Math.min(8, Math.round(malLimiter.rate / 20))));
+  checkSyncCancel(signal);
+  const targets = dedupeTargets(type, await resolveTargets(type, entries, mal, c, malOpts), c);
+  checkSyncCancel(signal);
+  const jobs = planJobs(type, targets, mal, c, signal);
+  await runPool(jobs, (job) => {
+    checkSyncCancel(signal);
+    return pushJob(type, job, mal, c, signal);
+  }, Math.max(2, Math.min(8, Math.round(malLimiter.rate / 20))), malOpts);
+  checkSyncCancel(signal);
 
   if (isExact && fullPass) {
-    const targetMalIds = new Set(targets.map((t) => t.malId));
-    const orphanedMalIds = Object.keys(mal)
-      .map(Number)
-      .filter((id) => id > 0 && !targetMalIds.has(id));
-
-    const MAX_AUTO_DELETE_LIMIT = 10;
-    if (orphanedMalIds.length > MAX_AUTO_DELETE_LIMIT) {
+    if (c.transient > 0 || c.conflicts > 0 || c.unmatched > 0) {
+      const reasons = [
+        c.transient > 0 ? `${c.transient} lookup/update failure(s)` : '',
+        c.conflicts > 0 ? `${c.conflicts} ID conflict(s)` : '',
+        c.unmatched > 0 ? `${c.unmatched} unmatched entr${c.unmatched === 1 ? 'y' : 'ies'}` : ''
+      ].filter(Boolean);
       log(
-        `${label}: Exact Match found ${orphanedMalIds.length} MAL entries not present on AniList, exceeding the safety limit of ${MAX_AUTO_DELETE_LIMIT}. Auto-delete was skipped to protect your MAL list from potential API data loss.`,
+        `${label}: Exact Match orphan auto-delete was skipped because ${reasons.join(', ')} occurred during sync.`,
         'warn'
       );
-    } else if (orphanedMalIds.length > 0) {
-      for (const orphanId of orphanedMalIds) {
-        checkCancel();
-        const orphanTitle = mal[orphanId]?.__malTitle || `MAL ID ${orphanId}`;
-        try {
-          await breaker.wait(checkCancel);
-          checkCancel();
-          await malDeleteEntry(type, orphanId);
-          delete mal[orphanId];
-          c.deleted++;
-          log(`${label}: deleted "${orphanTitle}" from MAL (not on AniList).`, 'success');
-        } catch (e: any) {
-          if (e.status === 404) {
+    } else {
+      const protectedMalIds = new Set(targets.map((t) => t.malId));
+      for (const entry of entries) {
+        if (!entry.mediaId) continue;
+        const ov = getOverride(entry.mediaId);
+        if (ov && ov.malId === 0) {
+          if (entry.idMal > 0) protectedMalIds.add(entry.idMal);
+          const cached = Number(stores[type].ids.data[entry.mediaId]?.m) || 0;
+          if (cached > 0) protectedMalIds.add(cached);
+        }
+      }
+      const orphanedMalIds = Object.keys(mal)
+        .map(Number)
+        .filter((id) => id > 0 && !protectedMalIds.has(id));
+
+      const MAX_AUTO_DELETE_LIMIT = 10;
+      if (orphanedMalIds.length > MAX_AUTO_DELETE_LIMIT) {
+        log(
+          `${label}: Exact Match found ${orphanedMalIds.length} MAL entries not present on AniList, exceeding the safety limit of ${MAX_AUTO_DELETE_LIMIT}. Auto-delete was skipped to protect your MAL list from potential API data loss.`,
+          'warn'
+        );
+      } else if (orphanedMalIds.length > 0) {
+        for (const orphanId of orphanedMalIds) {
+          checkSyncCancel(signal);
+          const orphanTitle = mal[orphanId]?.__malTitle || `MAL ID ${orphanId}`;
+          try {
+            await breaker.wait(malOpts);
+            checkSyncCancel(signal);
+            await malDeleteEntry(type, orphanId, malOpts);
             delete mal[orphanId];
-          } else {
-            log(`${label}: failed to delete "${orphanTitle}" from MAL: ${e.message}`, 'warn');
+            c.deleted++;
+            log(`${label}: deleted "${orphanTitle}" from MAL (not on AniList).`, 'success');
+          } catch (e: any) {
+            if (e?.cancelled || e?.auth || e?.abort) throw e;
+            if (e?.status === 404) {
+              delete mal[orphanId];
+            } else if (isTransient(e)) {
+              c.transient++;
+              breaker.fail();
+              log(`${label}: failed to delete "${orphanTitle}" from MAL: ${e?.message || e}`, 'warn');
+            } else {
+              c.permanent++;
+              log(`${label}: failed to delete "${orphanTitle}" from MAL: ${e?.message || e}`, 'warn');
+            }
           }
         }
       }
     }
   }
 
+  checkSyncCancel(signal);
   const ok = c.transient === 0;
   if (ok) {
     if (fullPass) {
-      store.set(`last_compare_${type}`, Date.now());
-      store.set(`last_sync_${type}`, Math.max(1, newest));
-    } else if (newest) store.set(`last_sync_${type}`, Math.max(newest, lastSync));
-    store.set(`last_run_${type}`, Math.floor(Date.now() / 1000));
+      syncStore.set(`last_compare_${type}`, Date.now());
+      syncStore.set(`last_sync_${type}`, Math.max(1, newest));
+    } else if (newest) syncStore.set(`last_sync_${type}`, Math.max(newest, lastSync));
+    syncStore.set(`last_run_${type}`, Math.floor(Date.now() / 1000));
   }
   const parts = [
     `${c.pushed} updated`,
@@ -368,10 +500,13 @@ export const currentListType = (): SyncMediaType | null => {
   return m ? (m[1].toUpperCase() as SyncMediaType) : null;
 };
 
-export async function confirmDecimalScores(): Promise<boolean> {
-  const v = await tryOr(() => AniList.viewer());
+export async function confirmDecimalScores(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  const v = await tryOr(() => syncApi?.viewer(false, { signal }) ?? Promise.resolve(null));
+  if (signal?.aborted) return false;
   if (v?.scoreFormat !== 'POINT_10_DECIMAL') return true;
-  const mode = Settings.get('syncScoreRounding');
+  if (!syncConfirm) return false;
+  const mode = syncGet<string>('syncScoreRounding');
   const labels: Record<string, string> = {
     ceil: 'Ceil (always up)',
     round: 'Round (.1–.4 down, .5–.9 up)',
@@ -382,58 +517,107 @@ export async function confirmDecimalScores(): Promise<boolean> {
     round: '7.4 → 7 and 7.5 → 8',
     floor: '7.4 → 7 and 7.5 → 7'
   };
-  return confirm(
-    `Decimal scores detected on AniList.\n\nMAL uses whole-number scores, so your decimal scores will be converted using: ${labels[mode]}.\n${examples[mode]}.\n\nThis will affect the scores written to MAL during this first sync.\n\nContinue with the first sync?`
-  );
+  openConfirmCount++;
+  try {
+    return await syncConfirm({
+      id: 'decimal-scores-confirm',
+      title: 'Decimal Scores Detected',
+      message: `Decimal scores detected on AniList.\n\nMAL uses whole-number scores, so your decimal scores will be converted using: ${labels[mode]}.\n${examples[mode]}.\n\nThis will affect the scores written to MAL during this first sync.\n\nContinue with the first sync?`,
+      confirmText: 'Continue',
+      cancelText: 'Cancel',
+      signal
+    });
+  } finally {
+    openConfirmCount = Math.max(0, openConfirmCount - 1);
+  }
 }
 
 function handleAuthFailure(e: any): void {
-  if (e.auth === 'AniList') AniList.clearViewer();
+  if (e.auth === 'AniList') syncApi?.clearViewer();
   else clearMalAuth();
   log(`⚠ ${e.message}`);
 }
 
-export async function runSync(types: SyncMediaType[] = [...TYPES], opts: { full?: boolean } = {}): Promise<void> {
-  logDebug('[SYNC]', 'runSync initiated for types:', types, 'options:', opts);
+let activeRunSeq = 0;
+let startingSync = false;
+let openConfirmCount = 0;
+
+export async function runSync(
+  types: SyncMediaType[] = [...TYPES],
+  opts: { full?: boolean; signal?: AbortSignal } = {}
+): Promise<void> {
+  syncLog?.debug('runSync initiated for types:', types, 'options:', opts);
+  const signal = opts.signal;
+  if (signal?.aborted) return;
   if (syncStatus.syncing) return log('Sync already running.');
   if (!onAniList()) return log('Open AniList to run a sync — it needs your AniList login.', 'warn');
-  if (!AniList.hasAuth()) return log('Log in to AniList first.');
-  if (!store.get('mal_token')) return log('Connect MyAnimeList first.');
+  if (!syncApi?.hasAuth()) return log('Log in to AniList first.');
+  if (!isMalConnected()) return log('Connect MyAnimeList first.');
   if (navigator.onLine === false) return log('You appear to be offline; sync skipped.');
+  const myEpoch = syncEpoch;
+  const myRunId = ++activeRunSeq;
   syncStatus.syncing = true;
   syncStatus.cancelled = false;
-  if (!(await acquireLock())) {
-    syncStatus.syncing = false;
+  if (!(await acquireLock(myEpoch))) {
+    if (myEpoch === syncEpoch && myRunId === activeRunSeq) {
+      syncStatus.syncing = false;
+      notifyState();
+    }
     return log('Another tab is already syncing, skipped.');
   }
+  if (myEpoch !== syncEpoch || myRunId !== activeRunSeq || signal?.aborted) {
+    releaseLock(myEpoch);
+    return;
+  }
   breaker.reset();
-  store.set('sync_onboarded', true);
+  syncStore.set('sync_onboarded', true);
   Object.assign(progress, { phase: 'fetching', done: 0, total: 0, changed: 0 });
   notifyState();
   const startedAt = Date.now();
   let allOk = false;
+  const runAc = new AbortController();
+  const onCallerAbort = () => runAc.abort();
+  if (signal) {
+    if (signal.aborted) runAc.abort();
+    else signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
   try {
-    const viewer = await AniList.viewer();
+    const viewer = await syncApi?.viewer(false, { signal });
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
     if (!viewer) throw authError('AniList', 'AniList is not logged in.');
-    const me = await malWhoAmI();
+    const me = await malWhoAmI(makeMalOpts(signal));
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
     const account = `${viewer.id}:${me.id}`;
-    const prev = store.get<string | null>('sync_account', null);
+    const prev = syncStore.get<string | null>('sync_account', null);
     if (prev && prev !== account) {
       log('Connected account changed. Resetting sync watermarks and per-account suppression state.', 'warn');
       resetAccountState();
     }
-    store.set('sync_account', account);
+    syncStore.set('sync_account', account);
 
     if (opts.full) for (const t of types) clearCache(stores[t].settled);
-    const results = await Promise.allSettled(types.map((t) => syncType(t, viewer.id, !!opts.full)));
+    const results = await Promise.allSettled(
+      types.map((t) =>
+        syncType(t, viewer.id, !!opts.full, runAc.signal).catch((err: any) => {
+          if (err?.auth || err?.abort || err?.cancelled) {
+            runAc.abort();
+          }
+          throw err;
+        })
+      )
+    );
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
     const fatal = results.find(
       (r) => r.status === 'rejected' && ((r as any).reason?.auth || (r as any).reason?.abort)
     );
     for (const r of results) {
       if (r.status !== 'rejected') continue;
       const e = (r as any).reason || {};
-      if (e.cancelled) log('Sync stopped after the current request finished.', 'warn');
-      else if (!e.auth) log(`Sync could not finish: ${e.message || e}`, 'error');
+      if (e.cancelled || isAbortError(e)) {
+        if (!fatal) log('Sync stopped after the current request finished.', 'warn');
+      } else if (!e.auth && !e.abort) {
+        log(`Sync could not finish: ${e.message || e}`, 'error');
+      }
     }
     if (fatal) {
       if ((fatal as any).reason.auth) handleAuthFailure((fatal as any).reason);
@@ -441,58 +625,89 @@ export async function runSync(types: SyncMediaType[] = [...TYPES], opts: { full?
     }
     allOk = results.every((r) => r.status === 'fulfilled' && (r as any).value.ok);
     if (allOk) {
-      store.del('sync_retry_at');
+      syncStore.del('sync_retry_at');
       log(`Synced in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
-    } else if (!syncStatus.cancelled) store.set('sync_retry_at', Date.now() + RETRY_AFTER_FAILURE_MS);
+    } else if (!syncStatus.cancelled) syncStore.set('sync_retry_at', Date.now() + RETRY_AFTER_FAILURE_MS);
   } catch (e: any) {
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
     if (e.auth) handleAuthFailure(e);
     else log('Sync could not finish: ' + (e.message || e), 'error');
-    if (!e.auth && !syncStatus.cancelled) store.set('sync_retry_at', Date.now() + RETRY_AFTER_FAILURE_MS);
+    if (!e.auth && !syncStatus.cancelled) syncStore.set('sync_retry_at', Date.now() + RETRY_AFTER_FAILURE_MS);
   } finally {
-    for (const t of types) {
-      stores[t].ids.save();
-      stores[t].settled.save();
+    if (signal) signal.removeEventListener('abort', onCallerAbort);
+    if (myEpoch === syncEpoch && myRunId === activeRunSeq) {
+      for (const t of types) {
+        stores[t].ids.save();
+        stores[t].settled.save();
+      }
+      releaseLock(myEpoch);
+      syncStatus.syncing = false;
+      syncStatus.cancelled = false;
+      progress.phase = 'idle';
+      notifyState();
     }
-    releaseLock();
-    syncStatus.syncing = false;
-    syncStatus.cancelled = false;
-    progress.phase = 'idle';
-    notifyState();
   }
 }
 
-export async function startManualSync(): Promise<void> {
-  if (syncStatus.syncing) return;
-  const pageType = currentListType();
-  const types = pageType ? [pageType] : [...TYPES];
-  if (types.some((t) => !store.get(`last_sync_${t}`, 0)) && !(await confirmDecimalScores()))
-    return log('First sync cancelled.');
-  runSync(types);
+export async function startManualSync(signal?: AbortSignal): Promise<void> {
+  if (syncStatus.syncing || startingSync || signal?.aborted) return;
+  startingSync = true;
+  const myEpoch = syncEpoch;
+  try {
+    const pageType = currentListType();
+    const types = pageType ? [pageType] : [...TYPES];
+    if (types.some((t) => !syncStore.get(`last_sync_${t}`, 0)) && !(await confirmDecimalScores(signal))) {
+      return log('First sync cancelled.');
+    }
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
+    void runSync(types, { signal });
+  } finally {
+    startingSync = false;
+  }
 }
 
-export async function fullResync(): Promise<void> {
-  if (syncStatus.syncing) return;
-  if (!store.get('sync_onboarded', false) && !(await confirmDecimalScores())) return log('Full resync cancelled.');
-  for (const t of TYPES) clearCache(stores[t].ids);
-  log('Full Resync started: checking the entire AniList library and clearing cached match/suppression decisions.');
-  runSync([...TYPES], { full: true });
+export async function fullResync(signal?: AbortSignal): Promise<void> {
+  if (syncStatus.syncing || startingSync || signal?.aborted) return;
+  startingSync = true;
+  const myEpoch = syncEpoch;
+  try {
+    if (!syncStore.get('sync_onboarded', false) && !(await confirmDecimalScores(signal))) {
+      return log('Full resync cancelled.');
+    }
+    if (myEpoch !== syncEpoch || signal?.aborted) return;
+    for (const t of TYPES) clearCache(stores[t].ids);
+    log('Full Resync started: checking the entire AniList library and clearing cached match/suppression decisions.');
+    void runSync([...TYPES], { full: true, signal });
+  } finally {
+    startingSync = false;
+  }
 }
 
-export function maybeAutoSync(): void {
-  if (!onAniList() || !Settings.get('syncEnabled') || syncStatus.syncing || Date.now() < syncStatus.autoSyncRetryAfter || navigator.onLine === false) return;
-  if (!AniList.hasAuth() || !store.get('mal_token')) return;
+export function maybeAutoSync(signal?: AbortSignal): void {
+  if (
+    signal?.aborted ||
+    !onAniList() ||
+    !syncGet('syncEnabled') ||
+    syncStatus.syncing ||
+    startingSync ||
+    openConfirmCount > 0 ||
+    Date.now() < syncStatus.autoSyncRetryAfter ||
+    navigator.onLine === false
+  )
+    return;
+  if (!syncApi?.hasAuth() || !isMalConnected()) return;
 
-  const retryAt = Number(store.get('sync_retry_at', 0)) || 0;
+  const retryAt = Number(syncStore.get('sync_retry_at', 0)) || 0;
   if (retryAt > 0 && Date.now() < retryAt) return;
 
   const dueTypes: SyncMediaType[] = [];
   for (const t of TYPES) {
     const isAnime = t === 'ANIME';
-    const enabled = Settings.get(isAnime ? 'syncAutoAnime' : 'syncAutoManga');
+    const enabled = syncGet(isAnime ? 'syncAutoAnime' : 'syncAutoManga');
     if (!enabled) continue;
 
-    const hours = Math.max(1, Number(Settings.get(isAnime ? 'syncIntervalAnime' : 'syncIntervalManga')) || 6);
-    const last = Number(store.get(`last_run_${t}`, 0)) || 0;
+    const hours = Math.max(1, Number(syncGet(isAnime ? 'syncIntervalAnime' : 'syncIntervalManga')) || 6);
+    const last = Number(syncStore.get(`last_run_${t}`, 0)) || 0;
     const isDue = retryAt > 0
       ? (!last || Date.now() - last * 1000 >= RETRY_AFTER_FAILURE_MS)
       : (!last || Date.now() - last * 1000 >= hours * 3600e3);
@@ -508,8 +723,8 @@ export function maybeAutoSync(): void {
         : `Auto-sync (${labels}): interval reached or initial sync…`
     );
     syncStatus.autoSyncRetryAfter = Date.now() + 5 * 60e3;
-    runSync(dueTypes);
+    runSync(dueTypes, { signal });
   } else if (retryAt > 0 && Date.now() >= retryAt) {
-    store.del('sync_retry_at');
+    syncStore.del('sync_retry_at');
   }
 }

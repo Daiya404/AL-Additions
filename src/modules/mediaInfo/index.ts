@@ -1,26 +1,26 @@
-import { defineFeature } from '../core/registry';
-import { Core } from '../core/observer';
-import { AniList, MediaData } from '../api/anilist';
-import { externalReleased } from '../api/scrapers';
-import { addStyle, mediaRoute } from '../utils/dom';
-import { tryOr, safe, logDebug } from '../utils/helpers';
-import type { MediaRoute } from '../types';
+import { defineModule } from '../../core/registry';
+import { externalReleased } from '../../api/scrapers';
+import { tryOr, safe } from '../../utils/helpers';
+import type { CleanupFn, MediaRoute, RouteContext } from '../../types';
 
-defineFeature(
-  {
-    id: 'mediaInfo',
-    key: 'mediaInfoEnabled',
-    section: 'AniList Enhancements',
-    def: false,
-    legacy: ['mediaInfoEnabled', 'mediaListEditorEnabled'],
-    title: 'List Score & Progress Editor',
-    help: 'Show your score and episode/chapter progress controls on anime and manga pages.'
+defineModule({
+  id: 'mediaInfo',
+  key: 'mediaInfoEnabled',
+  section: 'AniList Enhancements',
+  layer: 'feature',
+  requiresReload: false,
+  legacy: ['mediaInfoEnabled', 'mediaListEditorEnabled'],
+  title: 'List Score & Progress Editor',
+  help: 'Show your score and episode/chapter progress controls on anime and manga pages.',
+  debug: {
+    label: 'Media Info',
+    title: 'Media Info Debug',
+    help: 'Log media info sidebar updates, progress steppers, and save requests.'
   },
-  () => {
-    const ID = 'ala-media-info';
-    addStyle(
-      'ala-media-info-style',
-      `
+  setup(ctx) {
+    const ID = ctx.getId('panel');
+    ctx.ownUi(`#${ID}`);
+    ctx.addStyle(`
       #${ID}{box-sizing:border-box;width:100%;max-width:100%;margin:0 0 12px;padding:14px 15px 15px;border-radius:3px;background:rgb(var(--color-foreground));color:rgb(var(--color-text));font-size:1.3rem;line-height:1.4;overflow:hidden}
       #${ID} *{box-sizing:border-box}
       #${ID} :focus-visible{outline:2px solid rgb(var(--color-blue));outline-offset:2px}
@@ -81,24 +81,40 @@ defineFeature(
       const d = new Date();
       return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
     };
-    const scoreFormat = async (): Promise<string | null> => (await tryOr(() => AniList.viewer()))?.scoreFormat || null;
+    const scoreFormat = async (rc: RouteContext | null = currentRc): Promise<string | null> =>
+      (await tryOr(() => (rc?.api ?? ctx.api).viewer()))?.scoreFormat || null;
 
+    let currentRoute: MediaRoute | null = null;
+    let currentRc: RouteContext | null = null;
+    let disposed = false;
     let shown: string | null = null;
     let gen = 0;
     let rendering = false;
     let rerender = false;
     let saving = false;
     let routeAt = Date.now();
-    let timer: ReturnType<typeof setTimeout> | 0 = 0;
+    let cancelSchedule: CleanupFn | null = null;
     let retry = { key: null as string | null, at: 0, count: 0 };
     const MAX_FAILURES = 3;
     const panel = (): HTMLElement | null => document.getElementById(ID);
     const schedule = (ms = 300): void => {
-      clearTimeout(timer);
-      timer = setTimeout(() => render(), ms);
+      cancelSchedule?.();
+      const rc = currentRc;
+      if (disposed || !rc || rc.signal.aborted) {
+        cancelSchedule = null;
+        return;
+      }
+      cancelSchedule = rc.timeout(() => {
+        cancelSchedule = null;
+        render();
+      }, ms);
     };
 
-    function renderConnect(key: string, reason: 'none' | 'rejected' = 'none'): void {
+    function renderConnect(
+      key: string,
+      reason: 'none' | 'rejected' = 'none',
+      rc: RouteContext | null = currentRc
+    ): void {
       const spot = findSpot();
       if (!spot) return void schedule(800);
       const box = document.createElement('div');
@@ -113,16 +129,16 @@ defineFeature(
       spot.parent.insertBefore(box, spot.before);
       shown = key;
 
-      if (reason === 'none') {
-        setTimeout(() => {
-          if (panel()?.dataset.mode === 'connect' && AniList.hasAuth()) render(true);
+      if (reason === 'none' && rc && !rc.signal.aborted) {
+        rc.timeout(() => {
+          if (!rc.signal.aborted && panel()?.dataset.mode === 'connect' && ctx.api.hasAuth()) render(true);
         }, 3000);
       }
     }
 
     function changeProgress(delta: number, input: HTMLInputElement, limit: number | null): void {
       const next = Number(input.value) + delta;
-      if (!Number.isInteger(next) || next < 0 || (limit !== null && next > limit)) return;
+      if (!Number.isInteger(next) || next < 0 || (delta > 0 && limit !== null && next > limit)) return;
       input.value = String(next);
     }
 
@@ -130,18 +146,25 @@ defineFeature(
       media: MediaRoute,
       info: any,
       scoreInput: HTMLInputElement,
-      progressInput: HTMLInputElement
+      progressInput: HTMLInputElement,
+      fallbackFmt: string | null = null,
+      rc: RouteContext | null = currentRc
     ): Promise<any | false | null> {
       if (saving) return null;
-      const fmt = await scoreFormat();
+      const fmt = (await scoreFormat(rc)) ?? fallbackFmt;
       const max = maxOf(info, media.type);
       const scoreText = scoreInput.value.trim();
       const score = scoreText === '' ? 0 : Number(scoreText);
-      let progress = Number(progressInput.value);
       if (!Number.isFinite(score) || score < 0 || score > scoreMax(fmt)) {
         scoreInput.focus();
         return null;
       }
+      const progressText = progressInput.value.trim();
+      if (progressText === '') {
+        progressInput.focus();
+        return null;
+      }
+      let progress = Number(progressText);
       if (!Number.isInteger(progress) || progress < 0) {
         progressInput.focus();
         return null;
@@ -149,13 +172,20 @@ defineFeature(
       if (max !== null) progress = Math.min(progress, max);
       progressInput.value = String(progress);
       const prev = info.mediaListEntry || {};
-      const finishNow = max !== null && progress >= max && (prev.status !== 'COMPLETED' || !prev.completedAt?.year);
+      const prevProgress = Number.isFinite(Number(prev.progress)) ? Number(prev.progress) : 0;
+      const progressChanged = progress !== prevProgress;
+      const finishNow =
+        progressChanged &&
+        max !== null &&
+        progress >= max &&
+        prev.status !== 'REPEATING' &&
+        (prev.status !== 'COMPLETED' || !prev.completedAt?.year);
       const isStarting = (!prev.status || prev.status === 'PLANNING') && progress > 0;
       const status = finishNow ? 'COMPLETED' : isStarting ? 'CURRENT' : undefined;
       saving = true;
-      logDebug('[MEDIAINFO]', 'Saving media progress/score:', { mediaId: media.id, score, progress, status });
+      ctx.log.debug('Saving media progress/score:', { mediaId: media.id, score, progress, status });
       try {
-        const entry = await MediaData.save(media.id, media.type, {
+        const entry = await ctx.api.media.save(media.id, media.type, {
           score,
           progress,
           status,
@@ -163,11 +193,10 @@ defineFeature(
         });
         if (!entry) throw new Error('AniList did not return the updated entry');
         info.mediaListEntry = entry;
-        logDebug('[MEDIAINFO]', 'Save successful:', entry);
+        ctx.log.debug('Save successful:', entry);
         return entry;
       } catch (e) {
-        logDebug('[MEDIAINFO]', 'Media list save failed:', e);
-        console.warn('[AL-Additions] Media list save failed:', e);
+        ctx.log.warn('Media list save failed:', e);
         return false;
       } finally {
         saving = false;
@@ -175,8 +204,9 @@ defineFeature(
     }
 
     async function render(force = false): Promise<void> {
-      const route = mediaRoute();
-      if (!route) {
+      const route = currentRoute;
+      const rc = currentRc;
+      if (disposed || !route || !rc || rc.signal.aborted) {
         shown = null;
         panel()?.remove();
         return;
@@ -186,36 +216,42 @@ defineFeature(
         if (force) rerender = true;
         return;
       }
-      if (saving && !force) return;
       if (!force && shown === key && panel()) return;
+      if (saving && !force) {
+        rerender = true;
+        schedule(200);
+        return;
+      }
       if (!force && retry.key === key && (retry.count >= MAX_FAILURES || Date.now() < retry.at)) return;
       if (!findSpot()) {
         if (Date.now() - routeAt < 15000) schedule(800);
         return;
       }
 
-      if (!AniList.hasAuth()) return renderConnect(key, 'none');
+      if (!ctx.api.hasAuth()) return renderConnect(key, 'none', rc);
 
       const g = gen;
-      const stale = (): boolean => g !== gen || mediaRoute()?.id !== route.id;
+      const stale = (): boolean => disposed || g !== gen || rc.signal.aborted || currentRoute?.id !== route.id;
+      cancelSchedule?.();
+      cancelSchedule = null;
       rendering = true;
-      logDebug('[MEDIAINFO]', 'Rendering media info panel for:', key);
+      ctx.log.debug('Rendering media info panel for:', key);
       try {
         let info: any = null;
         let fmt: string | null = null;
         try {
-          info = await MediaData.get(route.id, route.type, { throwAuth: true });
+          info = await rc.api.media.get(route.id, route.type, { throwAuth: true });
           if (stale()) return;
-          if (info) fmt = (await AniList.viewer())?.scoreFormat || null;
+          if (info) fmt = (await rc.api.viewer())?.scoreFormat || null;
         } catch (e: any) {
           if (stale()) return;
-          if (e?.auth) return renderConnect(key, 'rejected');
+          if (e?.auth) return renderConnect(key, 'rejected', rc);
           info = null;
         }
 
         if (stale()) return;
         if (!info || !fmt) {
-          if (!AniList.hasAuth()) return renderConnect(key, 'none');
+          if (!ctx.api.hasAuth()) return renderConnect(key, 'none', rc);
           retry = { key, at: Date.now() + 15000, count: retry.key === key ? retry.count + 1 : 1 };
           if (retry.count < MAX_FAILURES) schedule(15500);
           return;
@@ -268,17 +304,17 @@ defineFeature(
         const limit = (): number | null => (max !== null ? max : released);
         let startScore = scoreInput.value.trim();
         let startProgress = progressInput.value;
-        let savedTimer: ReturnType<typeof setTimeout> | 0 = 0;
-        let failedTimer: ReturnType<typeof setTimeout> | 0 = 0;
+        let cancelSavedTimer: CleanupFn | null = null;
+        let cancelFailedTimer: CleanupFn | null = null;
 
         function clearSavedState(): void {
-          if (savedTimer) {
-            clearTimeout(savedTimer);
-            savedTimer = 0;
+          if (cancelSavedTimer) {
+            cancelSavedTimer();
+            cancelSavedTimer = null;
           }
-          if (failedTimer) {
-            clearTimeout(failedTimer);
-            failedTimer = 0;
+          if (cancelFailedTimer) {
+            cancelFailedTimer();
+            cancelFailedTimer = null;
           }
           saveBtn.classList.remove('is-saved', 'is-saving');
           if (saveBtn.textContent === 'Saved' || saveBtn.textContent === 'Saving...' || saveBtn.textContent === 'Failed') {
@@ -301,10 +337,10 @@ defineFeature(
             airedFill.style.width = released != null ? Math.min(100, (released / total) * 100) + '%' : '0%';
           }
           const isDirty = scoreInput.value.trim() !== startScore || progressInput.value !== startProgress;
-          if (savedTimer && isDirty) {
+          if (cancelSavedTimer && isDirty) {
             clearSavedState();
           }
-          saveBtn.disabled = saving || Boolean(savedTimer) || !isDirty;
+          saveBtn.disabled = saving || Boolean(cancelSavedTimer) || !isDirty;
         }
 
         saveBtn.addEventListener('click', async () => {
@@ -316,12 +352,18 @@ defineFeature(
 
           let res: any | false | null = null;
           try {
-            res = await save(route, info, scoreInput, progressInput);
+            res = await save(route, info, scoreInput, progressInput, fmt, rc);
           } finally {
             saveBtn.classList.remove('is-saving');
           }
 
-          if (!box.isConnected) return;
+          if (!box.isConnected) {
+            if (!disposed && currentRoute && currentRc && !currentRc.signal.aborted && (rerender || !panel())) {
+              rerender = false;
+              safe(() => render(true), 'media info refresh');
+            }
+            return;
+          }
 
           if (res && res !== false) {
             scoreInput.value = formatScore(res.score, fmt);
@@ -332,9 +374,9 @@ defineFeature(
             saveBtn.classList.add('is-saved');
             saveBtn.textContent = 'Saved';
             saveBtn.disabled = true;
-            savedTimer = setTimeout(() => {
-              savedTimer = 0;
-              if (!box.isConnected) return;
+            cancelSavedTimer = rc.timeout(() => {
+              cancelSavedTimer = null;
+              if (rc.signal.aborted || !box.isConnected) return;
               saveBtn.classList.remove('is-saved');
               saveBtn.textContent = 'Save';
               paint();
@@ -343,9 +385,9 @@ defineFeature(
           } else if (res === false) {
             saveBtn.textContent = 'Failed';
             saveBtn.disabled = false;
-            failedTimer = setTimeout(() => {
-              failedTimer = 0;
-              if (box.isConnected && saveBtn.textContent === 'Failed') {
+            cancelFailedTimer = rc.timeout(() => {
+              cancelFailedTimer = null;
+              if (!rc.signal.aborted && box.isConnected && saveBtn.textContent === 'Failed') {
                 saveBtn.textContent = 'Save';
                 paint();
               }
@@ -390,12 +432,19 @@ defineFeature(
         paint();
 
         if (!anime) {
-          externalReleased(info).then((n) => {
-            if (stale() || !box.isConnected) return;
-            released = n;
-            lookupPending = false;
-            paint();
-          });
+          externalReleased(info, { http: ctx.http, signal: rc.signal }).then(
+            (n) => {
+              if (stale() || !box.isConnected) return;
+              released = n;
+              lookupPending = false;
+              paint();
+            },
+            () => {
+              if (stale() || !box.isConnected) return;
+              lookupPending = false;
+              paint();
+            }
+          );
         }
       } finally {
         rendering = false;
@@ -406,26 +455,54 @@ defineFeature(
       }
     }
 
-    window.addEventListener('load', () => schedule(500), { once: true });
-    Core.ready(() => schedule(document.readyState === 'complete' ? 500 : 1200));
-    Core.onNavigate(() => {
-      const r = mediaRoute();
-      if (r && shown === `${r.type}:${r.id}` && panel()) return;
+    ctx.onRoute(/^\/(anime|manga)\/(\d+)(?:\/|$)/, (rc) => {
+      const kind = rc.match![1] as 'anime' | 'manga';
+      const r: MediaRoute = {
+        kind,
+        type: kind.toUpperCase() as 'ANIME' | 'MANGA',
+        id: Number(rc.match![2])
+      };
+      currentRoute = r;
+      currentRc = rc;
       gen++;
       shown = null;
+      rerender = false;
       routeAt = Date.now();
       retry = { key: null, at: 0, count: 0 };
       panel()?.remove();
-      schedule(1200);
+
+      schedule(document.readyState === 'complete' ? 500 : 1200);
+      rc.listen(window, 'load', () => schedule(500), { once: true });
+      rc.listen(window, 'focus', () => {
+        if (panel()?.dataset.mode === 'connect' && ctx.api.hasAuth()) render(true);
+      });
+      rc.onBodyMutation(() => {
+        if (currentRoute !== r || panel() || rendering || saving) return;
+        if (retry.key === `${r.type}:${r.id}` && retry.count >= MAX_FAILURES) return;
+        schedule(500);
+      });
+      return () => {
+        cancelSchedule?.();
+        cancelSchedule = null;
+        if (currentRoute === r) {
+          currentRoute = null;
+          currentRc = null;
+        }
+        rerender = false;
+        gen++;
+        shown = null;
+        panel()?.remove();
+      };
     });
-    Core.onBodyMutation(() => {
-      const r = mediaRoute();
-      if (!r || panel() || rendering || saving) return;
-      if (retry.key === `${r.type}:${r.id}` && retry.count >= MAX_FAILURES) return;
-      schedule(500);
-    });
-    window.addEventListener('focus', () => {
-      if (panel()?.dataset.mode === 'connect' && AniList.hasAuth()) render(true);
+    ctx.onCleanup(() => {
+      disposed = true;
+      currentRoute = null;
+      currentRc = null;
+      rerender = false;
+      gen++;
+      cancelSchedule?.();
+      cancelSchedule = null;
+      panel()?.remove();
     });
   }
-);
+});

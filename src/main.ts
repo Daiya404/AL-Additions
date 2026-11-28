@@ -1,28 +1,28 @@
 import 'vite-plugin-monkey/dist/client';
 import { Core } from './core/observer';
-import { Settings } from './settings/settings';
+import './settings/devMode';
 import { initSettingsPage } from './settings/panel';
-import { defineModule, startModules } from './core/registry';
-import { captureCredentials } from './api/mal';
-import { safe } from './utils/helpers';
+import {
+  configureCoreServices,
+  createModuleHost,
+  registerShellModule,
+  runMigrations,
+  startModules
+} from './core/registry';
+import { runAccountAuthCallbacks } from './core/accounts';
+import { AniList, anilistApiClient } from './api/anilist';
+import './api/mal';
 
-import './modules/fastLoad';
-import './modules/tagFilter';
-import './modules/shortUrls';
-import './modules/banner';
-import './modules/nyaa';
-import './modules/keyframe';
-import './modules/mediaInfo';
-import './modules/airingDots';
-import './modules/anisongs/anisongs';
-import './modules/tierLabels';
-import './modules/compareView';
-import './modules/sync';
-import './modules/devMode';
+configureCoreServices({
+  api: anilistApiClient,
+  session: AniList.session
+});
 
-defineModule('settings', null, initSettingsPage);
+import.meta.glob('./modules/*/index.ts', { eager: true });
 
-Settings.migrate();
-safe(captureCredentials, 'credential capture');
+registerShellModule('settings', () => initSettingsPage(createModuleHost()));
+
+runMigrations();
+void runAccountAuthCallbacks();
 startModules(true);
 Core.ready(() => startModules(false));
