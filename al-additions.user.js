@@ -6071,6 +6071,28 @@
       @keyframes ala-compare-spin {
         to { transform: rotate(360deg); }
       }
+      html.ala-compare-suppress-native-empty .compare:not(#ala-compare-table) .no-results,
+      .ala-compare-main.ala-is-loading .compare:not(#ala-compare-table) .no-results {
+        display: none !important;
+      }
+      .ala-compare-loading-box {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 40px 20px;
+        text-align: center;
+        color: rgb(var(--color-text-lighter));
+        font-size: 1.4rem;
+        background: rgb(var(--color-foreground));
+        border-radius: 4px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+      }
+      .ala-compare-loading-box .ala-compare-spinner {
+        width: 16px;
+        height: 16px;
+      }
       .ala-compare-empty {
         padding: 40px 20px;
         text-align: center;
@@ -6104,10 +6126,41 @@
       .entry.header > div.title {
         justify-content: flex-start;
       }
+      #ala-compare-table .entry:not(.header) > div.title.ala-has-cover {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+      }
+      #ala-compare-table .ala-compare-cover {
+        width: 24px;
+        height: 34px;
+        flex: 0 0 24px;
+        object-fit: cover;
+        border-radius: 3px;
+        display: block;
+        background: rgba(var(--color-text-lighter), 0.12);
+      }
+      #ala-compare-table .entry:not(.header) > div.title.ala-has-cover > a {
+        min-width: 0;
+        flex: 1 1 auto;
+        overflow-wrap: anywhere;
+      }
       @media (max-width: 760px) {
         .entry.header > div.status,
         .entry .status {
           display: none !important;
+        }
+        #ala-compare-table .entry:not(.header) > div.title.ala-has-cover {
+          gap: 7px;
+          padding-top: 4px;
+          padding-bottom: 4px;
+        }
+        #ala-compare-table .ala-compare-cover {
+          width: 20px;
+          height: 28px;
+          flex-basis: 20px;
         }
       }
       .ala-header-wrap {
@@ -6168,6 +6221,7 @@
         }
         .ala-compare-wrap {
           flex-direction: column;
+          align-items: stretch;
           gap: 16px;
           margin-top: 18px;
         }
@@ -6175,6 +6229,10 @@
           width: 100%;
           flex: none;
           position: static;
+        }
+        .ala-compare-main {
+          width: 100%;
+          flex: none;
         }
         .ala-compare-card {
           padding: 0;
@@ -6426,6 +6484,34 @@
 		const badge = sidebar.querySelector(".ala-compare-active-badge");
 		if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
 	}
+	function setNativeEmptySuppressed(suppressed) {
+		document.documentElement?.classList.toggle("ala-compare-suppress-native-empty", suppressed);
+	}
+	function setMainLoadingState(compareRoot, loading) {
+		const main = compareRoot?.closest(".ala-compare-main") || compareRoot?.parentElement || document.querySelector(".ala-compare-main");
+		if (!loading) {
+			main?.classList.remove("ala-is-loading");
+			document.getElementById("ala-compare-loading-box")?.remove();
+			return;
+		}
+		if (main) {
+			main.classList.add("ala-is-loading");
+			const hasNativeEntries = Boolean(compareRoot?.querySelector(".entry:not(.header)"));
+			const existingBox = main.querySelector("#ala-compare-loading-box");
+			if (!hasNativeEntries && !existingBox) {
+				const box = document.createElement("div");
+				box.id = "ala-compare-loading-box";
+				box.className = "ala-compare-loading-box";
+				const spinner = document.createElement("span");
+				spinner.className = "ala-compare-spinner";
+				const text = document.createElement("span");
+				text.textContent = "Loading compare list...";
+				box.appendChild(spinner);
+				box.appendChild(text);
+				main.appendChild(box);
+			} else if (hasNativeEntries && existingBox) existingBox.remove();
+		}
+	}
 	function setLoadIndicator(sidebar, text) {
 		let indicator = sidebar.querySelector("#ala-compare-load-indicator");
 		if (!text) {
@@ -6489,6 +6575,8 @@
 			state.headerCleanup();
 			state.headerCleanup = null;
 		}
+		setNativeEmptySuppressed(false);
+		setMainLoadingState(null, false);
 		document.getElementById("ala-compare-table")?.remove();
 		const wrap = document.getElementById("ala-compare-wrap");
 		if (wrap) {
@@ -6673,6 +6761,7 @@
 			applyFilter(state, compareRoot, entries);
 			applySort(state, compareRoot, entries, state.activeSortCol, state.activeSortDir);
 		}
+		if (state.isLoadingAll) setMainLoadingState(compareRoot, true);
 		if (!state.isLoadingAll && !state.isCompareLoaded && !state.loadFailed && sidebar) onReadyToLoad(compareRoot, sidebar);
 	}
 	function getCompareVue() {
@@ -6739,7 +6828,14 @@
 			type
 		};
 	}
-	function buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr) {
+	function safeCoverUrl$1(url) {
+		const trimmed = String(url || "").trim();
+		return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+	}
+	function resolveCompareCoverUrl(otherEntry, myEntry) {
+		return safeCoverUrl$1(otherEntry.media?.coverImage?.medium) || safeCoverUrl$1(otherEntry.media?.coverImage?.large) || safeCoverUrl$1(otherEntry.media?.coverImage?.extraLarge) || safeCoverUrl$1(myEntry.media?.coverImage?.medium) || safeCoverUrl$1(myEntry.media?.coverImage?.large) || safeCoverUrl$1(myEntry.media?.coverImage?.extraLarge);
+	}
+	function buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers = true) {
 		const mediaId = otherEntry.mediaId;
 		const title = otherEntry.media?.title?.userPreferred || otherEntry.media?.title?.romaji || otherEntry.media?.title?.english || myEntry.media?.title?.userPreferred || "Unknown";
 		const yourScore = myEntry.score || 0;
@@ -6759,8 +6855,26 @@
     <div class="status" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
     <div class="status" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
   `;
-		const link = row.querySelector(".title a");
+		const titleCell = row.querySelector(".title");
+		const link = titleCell?.querySelector("a") ?? null;
 		if (link) link.textContent = title;
+		const coverUrl = showCovers ? resolveCompareCoverUrl(otherEntry, myEntry) : "";
+		if (titleCell && link && coverUrl) {
+			titleCell.classList.add("ala-has-cover");
+			const img = document.createElement("img");
+			img.className = "ala-compare-cover";
+			img.src = coverUrl;
+			img.alt = "";
+			img.setAttribute("loading", "lazy");
+			img.setAttribute("decoding", "async");
+			img.width = 24;
+			img.height = 34;
+			img.addEventListener("error", () => {
+				img.remove();
+				titleCell.classList.remove("ala-has-cover");
+			}, { once: true });
+			titleCell.insertBefore(img, link);
+		}
 		row._alaCompareData = {
 			el: row,
 			title,
@@ -6842,11 +6956,13 @@
 		}
 		return customTable;
 	}
-	async function loadAllEntriesViaMediaList(ctx, rc, state, compareRoot, sidebar) {
+	async function loadAllEntriesViaMediaList(ctx, rc, state, compareRoot, sidebar, showCovers = true) {
 		if (state.isLoadingAll || state.isCompareLoaded || state.loadFailed || rc.signal.aborted) return;
 		state.isLoadingAll = true;
 		const abortState = { abort: false };
 		state.loadAbortState = abortState;
+		setNativeEmptySuppressed(true);
+		setMainLoadingState(compareRoot, true);
 		state.prefetchRelease?.();
 		const releasePrefetch = ctx.hooks.setPrefetchPaused(true);
 		state.prefetchRelease = releasePrefetch;
@@ -6887,11 +7003,13 @@
 				const myEntry = myMap.get(mediaId);
 				if (!myEntry) continue;
 				seenMediaIds.add(mediaId);
-				matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr));
+				matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
 			}
 			ctx.log.debug("Matched entries via MediaListCollection:", matchedNodes.length);
 			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes);
 			if (!customTable) return;
+			setMainLoadingState(compareRoot, false);
+			setNativeEmptySuppressed(false);
 			compareRoot.style.display = "none";
 			disableNativeScrollers(compareRoot);
 			state.lastProcessedCount = matchedNodes.length;
@@ -6901,6 +7019,7 @@
 		} catch (err) {
 			if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
 				state.loadFailed = true;
+				setNativeEmptySuppressed(false);
 				ctx.log.error("CompareView getMediaList error:", err);
 			}
 		} finally {
@@ -6911,6 +7030,8 @@
 			if (state.loadAbortState === abortState && !abortState.abort) {
 				state.isLoadingAll = false;
 				state.loadAbortState = null;
+				setMainLoadingState(compareRoot, false);
+				if (!state.isCompareLoaded) setNativeEmptySuppressed(false);
 				if (state.prefetchRelease) {
 					state.prefetchRelease();
 					state.prefetchRelease = null;
@@ -6927,6 +7048,13 @@
 		requiresReload: true,
 		title: "Compare View Improvements",
 		help: "Sort lists by title or scores, auto-load complete compare list, and filter by status with responsive mobile dropdown.",
+		options: [{
+			key: "compareViewCovers",
+			type: "toggle",
+			def: true,
+			title: "Show Cover Images",
+			help: "Display small anime/manga cover thumbnails to the left of each title in Compare View."
+		}],
 		debug: {
 			label: "Compare View",
 			title: "Compare View Debug",
@@ -6935,6 +7063,7 @@
 		setup(ctx) {
 			ctx.addStyle(COMPARE_CSS);
 			ctx.ownUi("#ala-compare-sidebar");
+			const showCovers = ctx.get("compareViewCovers");
 			const state = createCompareState();
 			ctx.hooks.blockRpc(createCompareRpcBlocker(state));
 			ctx.onRoute(() => isComparePage(), (rc) => {
@@ -6942,6 +7071,7 @@
 				state.currentRoute = rc.pathname;
 				resetCompareFilters(state);
 				cleanupCompareView(state);
+				setNativeEmptySuppressed(true);
 				const checkView = rc.debounce(() => {
 					if (state.disposed || state.isMutatingDOM || !isComparePage()) return;
 					if (state.isCompareLoaded) return;
@@ -6952,7 +7082,7 @@
 					if (!compareRoot.dataset.alaCompareInit || !state.isCompareLoaded && entries.length !== state.lastProcessedCount) {
 						state.lastProcessedCount = entries.length;
 						setupCompareView(rc, state, compareRoot, header, entries, (root, sidebar) => {
-							loadAllEntriesViaMediaList(ctx, rc, state, root, sidebar);
+							loadAllEntriesViaMediaList(ctx, rc, state, root, sidebar, showCovers);
 						});
 					}
 				}, 60);
@@ -11730,7 +11860,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		for (const item of subset) if (!superset.has(item)) return false;
 		return true;
 	}
-	var MEDIA_LIST_SINGLE_QUERY = `query ($userId: Int, $userName: String, $type: MediaType) {
+	var MEDIA_LIST_QUERY_PREFIX = `query ($userId: Int, $userName: String, $type: MediaType) {
       MediaListCollection(userId: $userId, userName: $userName, type: $type) {
         user { id name }
         lists {
@@ -11758,12 +11888,104 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
               chapters
               status
               title { userPreferred english romaji native }
+              coverImage { medium large extraLarge }`;
+	var MEDIA_LIST_QUERY_SUFFIX = `
             }
           }
         }
       }
     }`;
+	var MEDIA_LIST_SINGLE_QUERY = `${MEDIA_LIST_QUERY_PREFIX}${MEDIA_LIST_QUERY_SUFFIX}`;
 	var MEDIA_LIST_REQUIRED_FIELDS = extractSelectionPaths(parseRootSelection(MEDIA_LIST_SINGLE_QUERY)?.innerSelection ?? "") ?? new Set();
+	function validateSelectionDelimiters(snippet) {
+		let braceDepth = 0;
+		let parenDepth = 0;
+		let expectBlockContent = false;
+		for (let i = 0; i < snippet.length; i++) {
+			const ch = snippet[i];
+			if (/\s|,/.test(ch)) continue;
+			if (ch === "{") {
+				braceDepth++;
+				expectBlockContent = true;
+			} else if (ch === "}") {
+				if (braceDepth === 0 || expectBlockContent) return false;
+				braceDepth--;
+			} else if (ch === "(") parenDepth++;
+			else if (ch === ")") {
+				if (parenDepth === 0) return false;
+				parenDepth--;
+			} else expectBlockContent = false;
+		}
+		return braceDepth === 0 && parenDepth === 0;
+	}
+	function hasOnlySimpleSelectionTokens(snippet) {
+		let pos = 0;
+		const tokenRe = /[{}]|[a-zA-Z_][a-zA-Z0-9_]*/g;
+		let m;
+		while ((m = tokenRe.exec(snippet)) !== null) {
+			const gap = snippet.slice(pos, m.index);
+			if (!/^[\s,]*$/.test(gap)) return false;
+			pos = m.index + m[0].length;
+		}
+		return /^[\s,]*$/.test(snippet.slice(pos));
+	}
+	function resolveMediaListQuerySpec(mediaFields) {
+		const rawList = mediaFields == null ? [] : Array.isArray(mediaFields) ? mediaFields : [mediaFields];
+		const seen = new Set();
+		const cleanedParts = [];
+		for (const part of rawList) {
+			if (typeof part !== "string") throw new Error("Invalid mediaFields entry for getMediaList");
+			const stripped = part.replace(/#[^\r\n]*/g, "").trim();
+			if (!stripped || seen.has(stripped)) continue;
+			seen.add(stripped);
+			cleanedParts.push(stripped);
+		}
+		if (cleanedParts.length === 0) return {
+			query: MEDIA_LIST_SINGLE_QUERY,
+			requiredFields: MEDIA_LIST_REQUIRED_FIELDS,
+			extraPaths: null,
+			canUseCaches: true
+		};
+		const extraSelection = cleanedParts.join("\n              ");
+		if (extraSelection.includes("$") || extraSelection.includes("...") || !validateSelectionDelimiters(extraSelection)) throw new Error("Invalid mediaFields selection for getMediaList");
+		const query = `${MEDIA_LIST_QUERY_PREFIX}\n              ${extraSelection}${MEDIA_LIST_QUERY_SUFFIX}`;
+		if (/[:.@()]/.test(extraSelection)) {
+			if (!/[a-zA-Z_]/.test(extraSelection)) throw new Error("Invalid mediaFields selection for getMediaList");
+			return {
+				query,
+				requiredFields: MEDIA_LIST_REQUIRED_FIELDS,
+				extraPaths: null,
+				canUseCaches: false
+			};
+		}
+		const extraPaths = hasOnlySimpleSelectionTokens(extraSelection) ? extractSelectionPaths(extraSelection) : null;
+		if (!extraPaths || extraPaths.size === 0) throw new Error("Invalid mediaFields selection for getMediaList");
+		const requiredFields = new Set(MEDIA_LIST_REQUIRED_FIELDS);
+		for (const path of extraPaths) requiredFields.add(`lists.entries.media.${path}`);
+		return {
+			query,
+			requiredFields,
+			extraPaths,
+			canUseCaches: true
+		};
+	}
+	function hasRequestedMediaPaths(entries, extraPaths) {
+		if (entries.length === 0) return true;
+		const segmentsList = Array.from(extraPaths, (p) => p.split("."));
+		for (const entry of entries) {
+			const media = entry?.media;
+			if (!media || typeof media !== "object") return false;
+			for (const segments of segmentsList) {
+				let cur = media;
+				for (let i = 0; i < segments.length; i++) {
+					if (cur === null) break;
+					if (typeof cur !== "object" || !(segments[i] in cur)) return false;
+					cur = cur[segments[i]];
+				}
+			}
+		}
+		return true;
+	}
 	var AniList = (() => {
 		const limiter = new RateLimiter({
 			rate: 25,
@@ -12275,7 +12497,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				userName: optUserName ?? inferredName
 			};
 		}
-		function tryGetCachedMediaList(type, userId, userName) {
+		function tryGetCachedMediaList(type, userId, userName, querySpec) {
+			if (!querySpec.canUseCaches) return null;
 			const win = pageWin();
 			const t = type.toUpperCase();
 			const id = userId;
@@ -12290,7 +12513,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (resolvedName) entityKeys.push(`MediaListCollection:${t}:${resolvedName}`);
 			for (const k of entityKeys) {
 				const cached = entityCache.get(k);
-				if (cached && Date.now() - cached.time < ENTITY_TTL && cached.data?.MediaListCollection && cached.data.MediaListCollection.hasNextChunk !== true && cached.fields && isSubsetOf(MEDIA_LIST_REQUIRED_FIELDS, cached.fields)) {
+				if (cached && Date.now() - cached.time < ENTITY_TTL && cached.data?.MediaListCollection && cached.data.MediaListCollection.hasNextChunk !== true && cached.fields && isSubsetOf(querySpec.requiredFields, cached.fields)) {
 					anilistLog.debug("🎯 Cache HIT for MediaListCollection via entityCache:", k);
 					return formatMediaListResult(cached.data.MediaListCollection);
 				}
@@ -12304,8 +12527,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						const json = JSON.parse(raw);
 						const mlc = json?.data?.MediaListCollection || json?.MediaListCollection;
 						if (isValidFastLoadMediaList(mlc)) {
-							anilistLog.debug(viaScan ? "🎯 Cache HIT for MediaListCollection via FastLoad GQL store (scan):" : "🎯 Cache HIT for MediaListCollection via FastLoad GQL store:", k);
-							return formatMediaListResult(mlc);
+							const formatted = formatMediaListResult(mlc);
+							if (!querySpec.extraPaths || hasRequestedMediaPaths(formatted.allEntries, querySpec.extraPaths)) {
+								anilistLog.debug(viaScan ? "🎯 Cache HIT for MediaListCollection via FastLoad GQL store (scan):" : "🎯 Cache HIT for MediaListCollection via FastLoad GQL store:", k);
+								return formatted;
+							}
 						}
 					} catch (_) {}
 					return null;
@@ -12333,7 +12559,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					if (!cached || Date.now() - cached.time >= 3e5 || !cached.msg) return null;
 					try {
 						const result = parseRpcMediaList(cached.msg.result ?? cached.msg);
-						if (result && result.allEntries.length > 0) {
+						if (result && result.allEntries.length > 0 && (!querySpec.extraPaths || hasRequestedMediaPaths(result.allEntries, querySpec.extraPaths))) {
 							anilistLog.debug(viaScan ? "🎯 Cache HIT for MediaListCollection via FastLoad RPC cache (scan):" : "🎯 Cache HIT for MediaListCollection via FastLoad RPC cache:", k);
 							return result;
 						}
@@ -12363,14 +12589,15 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			throwIfAborted(options?.signal);
 			const { userId, userName } = resolveMediaListTarget(target, options);
 			if (!userId && !userName) throw new Error("Invalid AniList user target for getMediaList");
+			const querySpec = resolveMediaListQuerySpec(options?.mediaFields);
 			if (!options?.forceFresh) {
-				const cached = tryGetCachedMediaList(type, userId, userName);
+				const cached = tryGetCachedMediaList(type, userId, userName, querySpec);
 				if (cached) return cached;
 			}
 			const win = pageWin();
 			const bridge = safeBridge(() => CoreHooks.getCacheBridge()) ?? null;
 			const rpcInflight = safeBridge(() => bridge ? bridge.getRpcInflight() : win.__ALFL_RPC_INFLIGHT__);
-			if (rpcInflight && !options?.forceFresh) {
+			if (rpcInflight && !options?.forceFresh && querySpec.canUseCaches) {
 				const t = type.toUpperCase();
 				const userMap = safeBridge(() => bridge ? bridge.getUserMap() : win.__ALFL_USER_MAP__);
 				const idMap = safeBridge(() => bridge ? bridge.getIdMap() : win.__ALFL_ID_MAP__);
@@ -12391,7 +12618,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						})]), options?.signal);
 						throwIfAborted(options?.signal);
 						const parsed = parseRpcMediaList(msg?.result ?? msg);
-						if (parsed && parsed.allEntries.length > 0) {
+						if (parsed && parsed.allEntries.length > 0 && (!querySpec.extraPaths || hasRequestedMediaPaths(parsed.allEntries, querySpec.extraPaths))) {
 							anilistLog.debug("🎯 Cache HIT from completed in-flight FastLoad RPC prefetch:", k);
 							return parsed;
 						}
@@ -12423,11 +12650,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					if (res) return res;
 				}
 			}
-			const mlc = (await query(MEDIA_LIST_SINGLE_QUERY, {
+			const queryVars = {
 				userId: userId || void 0,
 				userName: userId ? void 0 : userName || void 0,
 				type
-			}, {
+			};
+			const mlc = (await query(querySpec.query, queryVars, {
 				forceFresh: options?.forceFresh,
 				signal: options?.signal
 			}))?.MediaListCollection;

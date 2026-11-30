@@ -532,6 +532,12 @@ export interface MediaListEntryItem {
       romaji?: string;
       native?: string;
     };
+    coverImage?: {
+      medium?: string;
+      large?: string;
+      extraLarge?: string;
+    };
+    [extraField: string]: any;
   };
 }
 
@@ -573,7 +579,13 @@ export interface AniListClient {
   getMediaList: (
     target: number | string,
     type?: 'ANIME' | 'MANGA',
-    options?: { forceFresh?: boolean; userId?: number; userName?: string; signal?: AbortSignal }
+    options?: {
+      forceFresh?: boolean;
+      userId?: number;
+      userName?: string;
+      signal?: AbortSignal;
+      mediaFields?: string | readonly string[];
+    }
   ) => Promise<MediaListResult>;
   viewer: (forceFresh?: boolean, opts?: { signal?: AbortSignal }) => Promise<ViewerInfo | null>;
   clearViewer: () => void;

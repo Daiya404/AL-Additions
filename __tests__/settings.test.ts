@@ -286,8 +286,9 @@ describe('Settings: Legacy Key Parity & Registry Guarantees', () => {
 
     const legacyKeySet = new Set(legacyKeys.map((k) => k.key));
     const addedKeys = INITIAL_REGISTERED_KEYS.filter((k) => !legacyKeySet.has(k));
-    expect(addedKeys).toEqual(['debug', 'manualOverridesEnabled']);
-    expect(INITIAL_REGISTERED_KEYS).toHaveLength(29);
+    expect(addedKeys).toEqual(['compareViewCovers', 'debug', 'manualOverridesEnabled']);
+    expect(INITIAL_REGISTERED_KEYS).toHaveLength(30);
+    expect(ROWS.compareViewCovers).toMatchObject({ type: 'toggle', def: true });
   });
 
   it('rolls back atomically when any option key collides during Settings.register', () => {

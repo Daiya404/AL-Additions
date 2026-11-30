@@ -452,7 +452,7 @@ function isSubsetOf(subset: Set<string>, superset: Set<string>): boolean {
   return true;
 }
 
-const MEDIA_LIST_SINGLE_QUERY = `query ($userId: Int, $userName: String, $type: MediaType) {
+const MEDIA_LIST_QUERY_PREFIX = `query ($userId: Int, $userName: String, $type: MediaType) {
       MediaListCollection(userId: $userId, userName: $userName, type: $type) {
         user { id name }
         lists {
@@ -480,14 +480,146 @@ const MEDIA_LIST_SINGLE_QUERY = `query ($userId: Int, $userName: String, $type: 
               chapters
               status
               title { userPreferred english romaji native }
+              coverImage { medium large extraLarge }`;
+
+const MEDIA_LIST_QUERY_SUFFIX = `
             }
           }
         }
       }
     }`;
 
+const MEDIA_LIST_SINGLE_QUERY = `${MEDIA_LIST_QUERY_PREFIX}${MEDIA_LIST_QUERY_SUFFIX}`;
+
 const MEDIA_LIST_REQUIRED_FIELDS: Set<string> =
   extractSelectionPaths(parseRootSelection(MEDIA_LIST_SINGLE_QUERY)?.innerSelection ?? '') ?? new Set();
+
+interface MediaListQuerySpec {
+  query: string;
+  requiredFields: Set<string>;
+  extraPaths: Set<string> | null;
+  canUseCaches: boolean;
+}
+
+function validateSelectionDelimiters(snippet: string): boolean {
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let expectBlockContent = false;
+  for (let i = 0; i < snippet.length; i++) {
+    const ch = snippet[i];
+    if (/\s|,/.test(ch)) continue;
+    if (ch === '{') {
+      braceDepth++;
+      expectBlockContent = true;
+    } else if (ch === '}') {
+      if (braceDepth === 0 || expectBlockContent) return false;
+      braceDepth--;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')') {
+      if (parenDepth === 0) return false;
+      parenDepth--;
+    } else {
+      expectBlockContent = false;
+    }
+  }
+  return braceDepth === 0 && parenDepth === 0;
+}
+
+function hasOnlySimpleSelectionTokens(snippet: string): boolean {
+  let pos = 0;
+  const tokenRe = /[{}]|[a-zA-Z_][a-zA-Z0-9_]*/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(snippet)) !== null) {
+    const gap = snippet.slice(pos, m.index);
+    if (!/^[\s,]*$/.test(gap)) return false;
+    pos = m.index + m[0].length;
+  }
+  return /^[\s,]*$/.test(snippet.slice(pos));
+}
+
+function resolveMediaListQuerySpec(mediaFields?: string | readonly string[]): MediaListQuerySpec {
+  const rawList = mediaFields == null ? [] : Array.isArray(mediaFields) ? mediaFields : [mediaFields];
+  const seen = new Set<string>();
+  const cleanedParts: string[] = [];
+
+  for (const part of rawList) {
+    if (typeof part !== 'string') {
+      throw new Error('Invalid mediaFields entry for getMediaList');
+    }
+    const stripped = part.replace(/#[^\r\n]*/g, '').trim();
+    if (!stripped || seen.has(stripped)) continue;
+    seen.add(stripped);
+    cleanedParts.push(stripped);
+  }
+
+  if (cleanedParts.length === 0) {
+    return {
+      query: MEDIA_LIST_SINGLE_QUERY,
+      requiredFields: MEDIA_LIST_REQUIRED_FIELDS,
+      extraPaths: null,
+      canUseCaches: true
+    };
+  }
+
+  const extraSelection = cleanedParts.join('\n              ');
+  if (extraSelection.includes('$') || extraSelection.includes('...') || !validateSelectionDelimiters(extraSelection)) {
+    throw new Error('Invalid mediaFields selection for getMediaList');
+  }
+
+  const query = `${MEDIA_LIST_QUERY_PREFIX}\n              ${extraSelection}${MEDIA_LIST_QUERY_SUFFIX}`;
+
+  if (/[:.@()]/.test(extraSelection)) {
+    if (!/[a-zA-Z_]/.test(extraSelection)) {
+      throw new Error('Invalid mediaFields selection for getMediaList');
+    }
+    return {
+      query,
+      requiredFields: MEDIA_LIST_REQUIRED_FIELDS,
+      extraPaths: null,
+      canUseCaches: false
+    };
+  }
+
+  const extraPaths = hasOnlySimpleSelectionTokens(extraSelection)
+    ? extractSelectionPaths(extraSelection)
+    : null;
+  if (!extraPaths || extraPaths.size === 0) {
+    throw new Error('Invalid mediaFields selection for getMediaList');
+  }
+
+  const requiredFields = new Set(MEDIA_LIST_REQUIRED_FIELDS);
+  for (const path of extraPaths) {
+    requiredFields.add(`lists.entries.media.${path}`);
+  }
+
+  return {
+    query,
+    requiredFields,
+    extraPaths,
+    canUseCaches: true
+  };
+}
+
+function hasRequestedMediaPaths(entries: MediaListEntryItem[], extraPaths: Set<string>): boolean {
+  if (entries.length === 0) return true;
+  const segmentsList = Array.from(extraPaths, (p) => p.split('.'));
+  for (const entry of entries) {
+    const media = entry?.media;
+    if (!media || typeof media !== 'object') return false;
+    for (const segments of segmentsList) {
+      let cur: any = media;
+      for (let i = 0; i < segments.length; i++) {
+        if (cur === null) break;
+        if (typeof cur !== 'object' || !(segments[i] in cur)) {
+          return false;
+        }
+        cur = cur[segments[i]];
+      }
+    }
+  }
+  return true;
+}
 
 export const AniList = (() => {
   const limiter = new RateLimiter({ rate: 25, max: 90, burst: 1, persistKey: 'ala_anilist_api_resume_at' });
@@ -1208,9 +1340,11 @@ export const AniList = (() => {
 
   function tryGetCachedMediaList(
     type: 'ANIME' | 'MANGA',
-    userId?: number,
-    userName?: string
+    userId: number | undefined,
+    userName: string | undefined,
+    querySpec: MediaListQuerySpec
   ): MediaListResult | null {
+    if (!querySpec.canUseCaches) return null;
     const win = pageWin();
     const t = type.toUpperCase();
     const id = userId;
@@ -1238,7 +1372,7 @@ export const AniList = (() => {
         cached.data?.MediaListCollection &&
         cached.data.MediaListCollection.hasNextChunk !== true &&
         cached.fields &&
-        isSubsetOf(MEDIA_LIST_REQUIRED_FIELDS, cached.fields)
+        isSubsetOf(querySpec.requiredFields, cached.fields)
       ) {
         anilistLog.debug('🎯 Cache HIT for MediaListCollection via entityCache:', k);
         return formatMediaListResult(cached.data.MediaListCollection);
@@ -1256,13 +1390,16 @@ export const AniList = (() => {
           const json = JSON.parse(raw);
           const mlc = json?.data?.MediaListCollection || json?.MediaListCollection;
           if (isValidFastLoadMediaList(mlc)) {
-            anilistLog.debug(
-              viaScan
-                ? '🎯 Cache HIT for MediaListCollection via FastLoad GQL store (scan):'
-                : '🎯 Cache HIT for MediaListCollection via FastLoad GQL store:',
-              k
-            );
-            return formatMediaListResult(mlc);
+            const formatted = formatMediaListResult(mlc);
+            if (!querySpec.extraPaths || hasRequestedMediaPaths(formatted.allEntries, querySpec.extraPaths)) {
+              anilistLog.debug(
+                viaScan
+                  ? '🎯 Cache HIT for MediaListCollection via FastLoad GQL store (scan):'
+                  : '🎯 Cache HIT for MediaListCollection via FastLoad GQL store:',
+                k
+              );
+              return formatted;
+            }
           }
         } catch (_) {}
         return null;
@@ -1298,7 +1435,11 @@ export const AniList = (() => {
         try {
           const payload = cached.msg.result ?? cached.msg;
           const result = parseRpcMediaList(payload);
-          if (result && result.allEntries.length > 0) {
+          if (
+            result &&
+            result.allEntries.length > 0 &&
+            (!querySpec.extraPaths || hasRequestedMediaPaths(result.allEntries, querySpec.extraPaths))
+          ) {
             anilistLog.debug(
               viaScan
                 ? '🎯 Cache HIT for MediaListCollection via FastLoad RPC cache (scan):'
@@ -1338,7 +1479,13 @@ export const AniList = (() => {
   async function getMediaList(
     target: number | string,
     type: 'ANIME' | 'MANGA' = 'ANIME',
-    options?: { forceFresh?: boolean; userId?: number; userName?: string; signal?: AbortSignal }
+    options?: {
+      forceFresh?: boolean;
+      userId?: number;
+      userName?: string;
+      signal?: AbortSignal;
+      mediaFields?: string | readonly string[];
+    }
   ): Promise<MediaListResult> {
     throwIfAborted(options?.signal);
     const { userId, userName } = resolveMediaListTarget(target, options);
@@ -1346,8 +1493,10 @@ export const AniList = (() => {
       throw new Error('Invalid AniList user target for getMediaList');
     }
 
+    const querySpec = resolveMediaListQuerySpec(options?.mediaFields);
+
     if (!options?.forceFresh) {
-      const cached = tryGetCachedMediaList(type, userId, userName);
+      const cached = tryGetCachedMediaList(type, userId, userName, querySpec);
       if (cached) {
         return cached;
       }
@@ -1358,7 +1507,7 @@ export const AniList = (() => {
     const rpcInflight: Map<string, { promise: Promise<any> }> | undefined = safeBridge(() =>
       bridge ? bridge.getRpcInflight() : win.__ALFL_RPC_INFLIGHT__
     );
-    if (rpcInflight && !options?.forceFresh) {
+    if (rpcInflight && !options?.forceFresh && querySpec.canUseCaches) {
       const t = type.toUpperCase();
       const userMap: Map<string, number> | undefined = safeBridge(() =>
         bridge ? bridge.getUserMap() : win.__ALFL_USER_MAP__
@@ -1392,7 +1541,11 @@ export const AniList = (() => {
           throwIfAborted(options?.signal);
           const payload = msg?.result ?? msg;
           const parsed = parseRpcMediaList(payload);
-          if (parsed && parsed.allEntries.length > 0) {
+          if (
+            parsed &&
+            parsed.allEntries.length > 0 &&
+            (!querySpec.extraPaths || hasRequestedMediaPaths(parsed.allEntries, querySpec.extraPaths))
+          ) {
             anilistLog.debug('🎯 Cache HIT from completed in-flight FastLoad RPC prefetch:', k);
             return parsed;
           }
@@ -1440,7 +1593,7 @@ export const AniList = (() => {
     };
 
     const data = await query<{ MediaListCollection: MediaListCollectionData }>(
-      MEDIA_LIST_SINGLE_QUERY,
+      querySpec.query,
       queryVars,
       { forceFresh: options?.forceFresh, signal: options?.signal }
     );

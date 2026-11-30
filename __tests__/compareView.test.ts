@@ -989,3 +989,272 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
     }
   });
 });
+
+describe('compareView: cover thumbnails & toggle', () => {
+  function createMockEnv(getMediaListImpl: (target: number | string) => Promise<any>) {
+    const ac = new AbortController();
+    const cleanups: Array<() => void> = [];
+    const ctx = {
+      session: AniList.session,
+      hooks: {
+        getCacheBridge: () => null,
+        setPrefetchPaused: () => () => {}
+      },
+      log: {
+        label: 'Compare View',
+        title: 'Compare View Debug',
+        canDebug: true,
+        enabled: () => false,
+        debug: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+        channel: vi.fn()
+      }
+    } as any;
+    const rc = {
+      url: new URL(location.href),
+      pathname: location.pathname,
+      match: null,
+      signal: ac.signal,
+      onCleanup: (fn: () => void) => cleanups.push(fn),
+      listen: () => () => {},
+      timeout: () => () => {},
+      api: {
+        viewer: vi.fn().mockResolvedValue(null),
+        getMediaList: vi.fn(getMediaListImpl)
+      }
+    } as any;
+
+    const container = document.createElement('div');
+    container.className = 'content container';
+    const compareRoot = document.createElement('div');
+    compareRoot.className = 'compare';
+    const header = document.createElement('div');
+    header.className = 'entry header';
+    header.innerHTML = `
+      <div class="title">Title</div>
+      <div class="score">Your Score</div>
+      <div class="score">Other Score</div>
+      <div class="status">Your Status</div>
+      <div class="status">Other Status</div>
+    `;
+    compareRoot.appendChild(header);
+    container.appendChild(compareRoot);
+    document.body.appendChild(container);
+
+    const state = createCompareState();
+    let sidebarRef!: HTMLElement;
+    setupCompareView(rc, state, compareRoot, header, [], (_root, sidebar) => {
+      sidebarRef = sidebar;
+    });
+
+    const cleanup = () => {
+      ac.abort();
+      for (const fn of [...cleanups].reverse()) fn();
+      cleanupCompareView(state);
+      delete (window as any).__NUXT__;
+      history.replaceState({}, '', '/');
+      document.body.innerHTML = '';
+    };
+
+    return { ctx, rc, state, compareRoot, sidebar: sidebarRef, cleanup };
+  }
+
+  it('renders lazy-loaded cover thumbnails on the left of titles while preserving mediaId/entryData/sorting and removing broken images', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/mangalist/compare');
+
+    const myEntries = [
+      {
+        mediaId: 11,
+        score: 9,
+        status: 'COMPLETED',
+        media: {
+          title: { userPreferred: 'Berserk' },
+          coverImage: { medium: 'https://s4.anilist.co/cover/berserk.jpg' }
+        }
+      },
+      {
+        mediaId: 22,
+        score: 8,
+        status: 'CURRENT',
+        media: {
+          title: { userPreferred: 'Akira' },
+          coverImage: { large: 'https://s4.anilist.co/cover/akira-large.jpg' }
+        }
+      },
+      {
+        mediaId: 33,
+        score: 7,
+        status: 'PLANNING',
+        media: {
+          title: { userPreferred: 'Unsafe Link' },
+          coverImage: { medium: 'javascript:alert(1)' }
+        }
+      }
+    ];
+    const otherEntries = [
+      {
+        mediaId: 11,
+        score: 10,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Berserk' }, coverImage: { medium: 'https://s4.anilist.co/cover/berserk.jpg' } }
+      },
+      {
+        mediaId: 22,
+        score: 7,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Akira' } }
+      },
+      {
+        mediaId: 33,
+        score: 6,
+        status: 'CURRENT',
+        media: { title: { userPreferred: 'Unsafe Link' } }
+      }
+    ];
+
+    const env = createMockEnv((target) =>
+      Promise.resolve({
+        user: target === 100 ? { id: 100, name: 'MeUser' } : { id: 202, name: 'OtherUser' },
+        allEntries: target === 100 ? myEntries : otherEntries
+      })
+    );
+
+    try {
+      await loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, true);
+
+      const rows = Array.from(document.querySelectorAll<HTMLElement>('#ala-compare-table .entry:not(.header)'));
+      expect(rows).toHaveLength(3);
+
+      const firstTitle = rows[0].querySelector<HTMLElement>('.title')!;
+      expect(firstTitle.classList.contains('ala-has-cover')).toBe(true);
+      const firstImg = firstTitle.firstElementChild as HTMLImageElement;
+      expect(firstImg.tagName).toBe('IMG');
+      expect(firstImg.className).toBe('ala-compare-cover');
+      expect(firstImg.src).toBe('https://s4.anilist.co/cover/berserk.jpg');
+      expect(firstImg.getAttribute('loading')).toBe('lazy');
+      expect(firstImg.getAttribute('decoding')).toBe('async');
+      expect(firstImg.getAttribute('alt')).toBe('');
+      expect(firstImg.getAttribute('width')).toBe('24');
+      expect(firstImg.getAttribute('height')).toBe('34');
+      expect(getEntryMediaId(rows[0])).toBe(11);
+      expect(getEntryData(rows[0]).title).toBe('Berserk');
+
+      // Falls back to myEntry.media.coverImage.large when otherEntry lacks coverImage
+      const secondImg = rows[1].querySelector<HTMLImageElement>('.title img.ala-compare-cover');
+      expect(secondImg?.src).toBe('https://s4.anilist.co/cover/akira-large.jpg');
+
+      // Unsafe non-HTTP(S) URLs are rejected cleanly
+      const thirdTitle = rows[2].querySelector<HTMLElement>('.title')!;
+      expect(thirdTitle.classList.contains('ala-has-cover')).toBe(false);
+      expect(thirdTitle.querySelector('img')).toBeNull();
+
+      // Broken cover error removes the thumbnail and .ala-has-cover class cleanly
+      firstImg.dispatchEvent(new Event('error'));
+      expect(firstTitle.querySelector('img')).toBeNull();
+      expect(firstTitle.classList.contains('ala-has-cover')).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('omits cover thumbnails when showCovers is false', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    const env = createMockEnv(() =>
+      Promise.resolve({
+        user: { id: 100, name: 'MeUser' },
+        allEntries: [
+          {
+            mediaId: 44,
+            score: 9,
+            status: 'COMPLETED',
+            media: {
+              title: { userPreferred: 'Frieren' },
+              coverImage: { medium: 'https://s4.anilist.co/cover/frieren.jpg' }
+            }
+          }
+        ]
+      })
+    );
+
+    try {
+      await loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, false);
+
+      const titleCell = document.querySelector<HTMLElement>('#ala-compare-table .entry:not(.header) .title')!;
+      expect(titleCell.classList.contains('ala-has-cover')).toBe(false);
+      expect(titleCell.querySelector('img')).toBeNull();
+      expect(titleCell.querySelector('a')?.textContent).toBe('Frieren');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('suppresses premature native no-results and shows main loading box while loading, then restores real empty/loaded state', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    let resolveList!: (val: any) => void;
+    const pendingPromise = new Promise((r) => {
+      resolveList = r;
+    });
+    const env = createMockEnv(() => pendingPromise);
+    const nativeNoResults = document.createElement('div');
+    nativeNoResults.className = 'no-results';
+    nativeNoResults.textContent = "You don't have any anime in common ｡ﾟヽ(ﾟ´Д｀)ﾉﾟ｡";
+    env.compareRoot.appendChild(nativeNoResults);
+
+    try {
+      const loadPromise = loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, true);
+
+      expect(document.documentElement.classList.contains('ala-compare-suppress-native-empty')).toBe(true);
+      const main = env.compareRoot.closest('.ala-compare-main')!;
+      expect(main.classList.contains('ala-is-loading')).toBe(true);
+      const loadingBox = document.getElementById('ala-compare-loading-box');
+      expect(loadingBox).not.toBeNull();
+      expect(loadingBox?.textContent).toContain('Loading compare list...');
+
+      // Resolve with genuinely empty lists -> removes loading box/suppression and shows verified #ala-compare-table .no-results
+      resolveList({
+        user: { id: 100, name: 'MeUser' },
+        allEntries: []
+      });
+      await loadPromise;
+
+      expect(document.documentElement.classList.contains('ala-compare-suppress-native-empty')).toBe(false);
+      expect(main.classList.contains('ala-is-loading')).toBe(false);
+      expect(document.getElementById('ala-compare-loading-box')).toBeNull();
+      expect(document.querySelector('#ala-compare-table .no-results')?.textContent).toContain('anime in common');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('clears loading box and native empty suppression when loading fails and falls back', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    let rejectList!: (err: Error) => void;
+    const failingPromise = new Promise((_, rej) => {
+      rejectList = rej;
+    });
+    const env = createMockEnv(() => failingPromise);
+
+    try {
+      const loadPromise = loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, true);
+      expect(document.documentElement.classList.contains('ala-compare-suppress-native-empty')).toBe(true);
+      expect(document.getElementById('ala-compare-loading-box')).not.toBeNull();
+
+      rejectList(new Error('Network error'));
+      await loadPromise;
+
+      expect(env.state.loadFailed).toBe(true);
+      expect(document.documentElement.classList.contains('ala-compare-suppress-native-empty')).toBe(false);
+      expect(document.getElementById('ala-compare-loading-box')).toBeNull();
+    } finally {
+      env.cleanup();
+    }
+  });
+});
