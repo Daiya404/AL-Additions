@@ -420,6 +420,27 @@ export interface GqlFetchEvent {
 export type GqlFetchListener = (event: GqlFetchEvent) => void;
 export type RpcBlocker = (query: string, variables: Record<string, any>) => boolean;
 
+export interface GqlInterceptContext {
+  url: string;
+  query: string;
+  variables: Record<string, any>;
+  operationName?: string;
+  status: number;
+  ok: boolean;
+  data: any;
+  errors?: readonly { message?: string; [key: string]: any }[];
+  signal?: AbortSignal;
+}
+
+export interface GqlInterceptResult {
+  data?: any;
+  errors?: readonly { message?: string; [key: string]: any }[];
+}
+
+export type GqlResponseInterceptor = (
+  ctx: GqlInterceptContext
+) => GqlInterceptResult | null | undefined | void | Promise<GqlInterceptResult | null | undefined | void>;
+
 export interface FastLoadCacheBridge {
   getGqlStore: () => Map<string, any> | undefined;
   getRpcCache: () => Map<string, any> | undefined;
@@ -439,9 +460,13 @@ export interface CoreHooksApi {
   registerCacheBridge(bridge: FastLoadCacheBridge): CleanupFn;
   getCacheBridge(): FastLoadCacheBridge | null;
   markFetchOwner(active: boolean): CleanupFn;
+  markWorkerOwner(active: boolean): CleanupFn;
   hasGqlFetchSubscribers(): boolean;
   emitGqlFetch(event: GqlFetchEvent): void;
   onGqlFetch(cb: GqlFetchListener): CleanupFn;
+  hasGqlInterceptors(): boolean;
+  interceptGql(fn: GqlResponseInterceptor): CleanupFn;
+  applyGqlInterceptors(ctx: GqlInterceptContext): Promise<GqlInterceptResult | null>;
   blockRpc(fn: RpcBlocker): CleanupFn;
   isRpcBlocked(query: string, variables: Record<string, any>): boolean;
   setPrefetchPaused(paused: boolean): CleanupFn;
@@ -712,6 +737,231 @@ export interface FeatureAccounts<TAccountId extends string = never> {
   watch: (id: TAccountId, cb: (connected: boolean) => void) => CleanupFn;
 }
 
+export type CatalogEntity =
+  | 'Media:ANIME'
+  | 'Media:MANGA'
+  | 'Character'
+  | 'Staff'
+  | 'User'
+  | 'Studio';
+
+export interface CatalogFuzzyDate {
+  year?: number | null;
+  month?: number | null;
+  day?: number | null;
+}
+
+export interface CatalogMediaBaseSchema {
+  id: number;
+  idMal?: number | null;
+  type?: 'ANIME' | 'MANGA' | string;
+  title?: {
+    romaji?: string | null;
+    english?: string | null;
+    native?: string | null;
+    userPreferred?: string | null;
+  } | null;
+  synonyms?: string[] | null;
+  genres?: string[] | null;
+  tags?: Array<{
+    name: string;
+    rank?: number | null;
+    isMediaSpoiler?: boolean | null;
+  }> | null;
+  format?: string | null;
+  status?: string | null;
+  countryOfOrigin?: string | null;
+  source?: string | null;
+  externalLinks?: Array<{
+    id?: number | null;
+    site?: string | null;
+    url?: string | null;
+    type?: string | null;
+  }> | null;
+  popularity?: number | null;
+  averageScore?: number | null;
+  meanScore?: number | null;
+  favourites?: number | null;
+  isAdult?: boolean | null;
+  siteUrl?: string | null;
+  startDate?: CatalogFuzzyDate | null;
+  endDate?: CatalogFuzzyDate | null;
+  coverImage?: {
+    medium?: string | null;
+    large?: string | null;
+    extraLarge?: string | null;
+    color?: string | null;
+  } | null;
+  bannerImage?: string | null;
+  studios?: {
+    nodes?: Array<{
+      id: number;
+      name?: string | null;
+      isAnimationStudio?: boolean | null;
+    }> | null;
+  } | null;
+  characters?: {
+    nodes?: Array<{
+      id: number;
+      name?: {
+        full?: string | null;
+        native?: string | null;
+        userPreferred?: string | null;
+      } | null;
+      image?: {
+        medium?: string | null;
+      } | null;
+    }> | null;
+  } | null;
+}
+
+export interface CatalogMediaAnimeSchema extends CatalogMediaBaseSchema {
+  episodes?: number | null;
+  duration?: number | null;
+  season?: string | null;
+  seasonYear?: number | null;
+  nextAiringEpisode?: {
+    episode?: number | null;
+    airingAt?: number | null;
+    timeUntilAiring?: number | null;
+  } | null;
+}
+
+export interface CatalogMediaMangaSchema extends CatalogMediaBaseSchema {
+  chapters?: number | null;
+  volumes?: number | null;
+}
+
+export interface CatalogCharacterSchema {
+  id: number;
+  name?: {
+    first?: string | null;
+    middle?: string | null;
+    last?: string | null;
+    full?: string | null;
+    native?: string | null;
+    alternative?: string[] | null;
+    alternativeSpoiler?: string[] | null;
+    userPreferred?: string | null;
+  } | null;
+  image?: {
+    medium?: string | null;
+    large?: string | null;
+  } | null;
+  gender?: string | null;
+  favourites?: number | null;
+  siteUrl?: string | null;
+}
+
+export interface CatalogStaffSchema {
+  id: number;
+  name?: {
+    first?: string | null;
+    middle?: string | null;
+    last?: string | null;
+    full?: string | null;
+    native?: string | null;
+    alternative?: string[] | null;
+    userPreferred?: string | null;
+  } | null;
+  image?: {
+    medium?: string | null;
+    large?: string | null;
+  } | null;
+  languageV2?: string | null;
+  primaryOccupations?: string[] | null;
+  gender?: string | null;
+  favourites?: number | null;
+  siteUrl?: string | null;
+}
+
+export interface CatalogUserSchema {
+  id: number;
+  name?: string | null;
+  avatar?: {
+    medium?: string | null;
+    large?: string | null;
+  } | null;
+  siteUrl?: string | null;
+}
+
+export interface CatalogStudioSchema {
+  id: number;
+  name?: string | null;
+  isAnimationStudio?: boolean | null;
+  favourites?: number | null;
+  siteUrl?: string | null;
+}
+
+export interface CatalogSchemaMap {
+  'Media:ANIME': CatalogMediaAnimeSchema;
+  'Media:MANGA': CatalogMediaMangaSchema;
+  Character: CatalogCharacterSchema;
+  Staff: CatalogStaffSchema;
+  User: CatalogUserSchema;
+  Studio: CatalogStudioSchema;
+}
+
+export type CatalogSelectionFor<T> = {
+  readonly [K in keyof T]?: NonNullable<T[K]> extends readonly (infer U)[]
+    ? U extends object
+      ? boolean | CatalogSelectionFor<U>
+      : boolean
+    : NonNullable<T[K]> extends object
+      ? boolean | CatalogSelectionFor<NonNullable<T[K]>>
+      : boolean;
+};
+
+export type CatalogProjectedItem<T, S> = {
+  [K in keyof S & keyof T]?: true extends S[K]
+    ? T[K]
+    : NonNullable<T[K]> extends readonly (infer U)[]
+      ? U extends object
+        ? CatalogProjectedItem<U, S[K]>[] | Extract<T[K], null | undefined>
+        : T[K]
+      : NonNullable<T[K]> extends object
+        ? CatalogProjectedItem<NonNullable<T[K]>, S[K]> | Extract<T[K], null | undefined>
+        : T[K];
+};
+
+export type CatalogProjected<T, S> = {
+  id: number;
+} & CatalogProjectedItem<T, S>;
+
+export interface CatalogSubscribeOptions {
+  seedTop?: number;
+}
+
+export interface CatalogStats {
+  entity: CatalogEntity;
+  count: number;
+  completeCount: number;
+  seedTop: number;
+  seedFloorReached: boolean;
+  maxSeenId: number;
+  nextSeedPage: number;
+  compactionPending: boolean;
+}
+
+export interface CatalogHandle<TItem = Record<string, any>> {
+  readonly entity: CatalogEntity;
+  getAll: (opts?: { signal?: AbortSignal }) => Promise<TItem[]>;
+  getByIds: (ids: readonly number[], opts?: { signal?: AbortSignal }) => Promise<TItem[]>;
+  hydrate: (ids: readonly number[], opts?: { forceFresh?: boolean; signal?: AbortSignal }) => Promise<TItem[]>;
+  getStats: () => Promise<CatalogStats>;
+  onUpdate: (cb: () => void) => CleanupFn;
+  clear: () => Promise<void>;
+  unsubscribe: CleanupFn;
+}
+
+export interface CatalogApi {
+  subscribe: <K extends CatalogEntity, const S extends CatalogSelectionFor<CatalogSchemaMap[K]>>(
+    entity: K,
+    select: S,
+    opts?: CatalogSubscribeOptions
+  ) => CatalogHandle<CatalogProjected<CatalogSchemaMap[K], S>>;
+}
+
 export interface FeatureContext<
   TCanDebug extends boolean = false,
   TAccountId extends string = never
@@ -769,6 +1019,7 @@ export interface FeatureContext<
   services: FeatureServices;
   events: FeatureEvents;
   hooks: CoreHooksApi;
+  catalog: CatalogApi;
   log: FeatureLogView<TCanDebug>;
   setStandalonePaused: (paused: boolean) => void;
 }

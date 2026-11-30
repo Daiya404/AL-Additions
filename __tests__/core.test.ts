@@ -39,8 +39,14 @@ async function loadFreshKernel() {
   };
 }
 
+const ORIG_SET_TIMEOUT = globalThis.setTimeout;
+const ORIG_CLEAR_TIMEOUT = globalThis.clearTimeout;
+
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
+  globalThis.setTimeout = ORIG_SET_TIMEOUT;
+  globalThis.clearTimeout = ORIG_CLEAR_TIMEOUT;
 });
 
 describe('Core Microkernel: Registration, Statuses & Boot Order', () => {
@@ -2278,5 +2284,62 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     document.querySelector<HTMLButtonElement>('#ala-alert-manual-clean .ala-core-alert-ok')!.click();
     await expect(manualAlertP).resolves.toBeUndefined();
     expect(removeAlertSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+  });
+
+  it('provides lifecycle-bound ctx.catalog.subscribe and auto-unsubscribes on disposeFeature', async () => {
+    const { bus, registry, settings } = await loadFreshKernel();
+    const { CoreHooks } = bus;
+
+    let capturedHandle: any = null;
+    const updates = vi.fn();
+
+    registry.defineModule({
+      id: 'catalogConsumer',
+      key: 'catalogConsumerEnabled',
+      layer: 'preload',
+      title: 'Catalog Consumer',
+      help: 'Test',
+      setup(ctx) {
+        capturedHandle = ctx.catalog.subscribe('Media:ANIME', {
+          title: { romaji: true }
+        });
+        capturedHandle.onUpdate(updates);
+      }
+    });
+
+    settings.Settings.set('catalogConsumerEnabled', true);
+    registry.startModules(true);
+
+    expect(capturedHandle).not.toBeNull();
+
+    CoreHooks.emitGqlFetch({
+      phase: 'response',
+      url: 'https://graphql.anilist.co',
+      query: 'query { Media(id: 777, type: ANIME) { id title { romaji } } }',
+      variables: {},
+      status: 200,
+      ok: true,
+      data: { Media: { id: 777, title: { romaji: 'Test Title' } } }
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(updates).toHaveBeenCalled();
+    expect(await capturedHandle.getByIds([777])).toEqual([{ id: 777, title: { romaji: 'Test Title' } }]);
+
+    // Disposing module must unsubscribe catalog handle cleanly and reject future updates
+    registry.disposeFeature('catalogConsumer');
+    const prevCalls = updates.mock.calls.length;
+    CoreHooks.emitGqlFetch({
+      phase: 'response',
+      url: 'https://graphql.anilist.co',
+      query: 'query { Media(id: 778, type: ANIME) { id title { romaji } } }',
+      variables: {},
+      status: 200,
+      ok: true,
+      data: { Media: { id: 778, title: { romaji: 'After Dispose' } } }
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(updates.mock.calls.length).toBe(prevCalls);
+    expect(await capturedHandle.getByIds([778])).toEqual([]);
   });
 });

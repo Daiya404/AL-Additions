@@ -1083,6 +1083,7 @@
 		const fetchOwners = new Set();
 		const isFetchOwned = () => fetchOwners.size > 0;
 		const gqlListeners = new Set();
+		const gqlInterceptors = new Set();
 		const rpcBlockers = new Set();
 		const prefetchTokens = new Set();
 		let fallbackInstalled = false;
@@ -1099,7 +1100,8 @@
 					hasCacheBridge: !!cacheBridge,
 					rpcBlockers: rpcBlockers.size,
 					prefetchSuppressed: prefetchTokens.size > 0,
-					gqlSubscribers: gqlListeners.size
+					gqlSubscribers: gqlListeners.size,
+					gqlInterceptors: gqlInterceptors.size
 				};
 				const existing = win.__alaCoreMirror;
 				if (existing && typeof existing === "object" && !Object.isFrozen(existing)) try {
@@ -1111,10 +1113,13 @@
 				} catch {}
 			} catch {}
 		}
+		function hasActiveFallbackHooks() {
+			return gqlListeners.size > 0 || gqlInterceptors.size > 0;
+		}
 		function installFallbackFetch() {
 			const win = resolvePageWindow();
 			const host = win?.location?.hostname || location.hostname;
-			if (fallbackInstalled || isFetchOwned() || gqlListeners.size === 0) return;
+			if (fallbackInstalled || isFetchOwned() || !hasActiveFallbackHooks()) return;
 			if (host !== "anilist.co") return;
 			const currentFetch = typeof win.fetch === "function" ? win.fetch : typeof fetch === "function" ? fetch : null;
 			if (!currentFetch) return;
@@ -1122,7 +1127,7 @@
 			let instanceActive = true;
 			const canIntercept = () => {
 				const curHost = win?.location?.hostname || location.hostname;
-				return instanceActive && !isFetchOwned() && gqlListeners.size > 0 && curHost === "anilist.co";
+				return instanceActive && !isFetchOwned() && hasActiveFallbackHooks() && curHost === "anilist.co";
 			};
 			origFetch = localOrig;
 			fallbackTargetWin = win;
@@ -1155,24 +1160,61 @@
 				});
 				const res = await localOrig.apply(this ?? win, args);
 				if (query && canIntercept()) {
+					const hasInterceptors = gqlInterceptors.size > 0;
+					const hasListeners = gqlListeners.size > 0;
 					let data = void 0;
 					let errors = void 0;
-					if (res && !res.bodyUsed && typeof res.clone === "function") try {
+					let parsedOk = false;
+					let finalRes = res;
+					if ((hasInterceptors || hasListeners) && res && !res.bodyUsed && typeof res.clone === "function") try {
 						const json = await res.clone().json();
+						parsedOk = json !== null && typeof json === "object";
 						data = json?.data;
 						errors = Array.isArray(json?.errors) ? json.errors : void 0;
 					} catch {}
-					if (canIntercept()) emitGqlFetch({
+					if (hasInterceptors && parsedOk && canIntercept()) {
+						const patched = await applyGqlInterceptors({
+							url: rawUrl,
+							query,
+							variables,
+							operationName,
+							status: res.status,
+							ok: res.ok,
+							data,
+							errors,
+							signal: init?.signal ?? (isRequestLike(input, win) ? input.signal : void 0)
+						});
+						if (patched) {
+							if (patched.data !== void 0) data = patched.data;
+							if (patched.errors !== void 0) errors = patched.errors;
+							const HeadersCtor = win.Headers || Headers;
+							const ResponseCtor = win.Response || Response;
+							const headers = new HeadersCtor();
+							try {
+								for (const [k, v] of res.headers.entries()) if (!/^(?:content-encoding|content-length|transfer-encoding)$/i.test(k)) headers.set(k, v);
+							} catch {}
+							if (!headers.has("content-type")) headers.set("content-type", "application/json");
+							const bodyObj = { data };
+							if (errors !== void 0) bodyObj.errors = errors;
+							finalRes = new ResponseCtor(JSON.stringify(bodyObj), {
+								status: res.status || 200,
+								statusText: res.statusText || "OK",
+								headers
+							});
+						}
+					}
+					if (hasListeners && canIntercept()) emitGqlFetch({
 						phase: "response",
 						url: rawUrl,
 						query,
 						variables,
 						operationName,
-						status: res.status,
-						ok: res.ok,
+						status: finalRes.status,
+						ok: finalRes.ok,
 						data,
 						errors
 					});
+					return finalRes;
 				}
 				return res;
 			};
@@ -1216,6 +1258,43 @@
 					coreLog$3.error("onGqlFetch listener failed:", e);
 				}
 			}
+		}
+		async function applyGqlInterceptors(ctx) {
+			if (gqlInterceptors.size === 0 || !ctx || typeof ctx !== "object") return null;
+			const query = normalizeGqlQuery$1(ctx.query);
+			const variables = normalizeGqlVariables(ctx.variables);
+			let currentData = ctx.data;
+			let currentErrors = ctx.errors;
+			let modified = false;
+			for (const entry of [...gqlInterceptors]) {
+				if (!entry.active) continue;
+				if (ctx.signal?.aborted) break;
+				try {
+					const res = await entry.cb({
+						...ctx,
+						query,
+						variables,
+						data: currentData,
+						errors: currentErrors
+					});
+					if (res && typeof res === "object") {
+						if ("data" in res && res.data !== void 0) {
+							currentData = res.data;
+							modified = true;
+						}
+						if ("errors" in res && res.errors !== void 0) {
+							currentErrors = res.errors;
+							modified = true;
+						}
+					}
+				} catch (e) {
+					coreLog$3.error("interceptGql handler failed:", e);
+				}
+			}
+			if (!modified) return null;
+			const result = { data: currentData };
+			if (currentErrors !== void 0) result.errors = currentErrors;
+			return result;
 		}
 		return {
 			setSessionClearing(active) {
@@ -1271,7 +1350,7 @@
 			},
 			markFetchOwner(active) {
 				if (!active) {
-					if (!isFetchOwned() && gqlListeners.size > 0) installFallbackFetch();
+					if (!isFetchOwned() && hasActiveFallbackHooks()) installFallbackFetch();
 					syncMirror();
 					return () => {};
 				}
@@ -1284,7 +1363,7 @@
 					if (released) return;
 					released = true;
 					fetchOwners.delete(token);
-					if (!isFetchOwned() && gqlListeners.size > 0) installFallbackFetch();
+					if (!isFetchOwned() && hasActiveFallbackHooks()) installFallbackFetch();
 					syncMirror();
 				};
 			},
@@ -1304,10 +1383,30 @@
 					if (!entry.active) return;
 					entry.active = false;
 					gqlListeners.delete(entry);
-					if (gqlListeners.size === 0) uninstallFallbackFetch();
+					if (!hasActiveFallbackHooks()) uninstallFallbackFetch();
 					syncMirror();
 				};
 			},
+			hasGqlInterceptors() {
+				return gqlInterceptors.size > 0;
+			},
+			interceptGql(fn) {
+				const entry = {
+					cb: fn,
+					active: true
+				};
+				gqlInterceptors.add(entry);
+				installFallbackFetch();
+				syncMirror();
+				return () => {
+					if (!entry.active) return;
+					entry.active = false;
+					gqlInterceptors.delete(entry);
+					if (!hasActiveFallbackHooks()) uninstallFallbackFetch();
+					syncMirror();
+				};
+			},
+			applyGqlInterceptors,
 			blockRpc(fn) {
 				const entry = {
 					cb: fn,
@@ -1353,6 +1452,1659 @@
 			}
 		};
 	})();
+	var FUZZY_DATE_SCHEMA = {
+		year: true,
+		month: true,
+		day: true
+	};
+	var MEDIA_BASE_SCHEMA = {
+		id: true,
+		idMal: true,
+		type: true,
+		title: {
+			romaji: true,
+			english: true,
+			native: true,
+			userPreferred: true
+		},
+		synonyms: true,
+		genres: true,
+		tags: {
+			name: true,
+			rank: true,
+			isMediaSpoiler: true
+		},
+		format: true,
+		status: true,
+		countryOfOrigin: true,
+		source: true,
+		externalLinks: {
+			id: true,
+			site: true,
+			url: true,
+			type: true
+		},
+		popularity: true,
+		averageScore: true,
+		meanScore: true,
+		favourites: true,
+		isAdult: true,
+		siteUrl: true,
+		startDate: FUZZY_DATE_SCHEMA,
+		endDate: FUZZY_DATE_SCHEMA,
+		coverImage: {
+			medium: true,
+			large: true,
+			extraLarge: true,
+			color: true
+		},
+		bannerImage: true,
+		studios: { nodes: {
+			id: true,
+			name: true,
+			isAnimationStudio: true
+		} },
+		characters: { nodes: {
+			id: true,
+			name: {
+				full: true,
+				native: true,
+				userPreferred: true
+			},
+			image: { medium: true }
+		} }
+	};
+	var CATALOG_SCHEMAS = {
+		"Media:ANIME": {
+			...MEDIA_BASE_SCHEMA,
+			episodes: true,
+			duration: true,
+			season: true,
+			seasonYear: true,
+			nextAiringEpisode: {
+				episode: true,
+				airingAt: true,
+				timeUntilAiring: true
+			}
+		},
+		"Media:MANGA": {
+			...MEDIA_BASE_SCHEMA,
+			chapters: true,
+			volumes: true
+		},
+		Character: {
+			id: true,
+			name: {
+				first: true,
+				middle: true,
+				last: true,
+				full: true,
+				native: true,
+				alternative: true,
+				alternativeSpoiler: true,
+				userPreferred: true
+			},
+			image: {
+				medium: true,
+				large: true
+			},
+			gender: true,
+			favourites: true,
+			siteUrl: true
+		},
+		Staff: {
+			id: true,
+			name: {
+				first: true,
+				middle: true,
+				last: true,
+				full: true,
+				native: true,
+				alternative: true,
+				userPreferred: true
+			},
+			image: {
+				medium: true,
+				large: true
+			},
+			languageV2: true,
+			primaryOccupations: true,
+			gender: true,
+			favourites: true,
+			siteUrl: true
+		},
+		User: {
+			id: true,
+			name: true,
+			avatar: {
+				medium: true,
+				large: true
+			},
+			siteUrl: true
+		},
+		Studio: {
+			id: true,
+			name: true,
+			isAnimationStudio: true,
+			favourites: true,
+			siteUrl: true
+		}
+	};
+	function cloneSchemaTree(node) {
+		const out = {};
+		for (const key of Object.keys(node).sort()) {
+			const val = node[key];
+			out[key] = val === true ? true : cloneSchemaTree(val);
+		}
+		return out;
+	}
+	function normalizeNode(schema, input, path) {
+		const out = {};
+		for (const [key, rawVal] of Object.entries(input)) {
+			if (rawVal === void 0 || rawVal === false || rawVal === null) continue;
+			const schemaVal = schema[key];
+			if (!schemaVal) throw new Error(`Invalid catalog field "${path ? `${path}.${key}` : key}"`);
+			if (rawVal === true) {
+				out[key] = schemaVal === true ? true : cloneSchemaTree(schemaVal);
+				continue;
+			}
+			if (typeof rawVal === "object" && !Array.isArray(rawVal)) {
+				if (schemaVal === true) throw new Error(`Catalog field "${path ? `${path}.${key}` : key}" is scalar and cannot select subfields`);
+				const sub = normalizeNode(schemaVal, rawVal, path ? `${path}.${key}` : key);
+				if (Object.keys(sub).length > 0) out[key] = sub;
+				continue;
+			}
+			throw new Error(`Invalid selection value for "${path ? `${path}.${key}` : key}"`);
+		}
+		return out;
+	}
+	function normalizeCatalogSelection(entity, selection) {
+		const schema = CATALOG_SCHEMAS[entity];
+		if (!schema) throw new Error(`Unsupported catalog entity: ${String(entity)}`);
+		if (!selection || typeof selection !== "object" || Array.isArray(selection)) throw new Error("Catalog selection must be a plain object");
+		const tree = normalizeNode(schema, selection, "");
+		delete tree.id;
+		if (Object.keys(tree).length === 0) throw new Error(`Catalog selection for "${entity}" must include at least one field`);
+		return tree;
+	}
+	function listSelectionLeafPaths(tree, prefix = "") {
+		const paths = [];
+		for (const key of Object.keys(tree).sort()) {
+			const full = prefix ? `${prefix}.${key}` : key;
+			const val = tree[key];
+			if (val === true) paths.push(full);
+			else paths.push(...listSelectionLeafPaths(val, full));
+		}
+		return paths;
+	}
+	function mergeSelectionTrees(trees) {
+		const merged = {};
+		for (const tree of trees) for (const [key, val] of Object.entries(tree)) {
+			const existing = merged[key];
+			if (val === true) {
+				if (!existing) merged[key] = true;
+			} else if (existing && existing !== true) merged[key] = mergeSelectionTrees([existing, val]);
+			else merged[key] = cloneSchemaTree(val);
+		}
+		return merged;
+	}
+	function diffSelectionTree(required, covered) {
+		const diff = {};
+		for (const [key, reqVal] of Object.entries(required)) {
+			const covVal = covered[key];
+			if (!covVal) {
+				diff[key] = reqVal === true ? true : cloneSchemaTree(reqVal);
+				continue;
+			}
+			if (reqVal === true) continue;
+			if (covVal === true) continue;
+			const childDiff = diffSelectionTree(reqVal, covVal);
+			if (Object.keys(childDiff).length > 0) diff[key] = childDiff;
+		}
+		return diff;
+	}
+	function selectionTreeFromLeafPaths(paths) {
+		const root = {};
+		for (const path of paths) {
+			const parts = path.split(".").filter(Boolean);
+			if (parts.length === 0) continue;
+			let cur = root;
+			for (let i = 0; i < parts.length; i++) {
+				const part = parts[i];
+				if (i === parts.length - 1) {
+					if (!cur[part]) cur[part] = true;
+				} else {
+					const existing = cur[part];
+					if (!existing || existing === true) cur[part] = {};
+					cur = cur[part];
+				}
+			}
+		}
+		return root;
+	}
+	function serializeSelectionTree(tree, alwaysInclude = []) {
+		const fixed = new Set(alwaysInclude);
+		const parts = [];
+		for (const field of alwaysInclude) if (!tree[field] || tree[field] === true) parts.push(field);
+		for (const key of Object.keys(tree).sort()) {
+			const val = tree[key];
+			if (val === true) {
+				if (!fixed.has(key)) parts.push(key);
+			} else parts.push(`${key} { ${serializeSelectionTree(val)} }`);
+		}
+		return parts.join(" ");
+	}
+	function buildCatalogPageQuery(entity, tree) {
+		switch (entity) {
+			case "Media:ANIME":
+			case "Media:MANGA": return `query ($page: Int, $perPage: Int, $type: MediaType, $sort: [MediaSort]) { Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } media(type: $type, sort: $sort) { ${serializeSelectionTree(tree, [
+				"id",
+				"type",
+				"status"
+			])} } } }`;
+			case "Character": return `query ($page: Int, $perPage: Int, $sort: [CharacterSort]) { Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } characters(sort: $sort) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+			case "Staff": return `query ($page: Int, $perPage: Int, $sort: [StaffSort]) { Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } staff(sort: $sort) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+			default: throw new Error(`Entity "${entity}" does not support paged catalog seeding`);
+		}
+	}
+	function buildCatalogHydrateQuery(entity, tree) {
+		switch (entity) {
+			case "Media:ANIME":
+			case "Media:MANGA": return `query ($ids: [Int], $perPage: Int, $type: MediaType) { Page(page: 1, perPage: $perPage) { media(id_in: $ids, type: $type) { ${serializeSelectionTree(tree, [
+				"id",
+				"type",
+				"status"
+			])} } } }`;
+			case "Character": return `query ($ids: [Int], $perPage: Int) { Page(page: 1, perPage: $perPage) { characters(id_in: $ids) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+			case "Staff": return `query ($ids: [Int], $perPage: Int) { Page(page: 1, perPage: $perPage) { staff(id_in: $ids) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+			case "User": return `query ($ids: [Int], $perPage: Int) { Page(page: 1, perPage: $perPage) { users(id_in: $ids) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+			case "Studio": return `query ($ids: [Int], $perPage: Int) { Page(page: 1, perPage: $perPage) { studios(id_in: $ids) { ${serializeSelectionTree(tree, ["id"])} } } }`;
+		}
+	}
+	function tokenizeGraphql(source) {
+		const tokens = [];
+		const len = source.length;
+		let i = 0;
+		while (i < len) {
+			const ch = source[i];
+			if (/\s|,/.test(ch)) {
+				i++;
+				continue;
+			}
+			if (ch === "#") {
+				while (i < len && source[i] !== "\n" && source[i] !== "\r") i++;
+				continue;
+			}
+			if (ch === "." && source[i + 1] === "." && source[i + 2] === ".") {
+				tokens.push({
+					type: "spread",
+					value: "..."
+				});
+				i += 3;
+				continue;
+			}
+			if (ch === "\"") {
+				if (source[i + 1] === "\"" && source[i + 2] === "\"") {
+					const end = source.indexOf("\"\"\"", i + 3);
+					const val = end >= 0 ? source.slice(i + 3, end) : source.slice(i + 3);
+					tokens.push({
+						type: "string",
+						value: val
+					});
+					i = end >= 0 ? end + 3 : len;
+				} else {
+					let j = i + 1;
+					let out = "";
+					while (j < len) {
+						const c = source[j];
+						if (c === "\\" && j + 1 < len) {
+							out += source[j + 1];
+							j += 2;
+							continue;
+						}
+						if (c === "\"") {
+							j++;
+							break;
+						}
+						out += c;
+						j++;
+					}
+					tokens.push({
+						type: "string",
+						value: out
+					});
+					i = j;
+				}
+				continue;
+			}
+			if (/[a-zA-Z_]/.test(ch)) {
+				let j = i + 1;
+				while (j < len && /[a-zA-Z0-9_]/.test(source[j])) j++;
+				tokens.push({
+					type: "name",
+					value: source.slice(i, j)
+				});
+				i = j;
+				continue;
+			}
+			if (/[0-9-]/.test(ch)) {
+				let j = i + 1;
+				while (j < len && /[0-9.eE+-]/.test(source[j])) j++;
+				tokens.push({
+					type: "number",
+					value: source.slice(i, j)
+				});
+				i = j;
+				continue;
+			}
+			tokens.push({
+				type: "punct",
+				value: ch
+			});
+			i++;
+		}
+		return tokens;
+	}
+	function parseGqlDocument(query) {
+		const operations = [];
+		const fragments = new Map();
+		if (typeof query !== "string" || !query.trim()) return {
+			operations,
+			fragments
+		};
+		const tokens = tokenizeGraphql(query);
+		let pos = 0;
+		const peek = (offset = 0) => tokens[pos + offset];
+		const next = () => tokens[pos++];
+		const skipGroup = (open, close) => {
+			let depth = 0;
+			while (pos < tokens.length) {
+				const t = next();
+				if (t.type === "punct" && t.value === open) depth++;
+				else if (t.type === "punct" && t.value === close) {
+					depth--;
+					if (depth <= 0) return;
+				}
+			}
+		};
+		const skipDirectives = () => {
+			while (peek()?.type === "punct" && peek().value === "@") {
+				next();
+				if (peek()?.type === "name") next();
+				if (peek()?.type === "punct" && peek().value === "(") skipGroup("(", ")");
+			}
+		};
+		const parseValue = () => {
+			const t = peek();
+			if (!t) return {
+				kind: "literal",
+				value: void 0
+			};
+			if (t.type === "punct" && t.value === "$") {
+				next();
+				return {
+					kind: "var",
+					value: next()?.value || ""
+				};
+			}
+			if (t.type === "punct" && t.value === "[") {
+				skipGroup("[", "]");
+				return {
+					kind: "literal",
+					value: void 0
+				};
+			}
+			if (t.type === "punct" && t.value === "{") {
+				skipGroup("{", "}");
+				return {
+					kind: "literal",
+					value: void 0
+				};
+			}
+			next();
+			if (t.type === "string") return {
+				kind: "literal",
+				value: t.value
+			};
+			if (t.type === "number") {
+				const n = Number(t.value);
+				return {
+					kind: "literal",
+					value: Number.isFinite(n) ? n : t.value
+				};
+			}
+			if (t.type === "name") {
+				if (t.value === "true") return {
+					kind: "literal",
+					value: true
+				};
+				if (t.value === "false") return {
+					kind: "literal",
+					value: false
+				};
+				if (t.value === "null") return {
+					kind: "literal",
+					value: null
+				};
+				return {
+					kind: "literal",
+					value: t.value
+				};
+			}
+			return {
+				kind: "literal",
+				value: void 0
+			};
+		};
+		const parseArgs = () => {
+			const args = {};
+			if (peek()?.type !== "punct" || peek().value !== "(") return args;
+			next();
+			while (pos < tokens.length) {
+				const cur = peek();
+				if (!cur) break;
+				if (cur.type === "punct" && cur.value === ")") {
+					next();
+					break;
+				}
+				if (cur.type !== "name") {
+					next();
+					continue;
+				}
+				const key = next().value;
+				if (peek()?.type === "punct" && peek().value === ":") {
+					next();
+					args[key] = parseValue();
+				}
+			}
+			return args;
+		};
+		const parseSelectionSet = () => {
+			const result = {
+				nodes: [],
+				spreads: []
+			};
+			if (peek()?.type !== "punct" || peek().value !== "{") return result;
+			next();
+			while (pos < tokens.length) {
+				const cur = peek();
+				if (!cur) break;
+				if (cur.type === "punct" && cur.value === "}") {
+					next();
+					break;
+				}
+				if (cur.type === "spread") {
+					next();
+					if (peek()?.type === "name" && peek().value === "on") {
+						next();
+						if (peek()?.type === "name") next();
+						skipDirectives();
+						if (peek()?.type === "punct" && peek().value === "{") {
+							const inner = parseSelectionSet();
+							result.nodes.push(...inner.nodes);
+							result.spreads.push(...inner.spreads);
+						}
+					} else if (peek()?.type === "punct" && peek().value === "{") {
+						const inner = parseSelectionSet();
+						result.nodes.push(...inner.nodes);
+						result.spreads.push(...inner.spreads);
+					} else if (peek()?.type === "name") {
+						const fragName = next().value;
+						skipDirectives();
+						result.spreads.push(fragName);
+					}
+					continue;
+				}
+				if (cur.type !== "name") {
+					next();
+					continue;
+				}
+				const firstIdent = next().value;
+				let responseKey = firstIdent;
+				let fieldName = firstIdent;
+				if (peek()?.type === "punct" && peek().value === ":") {
+					next();
+					if (peek()?.type === "name") fieldName = next().value;
+				}
+				const args = parseArgs();
+				skipDirectives();
+				let children = [];
+				let childSpreads = [];
+				if (peek()?.type === "punct" && peek().value === "{") {
+					const inner = parseSelectionSet();
+					children = inner.nodes;
+					childSpreads = inner.spreads;
+				}
+				const node = {
+					fieldName,
+					responseKey,
+					args,
+					children
+				};
+				if (childSpreads.length > 0) node._spreads = childSpreads;
+				result.nodes.push(node);
+			}
+			return result;
+		};
+		const rawFragments = new Map();
+		const rawOperations = [];
+		while (pos < tokens.length) {
+			const cur = peek();
+			if (!cur) break;
+			if (cur.type === "punct" && cur.value === "{") {
+				rawOperations.push(parseSelectionSet());
+				continue;
+			}
+			if (cur.type === "name" && cur.value === "fragment") {
+				next();
+				const fragName = peek()?.type === "name" ? next().value : "";
+				let typeCondition;
+				if (peek()?.type === "name" && peek().value === "on") {
+					next();
+					if (peek()?.type === "name") typeCondition = next().value;
+				}
+				skipDirectives();
+				if (fragName && peek()?.type === "punct" && peek().value === "{") rawFragments.set(fragName, {
+					typeCondition,
+					raw: parseSelectionSet()
+				});
+				continue;
+			}
+			if (cur.type === "name" && (cur.value === "query" || cur.value === "mutation" || cur.value === "subscription")) {
+				const opType = next().value;
+				if (peek()?.type === "name") next();
+				if (peek()?.type === "punct" && peek().value === "(") skipGroup("(", ")");
+				skipDirectives();
+				if (peek()?.type === "punct" && peek().value === "{") {
+					const sel = parseSelectionSet();
+					if (opType === "query") rawOperations.push(sel);
+				}
+				continue;
+			}
+			next();
+		}
+		const expandRaw = (raw, visited) => {
+			const expandChildren = (nodes) => nodes.map((node) => {
+				const spreads = node._spreads;
+				const expandedChildren = expandChildren(node.children);
+				if (spreads) for (const fname of spreads) {
+					if (visited.has(fname)) continue;
+					const frag = rawFragments.get(fname);
+					if (!frag) continue;
+					visited.add(fname);
+					expandedChildren.push(...expandRaw(frag.raw, visited));
+					visited.delete(fname);
+				}
+				return {
+					fieldName: node.fieldName,
+					responseKey: node.responseKey,
+					args: node.args,
+					children: expandedChildren
+				};
+			});
+			const out = expandChildren(raw.nodes);
+			for (const fname of raw.spreads) {
+				if (visited.has(fname)) continue;
+				const frag = rawFragments.get(fname);
+				if (!frag) continue;
+				visited.add(fname);
+				out.push(...expandRaw(frag.raw, visited));
+				visited.delete(fname);
+			}
+			return out;
+		};
+		for (const [fname, frag] of rawFragments.entries()) fragments.set(fname, {
+			typeCondition: frag.typeCondition,
+			children: expandRaw(frag.raw, new Set([fname]))
+		});
+		for (const rawOp of rawOperations) operations.push(...expandRaw(rawOp, new Set()));
+		return {
+			operations,
+			fragments
+		};
+	}
+	function resolveArgValue(arg, variables) {
+		if (!arg) return void 0;
+		if (arg.kind === "var") return variables && typeof arg.value === "string" ? variables[arg.value] : void 0;
+		return arg.value;
+	}
+	function findChildAst(node, fieldName) {
+		for (const child of node.children) if (child.fieldName === fieldName) return child;
+		return null;
+	}
+	function findMatchingChildren(node, fieldName) {
+		const out = [];
+		for (const child of node.children) if (child.fieldName === fieldName) out.push(child);
+		return out;
+	}
+	function mergeExtractedValue(target, key, value) {
+		if (value && typeof value === "object" && !Array.isArray(value) && target[key] && typeof target[key] === "object" && !Array.isArray(target[key])) {
+			Object.assign(target[key], value);
+			return;
+		}
+		target[key] = value;
+	}
+	function extractNodeAgainstTree(rawObj, astNode, activeTree, prefix = "") {
+		const out = {};
+		const resolvedPaths = [];
+		for (const key of Object.keys(activeTree)) {
+			const activeVal = activeTree[key];
+			const matchingAsts = findMatchingChildren(astNode, key);
+			if (matchingAsts.length === 0) continue;
+			for (const childAst of matchingAsts) {
+				const jsonVal = rawObj[childAst.responseKey];
+				if (jsonVal === void 0) continue;
+				const fullPath = prefix ? `${prefix}.${key}` : key;
+				if (activeVal === true) {
+					out[key] = jsonVal;
+					resolvedPaths.push(fullPath);
+					continue;
+				}
+				if (jsonVal === null) {
+					out[key] = null;
+					resolvedPaths.push(...listSelectionLeafPaths(activeVal, fullPath));
+					continue;
+				}
+				if (Array.isArray(jsonVal)) {
+					const leafPaths = listSelectionLeafPaths(activeVal, fullPath);
+					out[key] = jsonVal.map((item) => {
+						if (!item || typeof item !== "object") return item;
+						return extractNodeAgainstTree(item, childAst, activeVal, fullPath).data;
+					});
+					resolvedPaths.push(...leafPaths);
+					continue;
+				}
+				if (typeof jsonVal === "object") {
+					const nested = extractNodeAgainstTree(jsonVal, childAst, activeVal, fullPath);
+					mergeExtractedValue(out, key, nested.data);
+					resolvedPaths.push(...nested.resolvedPaths);
+				}
+			}
+		}
+		return {
+			data: out,
+			resolvedPaths
+		};
+	}
+	function isMediaType(val) {
+		return val === "ANIME" || val === "MANGA";
+	}
+	function isPlainRecord(val) {
+		return Boolean(val && typeof val === "object" && !Array.isArray(val));
+	}
+	function recordIfEntity(item, entity, astNode, activeTrees, results) {
+		const id = typeof item.id === "number" && Number.isSafeInteger(item.id) && item.id > 0 ? item.id : null;
+		if (!id) return;
+		const activeTree = activeTrees.get(entity);
+		if (!activeTree) return;
+		const { data, resolvedPaths } = extractNodeAgainstTree(item, astNode, activeTree);
+		if (resolvedPaths.length === 0) return;
+		results.push({
+			entity,
+			id,
+			data,
+			resolvedPaths: [...new Set(resolvedPaths)].sort(),
+			status: typeof item.status === "string" ? item.status : void 0
+		});
+	}
+	function visitEntityValue(rawVal, astNode, activeTrees, variables, inheritedMediaType, results) {
+		if (rawVal == null) return;
+		const argTypeRaw = resolveArgValue(astNode.args.type, variables);
+		const nextMediaType = isMediaType(argTypeRaw) ? argTypeRaw : inheritedMediaType;
+		if (Array.isArray(rawVal)) {
+			for (const item of rawVal) visitEntityValue(item, astNode, activeTrees, variables, nextMediaType, results);
+			return;
+		}
+		if (!isPlainRecord(rawVal)) return;
+		const field = astNode.fieldName;
+		if (field === "Media" || field === "media") {
+			if (Array.isArray(rawVal.nodes)) {
+				const nodesAst = findChildAst(astNode, "nodes");
+				if (nodesAst) visitEntityValue(rawVal.nodes, nodesAst, activeTrees, variables, nextMediaType, results);
+				return;
+			}
+			const rawType = typeof rawVal.type === "string" ? rawVal.type.toUpperCase() : void 0;
+			const resolvedMediaType = isMediaType(rawType) ? rawType : nextMediaType;
+			if (resolvedMediaType) recordIfEntity(rawVal, `Media:${resolvedMediaType}`, astNode, activeTrees, results);
+		} else if (field === "Character" || field === "characters") {
+			if (Array.isArray(rawVal.nodes)) {
+				const nodesAst = findChildAst(astNode, "nodes");
+				if (nodesAst) visitEntityValue(rawVal.nodes, nodesAst, activeTrees, variables, nextMediaType, results);
+				return;
+			}
+			recordIfEntity(rawVal, "Character", astNode, activeTrees, results);
+		} else if (field === "Staff" || field === "staff") {
+			if (Array.isArray(rawVal.nodes)) {
+				const nodesAst = findChildAst(astNode, "nodes");
+				if (nodesAst) visitEntityValue(rawVal.nodes, nodesAst, activeTrees, variables, nextMediaType, results);
+				return;
+			}
+			recordIfEntity(rawVal, "Staff", astNode, activeTrees, results);
+		} else if (field === "User" || field === "users") recordIfEntity(rawVal, "User", astNode, activeTrees, results);
+		else if (field === "Studio" || field === "studios") {
+			if (Array.isArray(rawVal.nodes)) {
+				const nodesAst = findChildAst(astNode, "nodes");
+				if (nodesAst) visitEntityValue(rawVal.nodes, nodesAst, activeTrees, variables, nextMediaType, results);
+				return;
+			}
+			recordIfEntity(rawVal, "Studio", astNode, activeTrees, results);
+		}
+		for (const childAst of astNode.children) {
+			const childVal = rawVal[childAst.responseKey];
+			if (childVal !== void 0 && childVal !== null) visitEntityValue(childVal, childAst, activeTrees, variables, nextMediaType, results);
+		}
+	}
+	function extractCatalogEntitiesFromGql(query, variables, data, activeTrees) {
+		if (!isPlainRecord(data) || activeTrees.size === 0) return [];
+		const parsed = parseGqlDocument(query);
+		if (parsed.operations.length === 0) return [];
+		const results = [];
+		for (const rootAst of parsed.operations) {
+			const rootVal = data[rootAst.responseKey];
+			if (rootVal !== void 0 && rootVal !== null) visitEntityValue(rootVal, rootAst, activeTrees, variables, void 0, results);
+		}
+		return results;
+	}
+	function projectRecordToTree(id, data, tree) {
+		const projectObj = (src, subTree) => {
+			const out = {};
+			for (const key of Object.keys(subTree)) {
+				if (!(key in src)) continue;
+				const val = src[key];
+				const spec = subTree[key];
+				if (spec === true || val === null || val === void 0) {
+					out[key] = Array.isArray(val) ? val.map((el) => isPlainRecord(el) ? { ...el } : el) : isPlainRecord(val) ? { ...val } : val;
+					continue;
+				}
+				if (Array.isArray(val)) {
+					out[key] = val.map((item) => isPlainRecord(item) ? projectObj(item, spec) : item);
+					continue;
+				}
+				if (isPlainRecord(val)) out[key] = projectObj(val, spec);
+			}
+			return out;
+		};
+		const projected = projectObj(data, tree);
+		projected.id = id;
+		return projected;
+	}
+	function pruneDataToTree(data, activeTree) {
+		let pruned = false;
+		const pruneObj = (src, specTree) => {
+			const out = {};
+			for (const key of Object.keys(src)) {
+				const spec = specTree[key];
+				if (!spec) {
+					pruned = true;
+					continue;
+				}
+				const val = src[key];
+				if (spec === true || val === null || val === void 0) {
+					out[key] = val;
+					continue;
+				}
+				if (Array.isArray(val)) {
+					out[key] = val.map((item) => isPlainRecord(item) ? pruneObj(item, spec) : item);
+					continue;
+				}
+				if (isPlainRecord(val)) {
+					out[key] = pruneObj(val, spec);
+					continue;
+				}
+				out[key] = val;
+			}
+			return out;
+		};
+		return {
+			data: pruneObj(data, activeTree),
+			pruned
+		};
+	}
+	var catalogLog = createCoreLogger("core");
+	var DB_NAME = "ala_catalog_v1";
+	var DB_VERSION = 1;
+	var META_STORE = "_meta";
+	var ENTITY_STORE_MAP = {
+		"Media:ANIME": "media_anime",
+		"Media:MANGA": "media_manga",
+		Character: "character",
+		Staff: "staff",
+		User: "user",
+		Studio: "studio"
+	};
+	var ALL_ENTITIES = Object.keys(ENTITY_STORE_MAP);
+	var SEEDABLE_ENTITIES = new Set([
+		"Media:ANIME",
+		"Media:MANGA",
+		"Character",
+		"Staff"
+	]);
+	var DEFAULT_FLUSH_DELAY_MS = 120;
+	var DEFAULT_MAINTENANCE_INITIAL_MS = 350;
+	var DEFAULT_MAINTENANCE_STEP_MS = 1500;
+	var DELTA_INTERVAL_MS = 864e5;
+	var STALE_ACTIVE_TTL_MS = 432e5;
+	var STALE_ARCHIVE_TTL_MS = 6048e5;
+	var PAGE_SIZE = 50;
+	function defaultMeta(entity) {
+		return {
+			entity,
+			pathToBit: {},
+			maxSeenId: 0,
+			nextSeedPage: 1,
+			seedFloorReached: false,
+			lastDeltaAt: 0,
+			compactionPending: false
+		};
+	}
+	function createMemoryPersistence() {
+		const metas = new Map();
+		const rowsByEntity = new Map();
+		const getStore = (entity) => {
+			let map = rowsByEntity.get(entity);
+			if (!map) {
+				map = new Map();
+				rowsByEntity.set(entity, map);
+			}
+			return map;
+		};
+		return {
+			async loadMeta(entity) {
+				const m = metas.get(entity);
+				return m ? {
+					...m,
+					pathToBit: { ...m.pathToBit }
+				} : null;
+			},
+			async saveMeta(meta) {
+				metas.set(meta.entity, {
+					...meta,
+					pathToBit: { ...meta.pathToBit }
+				});
+			},
+			async getAllRows(entity) {
+				return Array.from(getStore(entity).values()).map((r) => ({ ...r }));
+			},
+			async getRowsByIds(entity, ids) {
+				const store = getStore(entity);
+				const out = [];
+				for (const id of ids) {
+					const row = store.get(id);
+					if (row) out.push({ ...row });
+				}
+				return out;
+			},
+			async putRows(entity, rows) {
+				const store = getStore(entity);
+				for (const row of rows) store.set(row.id, { ...row });
+			},
+			async clearEntity(entity) {
+				rowsByEntity.delete(entity);
+				metas.delete(entity);
+			},
+			close() {}
+		};
+	}
+	function reqToPromise(req) {
+		return new Promise((resolve, reject) => {
+			req.onsuccess = () => resolve(req.result);
+			req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+		});
+	}
+	function txDone(tx) {
+		return new Promise((resolve, reject) => {
+			tx.oncomplete = () => resolve();
+			tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+			tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+		});
+	}
+	function createIndexedDbPersistence(idbFactory) {
+		let dbPromise = null;
+		const fallback = createMemoryPersistence();
+		let useFallback = false;
+		const openDb = () => {
+			if (useFallback) return Promise.reject(new Error("IDB fallback active"));
+			if (dbPromise) return dbPromise;
+			dbPromise = new Promise((resolve, reject) => {
+				try {
+					const req = idbFactory.open(DB_NAME, DB_VERSION);
+					req.onupgradeneeded = () => {
+						const db = req.result;
+						if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE, { keyPath: "entity" });
+						for (const storeName of Object.values(ENTITY_STORE_MAP)) if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName, { keyPath: "id" });
+					};
+					req.onsuccess = () => {
+						const db = req.result;
+						db.onversionchange = () => {
+							try {
+								db.close();
+							} catch {}
+							dbPromise = null;
+						};
+						resolve(db);
+					};
+					req.onerror = () => {
+						dbPromise = null;
+						reject(req.error ?? new Error("Failed to open catalog database"));
+					};
+				} catch (err) {
+					dbPromise = null;
+					reject(err);
+				}
+			});
+			return dbPromise;
+		};
+		const withFallback = async (op, fb) => {
+			if (useFallback) return fb();
+			try {
+				return await op(await openDb());
+			} catch (err) {
+				catalogLog.warn("IndexedDB unavailable, falling back to memory catalog:", err);
+				useFallback = true;
+				return fb();
+			}
+		};
+		return {
+			loadMeta(entity) {
+				return withFallback(async (db) => {
+					return await reqToPromise(db.transaction(META_STORE, "readonly").objectStore(META_STORE).get(entity)) ?? null;
+				}, () => fallback.loadMeta(entity));
+			},
+			saveMeta(meta) {
+				return withFallback(async (db) => {
+					const tx = db.transaction(META_STORE, "readwrite");
+					tx.objectStore(META_STORE).put(meta);
+					await txDone(tx);
+				}, () => fallback.saveMeta(meta));
+			},
+			getAllRows(entity) {
+				const storeName = ENTITY_STORE_MAP[entity];
+				return withFallback(async (db) => {
+					const rows = await reqToPromise(db.transaction(storeName, "readonly").objectStore(storeName).getAll());
+					return Array.isArray(rows) ? rows : [];
+				}, () => fallback.getAllRows(entity));
+			},
+			getRowsByIds(entity, ids) {
+				const storeName = ENTITY_STORE_MAP[entity];
+				return withFallback(async (db) => {
+					if (ids.length === 0) return [];
+					const store = db.transaction(storeName, "readonly").objectStore(storeName);
+					return (await Promise.all(ids.map((id) => reqToPromise(store.get(id))))).filter((r) => Boolean(r));
+				}, () => fallback.getRowsByIds(entity, ids));
+			},
+			putRows(entity, rows) {
+				const storeName = ENTITY_STORE_MAP[entity];
+				return withFallback(async (db) => {
+					if (rows.length === 0) return;
+					const tx = db.transaction(storeName, "readwrite");
+					const store = tx.objectStore(storeName);
+					for (const row of rows) store.put(row);
+					await txDone(tx);
+				}, () => fallback.putRows(entity, rows));
+			},
+			clearEntity(entity) {
+				const storeName = ENTITY_STORE_MAP[entity];
+				return withFallback(async (db) => {
+					const tx = db.transaction([storeName, META_STORE], "readwrite");
+					tx.objectStore(storeName).clear();
+					tx.objectStore(META_STORE).delete(entity);
+					await txDone(tx);
+				}, () => fallback.clearEntity(entity));
+			},
+			close() {
+				if (dbPromise) {
+					dbPromise.then((db) => db.close()).catch(() => {});
+					dbPromise = null;
+				}
+				fallback.close();
+			}
+		};
+	}
+	function parseHexMask(hex) {
+		if (!hex) return 0n;
+		try {
+			return BigInt(`0x${hex}`);
+		} catch {
+			return 0n;
+		}
+	}
+	function maskToHex(mask) {
+		return mask.toString(16);
+	}
+	function isPlainObject$1(val) {
+		return Boolean(val && typeof val === "object" && !Array.isArray(val));
+	}
+	function mergeKeyedObjectArray(prevArr, nextArr, keyFn) {
+		if (!Array.isArray(prevArr) || prevArr.length === 0) return nextArr.map((item) => ({ ...item }));
+		const prevMap = new Map();
+		for (const prev of prevArr) {
+			if (!isPlainObject$1(prev)) continue;
+			const k = keyFn(prev);
+			if (k !== null && k !== "") prevMap.set(k, prev);
+		}
+		return nextArr.map((nextItem) => {
+			const k = keyFn(nextItem);
+			const prevItem = k !== null && k !== "" ? prevMap.get(k) : void 0;
+			return prevItem ? {
+				...prevItem,
+				...nextItem
+			} : { ...nextItem };
+		});
+	}
+	function mergeNodeData(prev, patch) {
+		const out = { ...prev };
+		for (const [key, val] of Object.entries(patch)) {
+			if (val === void 0) continue;
+			if (val === null) {
+				out[key] = null;
+				continue;
+			}
+			if (Array.isArray(val)) {
+				if (key === "tags") out[key] = mergeKeyedObjectArray(prev[key], val, (t) => typeof t.name === "string" ? t.name : null);
+				else if (key === "externalLinks") out[key] = mergeKeyedObjectArray(prev[key], val, (l) => typeof l.id === "number" ? l.id : typeof l.url === "string" ? l.url : `${l.site || ""}:${l.type || ""}`);
+				else out[key] = val.map((item) => isPlainObject$1(item) ? { ...item } : item);
+				continue;
+			}
+			if (isPlainObject$1(val)) {
+				if (key === "studios" || key === "characters") {
+					const prevContainer = isPlainObject$1(prev[key]) ? prev[key] : {};
+					const nextNodes = Array.isArray(val.nodes) ? val.nodes : null;
+					if (nextNodes) {
+						out[key] = {
+							...prevContainer,
+							...val,
+							nodes: mergeKeyedObjectArray(prevContainer.nodes, nextNodes, (n) => typeof n.id === "number" ? n.id : null)
+						};
+						continue;
+					}
+				}
+				out[key] = mergeNodeData(isPlainObject$1(prev[key]) ? prev[key] : {}, val);
+				continue;
+			}
+			out[key] = val;
+		}
+		return out;
+	}
+	function createCatalogEngine(options = {}) {
+		const persistence = options.persistence ?? (options.idbFactory ? createIndexedDbPersistence(options.idbFactory) : typeof indexedDB !== "undefined" ? createIndexedDbPersistence(indexedDB) : createMemoryPersistence());
+		let getApi = options.getApi ?? (() => null);
+		const hooks = options.hooks ?? CoreHooks;
+		const flushDelayMs = options.flushDelayMs ?? DEFAULT_FLUSH_DELAY_MS;
+		const maintInitialMs = options.maintenanceInitialMs ?? DEFAULT_MAINTENANCE_INITIAL_MS;
+		const maintStepMs = options.maintenanceStepMs ?? DEFAULT_MAINTENANCE_STEP_MS;
+		const nowFn = options.now ?? (() => Date.now());
+		const isOnline = options.isOnline ?? (() => typeof navigator === "undefined" || navigator.onLine !== false);
+		const isPageVisible = options.isPageVisible ?? (() => typeof document === "undefined" || document.visibilityState !== "hidden");
+		const buckets = new Map();
+		const activeTrees = new Map();
+		const internalQueries = new Set();
+		let nextSubId = 1;
+		let gqlUnsub = null;
+		let maintTimer = null;
+		let maintRunning = false;
+		let disposed = false;
+		const getBucket = (entity) => {
+			let b = buckets.get(entity);
+			if (!b) {
+				b = {
+					entity,
+					subscribers: new Set(),
+					activeTree: {},
+					activeMask: 0n,
+					requiredPaths: [],
+					meta: null,
+					metaLoaded: null,
+					rowsCache: null,
+					rowsLoaded: null,
+					pendingWrites: new Map(),
+					flushTimer: null,
+					inFlightHydrates: new Map(),
+					lastRefreshScanAt: 0
+				};
+				buckets.set(entity, b);
+			}
+			return b;
+		};
+		const ensureMeta = async (bucket) => {
+			if (bucket.meta) return bucket.meta;
+			if (!bucket.metaLoaded) bucket.metaLoaded = persistence.loadMeta(bucket.entity).then((loaded) => {
+				const meta = loaded ?? defaultMeta(bucket.entity);
+				bucket.meta = meta;
+				return meta;
+			}).catch(() => {
+				const meta = defaultMeta(bucket.entity);
+				bucket.meta = meta;
+				return meta;
+			});
+			return bucket.metaLoaded;
+		};
+		const ensureRowsCache = async (bucket) => {
+			if (bucket.rowsCache) return bucket.rowsCache;
+			if (!bucket.rowsLoaded) bucket.rowsLoaded = persistence.getAllRows(bucket.entity).then((rows) => {
+				const map = new Map();
+				for (const row of rows) map.set(row.id, row);
+				for (const [id, pending] of bucket.pendingWrites.entries()) map.set(id, pending);
+				bucket.rowsCache = map;
+				return map;
+			}).catch(() => {
+				const map = new Map(bucket.pendingWrites);
+				bucket.rowsCache = map;
+				return map;
+			});
+			return bucket.rowsLoaded;
+		};
+		const maskForPaths = (meta, paths) => {
+			let mask = 0n;
+			let metaChanged = false;
+			let nextBit = Object.values(meta.pathToBit).reduce((max, b) => b >= max ? b + 1 : max, 0);
+			for (const path of paths) {
+				let bit = meta.pathToBit[path];
+				if (bit === void 0) {
+					bit = nextBit++;
+					meta.pathToBit[path] = bit;
+					metaChanged = true;
+				}
+				mask |= 1n << BigInt(bit);
+			}
+			return {
+				mask,
+				metaChanged
+			};
+		};
+		const pathsCoveredByMask = (meta, maskHex) => {
+			const mask = parseHexMask(maskHex);
+			if (mask === 0n) return [];
+			const covered = [];
+			for (const [path, bit] of Object.entries(meta.pathToBit)) if ((mask & 1n << BigInt(bit)) !== 0n) covered.push(path);
+			return covered;
+		};
+		const recomputeBucket = async (bucket, hadRemovals = false) => {
+			const trees = [...bucket.subscribers].filter((s) => s.active).map((s) => s.tree);
+			if (trees.length === 0) {
+				bucket.activeTree = {};
+				bucket.activeMask = 0n;
+				bucket.requiredPaths = [];
+				activeTrees.delete(bucket.entity);
+				const meta = await ensureMeta(bucket);
+				if (hadRemovals && Object.keys(meta.pathToBit).length > 0) {
+					meta.compactionPending = true;
+					await persistence.saveMeta(meta);
+				}
+				return;
+			}
+			const activeTree = mergeSelectionTrees(trees);
+			const leafPaths = listSelectionLeafPaths(activeTree);
+			bucket.activeTree = activeTree;
+			bucket.requiredPaths = leafPaths;
+			activeTrees.set(bucket.entity, activeTree);
+			const meta = await ensureMeta(bucket);
+			const prevBitCount = Object.keys(meta.pathToBit).length;
+			const { mask, metaChanged } = maskForPaths(meta, leafPaths);
+			bucket.activeMask = mask;
+			if (hadRemovals && Object.keys(meta.pathToBit).some((p) => !leafPaths.includes(p))) meta.compactionPending = true;
+			if (metaChanged || prevBitCount !== Object.keys(meta.pathToBit).length || meta.compactionPending) await persistence.saveMeta(meta);
+		};
+		const notifyBucketUpdate = (bucket) => {
+			for (const sub of [...bucket.subscribers]) {
+				if (!sub.active) continue;
+				for (const cb of [...sub.updateListeners]) {
+					if (!sub.active) break;
+					try {
+						cb();
+					} catch (err) {
+						catalogLog.error("Catalog subscriber onUpdate failed:", err);
+					}
+				}
+			}
+		};
+		const flushBucket = async (bucket) => {
+			if (bucket.flushTimer !== null) {
+				clearTimeout(bucket.flushTimer);
+				bucket.flushTimer = null;
+			}
+			if (bucket.pendingWrites.size === 0) return;
+			const batch = Array.from(bucket.pendingWrites.values());
+			bucket.pendingWrites.clear();
+			await persistence.putRows(bucket.entity, batch);
+		};
+		const scheduleFlush = (bucket) => {
+			if (disposed || bucket.flushTimer !== null) return;
+			bucket.flushTimer = setTimeout(() => {
+				bucket.flushTimer = null;
+				flushBucket(bucket);
+			}, flushDelayMs);
+		};
+		const applyExtractedRecords = async (records, immediatePersist = false) => {
+			let anyModified = false;
+			const touchedBuckets = new Set();
+			const ts = nowFn();
+			const byEntity = new Map();
+			for (const rec of records) {
+				let arr = byEntity.get(rec.entity);
+				if (!arr) {
+					arr = [];
+					byEntity.set(rec.entity, arr);
+				}
+				arr.push(rec);
+			}
+			for (const [entity, items] of byEntity.entries()) {
+				const bucket = buckets.get(entity);
+				if (!bucket || bucket.subscribers.size === 0) continue;
+				const meta = await ensureMeta(bucket);
+				const rows = await ensureRowsCache(bucket);
+				let metaDirty = false;
+				for (const item of items) {
+					const { mask: patchMask, metaChanged } = maskForPaths(meta, item.resolvedPaths);
+					if (metaChanged) metaDirty = true;
+					if (item.id > meta.maxSeenId) {
+						meta.maxSeenId = item.id;
+						metaDirty = true;
+					}
+					const existing = bucket.pendingWrites.get(item.id) ?? rows.get(item.id);
+					const nextMask = parseHexMask(existing?.mask) | patchMask;
+					const mergedData = existing ? mergeNodeData(existing.data, item.data) : mergeNodeData({}, item.data);
+					const nextStatus = item.status ?? (typeof mergedData.status === "string" ? mergedData.status : existing?.status);
+					const row = {
+						id: item.id,
+						data: mergedData,
+						mask: maskToHex(nextMask),
+						updatedAt: ts,
+						...nextStatus ? { status: nextStatus } : {}
+					};
+					rows.set(item.id, row);
+					bucket.pendingWrites.set(item.id, row);
+					anyModified = true;
+					touchedBuckets.add(bucket);
+				}
+				if (metaDirty) await persistence.saveMeta(meta);
+				if (immediatePersist) await flushBucket(bucket);
+				else if (bucket.pendingWrites.size > 0) scheduleFlush(bucket);
+			}
+			for (const bucket of touchedBuckets) notifyBucketUpdate(bucket);
+			return anyModified;
+		};
+		const handleGqlFetch = (ev) => {
+			if (disposed || ev.phase !== "response" || !ev.ok || ev.errors?.length || !ev.data) return;
+			if (activeTrees.size === 0) return;
+			const sig = `${ev.query}\u0000${JSON.stringify(ev.variables || {})}`;
+			if (internalQueries.has(sig)) return;
+			const extracted = extractCatalogEntitiesFromGql(ev.query, ev.variables, ev.data, activeTrees);
+			if (extracted.length > 0) applyExtractedRecords(extracted, false);
+		};
+		const syncGqlListener = () => {
+			const hasSubs = [...buckets.values()].some((b) => [...b.subscribers].some((s) => s.active));
+			if (hasSubs && !gqlUnsub && !disposed) gqlUnsub = hooks.onGqlFetch(handleGqlFetch);
+			else if (!hasSubs && gqlUnsub) {
+				gqlUnsub();
+				gqlUnsub = null;
+			}
+		};
+		const runInternalQuery = async (query, variables, signal) => {
+			const api = getApi();
+			if (!api) throw new Error("Catalog API client not configured");
+			const sig = `${query}\u0000${JSON.stringify(variables || {})}`;
+			internalQueries.add(sig);
+			try {
+				return await api.query(query, variables, { signal });
+			} finally {
+				internalQueries.delete(sig);
+			}
+		};
+		const hydrateBucketIds = async (bucket, tree, ids, opts) => {
+			const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0)));
+			if (uniqueIds.length === 0) return;
+			const rows = await ensureRowsCache(bucket);
+			const meta = await ensureMeta(bucket);
+			const { mask: requiredMask } = maskForPaths(meta, listSelectionLeafPaths(tree));
+			const targetIds = opts?.forceFresh ? uniqueIds : uniqueIds.filter((id) => {
+				const row = bucket.pendingWrites.get(id) ?? rows.get(id);
+				if (!row) return true;
+				return (parseHexMask(row.mask) & requiredMask) !== requiredMask;
+			});
+			if (targetIds.length === 0) return;
+			const sortedKey = `${[...targetIds].sort((a, b) => a - b).join(",")}:${listSelectionLeafPaths(tree).join(",")}`;
+			const existingFlight = bucket.inFlightHydrates.get(sortedKey);
+			if (existingFlight) {
+				await raceWithSignal(existingFlight, opts?.signal);
+				return;
+			}
+			const flight = (async () => {
+				const mergedQueryTree = mergeSelectionTrees([bucket.activeTree, tree]);
+				const query = buildCatalogHydrateQuery(bucket.entity, mergedQueryTree);
+				for (let i = 0; i < targetIds.length; i += PAGE_SIZE) {
+					if (opts?.signal?.aborted || disposed) break;
+					const chunk = targetIds.slice(i, i + PAGE_SIZE);
+					const vars = {
+						ids: chunk,
+						perPage: chunk.length
+					};
+					if (bucket.entity === "Media:ANIME") vars.type = "ANIME";
+					else if (bucket.entity === "Media:MANGA") vars.type = "MANGA";
+					const extracted = extractCatalogEntitiesFromGql(query, vars, await runInternalQuery(query, vars, opts?.signal), new Map([[bucket.entity, mergedQueryTree]]));
+					if (extracted.length > 0) await applyExtractedRecords(extracted, true);
+				}
+			})();
+			bucket.inFlightHydrates.set(sortedKey, flight);
+			try {
+				await raceWithSignal(flight, opts?.signal);
+			} finally {
+				if (bucket.inFlightHydrates.get(sortedKey) === flight) bucket.inFlightHydrates.delete(sortedKey);
+			}
+		};
+		const compactBucket = async (bucket) => {
+			const meta = await ensureMeta(bucket);
+			if (!meta.compactionPending) return false;
+			const rows = await ensureRowsCache(bucket);
+			if (![...bucket.subscribers].some((s) => s.active)) {
+				await persistence.clearEntity(bucket.entity);
+				bucket.rowsCache = new Map();
+				bucket.meta = defaultMeta(bucket.entity);
+				return true;
+			}
+			const changedRows = [];
+			for (const [id, row] of rows.entries()) {
+				const { data: nextData, pruned } = pruneDataToTree(row.data, bucket.activeTree);
+				const oldMask = parseHexMask(row.mask);
+				const nextMask = oldMask & bucket.activeMask;
+				if (pruned || nextMask !== oldMask) {
+					const updated = {
+						...row,
+						data: nextData,
+						mask: maskToHex(nextMask)
+					};
+					rows.set(id, updated);
+					changedRows.push(updated);
+				}
+			}
+			if (changedRows.length > 0) await persistence.putRows(bucket.entity, changedRows);
+			const nextPathMap = {};
+			for (const path of bucket.requiredPaths) if (meta.pathToBit[path] !== void 0) nextPathMap[path] = meta.pathToBit[path];
+			meta.pathToBit = nextPathMap;
+			meta.compactionPending = false;
+			await persistence.saveMeta(meta);
+			return changedRows.length > 0;
+		};
+		const effectiveSeedTop = (bucket) => {
+			let max = 0;
+			for (const sub of bucket.subscribers) if (sub.active && sub.seedTop > max) max = sub.seedTop;
+			return max;
+		};
+		const maintainBucket = async (bucket) => {
+			const meta = await ensureMeta(bucket);
+			if (meta.compactionPending) {
+				await compactBucket(bucket);
+				return "did-work";
+			}
+			if (bucket.subscribers.size === 0) return "idle";
+			if (!getApi() || !isOnline() || !isPageVisible()) return "idle";
+			if (getApi().resumeAt() > nowFn()) return "idle";
+			const rows = await ensureRowsCache(bucket);
+			const requiredMask = bucket.activeMask;
+			if (requiredMask !== 0n && rows.size > 0) {
+				const incompleteRows = [];
+				for (const row of rows.values()) if ((parseHexMask(row.mask) & requiredMask) !== requiredMask) {
+					incompleteRows.push(row);
+					if (incompleteRows.length >= PAGE_SIZE) break;
+				}
+				if (incompleteRows.length > 0) {
+					const batchMissingTree = mergeSelectionTrees(incompleteRows.map((row) => {
+						const coveredTree = selectionTreeFromLeafPaths(pathsCoveredByMask(meta, row.mask));
+						return diffSelectionTree(bucket.activeTree, coveredTree);
+					}));
+					if (Object.keys(batchMissingTree).length > 0) {
+						const ids = incompleteRows.map((r) => r.id);
+						const query = buildCatalogHydrateQuery(bucket.entity, batchMissingTree);
+						const vars = {
+							ids,
+							perPage: ids.length
+						};
+						if (bucket.entity === "Media:ANIME") vars.type = "ANIME";
+						else if (bucket.entity === "Media:MANGA") vars.type = "MANGA";
+						const extracted = extractCatalogEntitiesFromGql(query, vars, await runInternalQuery(query, vars), new Map([[bucket.entity, bucket.activeTree]]));
+						if (extracted.length > 0) await applyExtractedRecords(extracted, true);
+						return "did-network";
+					}
+				}
+			}
+			const seedTop = SEEDABLE_ENTITIES.has(bucket.entity) ? effectiveSeedTop(bucket) : 0;
+			if (seedTop > 0 && !meta.seedFloorReached && rows.size < seedTop) {
+				const maxPages = Math.ceil(seedTop / PAGE_SIZE);
+				if (meta.nextSeedPage <= maxPages) {
+					const page = meta.nextSeedPage;
+					const query = buildCatalogPageQuery(bucket.entity, bucket.activeTree);
+					const vars = {
+						page,
+						perPage: PAGE_SIZE,
+						sort: bucket.entity === "Character" || bucket.entity === "Staff" ? "FAVOURITES_DESC" : "POPULARITY_DESC"
+					};
+					if (bucket.entity === "Media:ANIME") vars.type = "ANIME";
+					else if (bucket.entity === "Media:MANGA") vars.type = "MANGA";
+					const data = await runInternalQuery(query, vars);
+					const extracted = extractCatalogEntitiesFromGql(query, vars, data, new Map([[bucket.entity, bucket.activeTree]]));
+					if (extracted.length > 0) await applyExtractedRecords(extracted, true);
+					const hasNextPage = Boolean(data?.Page?.pageInfo?.hasNextPage);
+					meta.nextSeedPage = page + 1;
+					if (!hasNextPage || page >= maxPages || extracted.length === 0) meta.seedFloorReached = true;
+					await persistence.saveMeta(meta);
+					return "did-network";
+				} else {
+					meta.seedFloorReached = true;
+					await persistence.saveMeta(meta);
+				}
+			}
+			const now = nowFn();
+			if (SEEDABLE_ENTITIES.has(bucket.entity) && now - meta.lastDeltaAt >= DELTA_INTERVAL_MS) {
+				const query = buildCatalogPageQuery(bucket.entity, bucket.activeTree);
+				const vars = {
+					page: 1,
+					perPage: PAGE_SIZE,
+					sort: "ID_DESC"
+				};
+				if (bucket.entity === "Media:ANIME") vars.type = "ANIME";
+				else if (bucket.entity === "Media:MANGA") vars.type = "MANGA";
+				const extracted = extractCatalogEntitiesFromGql(query, vars, await runInternalQuery(query, vars), new Map([[bucket.entity, bucket.activeTree]]));
+				if (extracted.length > 0) await applyExtractedRecords(extracted, true);
+				meta.lastDeltaAt = now;
+				await persistence.saveMeta(meta);
+				return "did-network";
+			}
+			if (rows.size > 0 && now - bucket.lastRefreshScanAt >= 6e4) {
+				bucket.lastRefreshScanAt = now;
+				const staleCandidates = [];
+				for (const row of rows.values()) {
+					const isLiveMedia = row.status === "RELEASING" || row.status === "NOT_YET_RELEASED";
+					const ttl = isLiveMedia ? STALE_ACTIVE_TTL_MS : STALE_ARCHIVE_TTL_MS;
+					const age = now - row.updatedAt;
+					if (age >= ttl) staleCandidates.push({
+						row,
+						priority: (isLiveMedia ? 1e9 : 0) + age
+					});
+				}
+				if (staleCandidates.length > 0) {
+					staleCandidates.sort((a, b) => b.priority - a.priority);
+					const batchIds = staleCandidates.slice(0, PAGE_SIZE).map((c) => c.row.id);
+					await hydrateBucketIds(bucket, bucket.activeTree, batchIds, { forceFresh: true });
+					return "did-network";
+				}
+			}
+			return "idle";
+		};
+		const runMaintenanceCycle = async () => {
+			if (disposed || maintRunning) return;
+			maintRunning = true;
+			try {
+				for (const entity of ALL_ENTITIES) {
+					if (disposed) break;
+					const bucket = buckets.get(entity);
+					if (!bucket) continue;
+					if (await maintainBucket(bucket) === "did-network") break;
+				}
+			} catch (err) {
+				catalogLog.debug("Catalog maintenance step skipped:", err);
+			} finally {
+				maintRunning = false;
+			}
+		};
+		const scheduleMaintenance = (delayMs) => {
+			if (disposed || maintTimer !== null) return;
+			if (![...buckets.values()].some((b) => b.subscribers.size > 0 || Boolean(b.meta?.compactionPending))) return;
+			maintTimer = setTimeout(() => {
+				maintTimer = null;
+				runMaintenanceCycle().then(() => {
+					if (disposed) return;
+					const api = getApi();
+					const resumeDelay = api ? Math.max(0, api.resumeAt() - nowFn()) : 0;
+					if ([...buckets.values()].some((b) => {
+						if (b.meta?.compactionPending) return true;
+						if (b.subscribers.size === 0) return false;
+						const seedTop = SEEDABLE_ENTITIES.has(b.entity) ? effectiveSeedTop(b) : 0;
+						if (seedTop > 0 && !b.meta?.seedFloorReached && (b.rowsCache?.size ?? 0) < seedTop) return true;
+						if (b.rowsCache && b.activeMask !== 0n) {
+							for (const row of b.rowsCache.values()) if ((parseHexMask(row.mask) & b.activeMask) !== b.activeMask) return true;
+						}
+						return false;
+					})) scheduleMaintenance(Math.max(maintStepMs, resumeDelay));
+				});
+			}, delayMs);
+		};
+		const subscribe = (entity, select, opts) => {
+			if (disposed) throw new Error("Catalog engine disposed");
+			const normalizedTree = normalizeCatalogSelection(entity, select);
+			const leafPaths = listSelectionLeafPaths(normalizedTree);
+			const seedTop = typeof opts?.seedTop === "number" && opts.seedTop > 0 ? Math.floor(opts.seedTop) : 0;
+			const bucket = getBucket(entity);
+			const sub = {
+				id: nextSubId++,
+				entity,
+				tree: normalizedTree,
+				leafPaths,
+				seedTop,
+				active: true,
+				updateListeners: new Set()
+			};
+			bucket.subscribers.add(sub);
+			recomputeBucket(bucket, false).then(() => {
+				scheduleMaintenance(maintInitialMs);
+			});
+			syncGqlListener();
+			const getAll = async (callOpts) => {
+				if (callOpts?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+				const rows = await ensureRowsCache(bucket);
+				const out = [];
+				for (const row of rows.values()) out.push(projectRecordToTree(row.id, row.data, sub.tree));
+				return out;
+			};
+			const getByIds = async (ids, callOpts) => {
+				if (callOpts?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+				const rows = await ensureRowsCache(bucket);
+				const out = [];
+				for (const id of ids) {
+					const row = rows.get(id);
+					if (row) out.push(projectRecordToTree(row.id, row.data, sub.tree));
+				}
+				return out;
+			};
+			const hydrate = async (ids, callOpts) => {
+				await hydrateBucketIds(bucket, sub.tree, ids, callOpts);
+				return getByIds(ids, callOpts);
+			};
+			const getStats = async () => {
+				const meta = await ensureMeta(bucket);
+				const rows = await ensureRowsCache(bucket);
+				const { mask: subMask } = maskForPaths(meta, sub.leafPaths);
+				let completeCount = 0;
+				for (const row of rows.values()) if ((parseHexMask(row.mask) & subMask) === subMask) completeCount++;
+				return {
+					entity,
+					count: rows.size,
+					completeCount,
+					seedTop: effectiveSeedTop(bucket),
+					seedFloorReached: meta.seedFloorReached,
+					maxSeenId: meta.maxSeenId,
+					nextSeedPage: meta.nextSeedPage,
+					compactionPending: meta.compactionPending
+				};
+			};
+			const onUpdate = (cb) => {
+				if (!sub.active) return () => {};
+				sub.updateListeners.add(cb);
+				return () => {
+					sub.updateListeners.delete(cb);
+				};
+			};
+			const clear = async () => {
+				bucket.pendingWrites.clear();
+				if (bucket.flushTimer !== null) {
+					clearTimeout(bucket.flushTimer);
+					bucket.flushTimer = null;
+				}
+				await persistence.clearEntity(entity);
+				bucket.rowsCache = new Map();
+				bucket.meta = defaultMeta(entity);
+				bucket.metaLoaded = null;
+				bucket.rowsLoaded = null;
+				await recomputeBucket(bucket, false);
+				notifyBucketUpdate(bucket);
+				scheduleMaintenance(maintInitialMs);
+			};
+			const unsubscribe = () => {
+				if (!sub.active) return;
+				sub.active = false;
+				sub.updateListeners.clear();
+				bucket.subscribers.delete(sub);
+				syncGqlListener();
+				recomputeBucket(bucket, true).then(() => {
+					if (!disposed) scheduleMaintenance(maintInitialMs);
+				});
+			};
+			return {
+				entity,
+				getAll,
+				getByIds,
+				hydrate,
+				getStats,
+				onUpdate,
+				clear,
+				unsubscribe
+			};
+		};
+		return {
+			subscribe,
+			configure(opts) {
+				if (opts.getApi) getApi = opts.getApi;
+			},
+			runMaintenanceCycle,
+			async flushAll() {
+				for (const bucket of buckets.values()) await flushBucket(bucket);
+			},
+			dispose() {
+				if (disposed) return;
+				disposed = true;
+				if (maintTimer !== null) {
+					clearTimeout(maintTimer);
+					maintTimer = null;
+				}
+				if (gqlUnsub) {
+					gqlUnsub();
+					gqlUnsub = null;
+				}
+				for (const bucket of buckets.values()) {
+					if (bucket.flushTimer !== null) {
+						clearTimeout(bucket.flushTimer);
+						bucket.flushTimer = null;
+					}
+					for (const sub of bucket.subscribers) {
+						sub.active = false;
+						sub.updateListeners.clear();
+					}
+					bucket.subscribers.clear();
+				}
+				activeTrees.clear();
+				persistence.close();
+			}
+		};
+	}
+	var CoreCatalog = createCatalogEngine();
 	var coreLog$2 = createCoreLogger("core");
 	var Core = (() => {
 		const navCbs = new Set();
@@ -2454,6 +4206,7 @@
 	var configuredServices = null;
 	function configureCoreServices(services) {
 		configuredServices = services;
+		CoreCatalog.configure({ getApi: () => configuredServices?.api ?? null });
 	}
 	function getCoreApi() {
 		if (!configuredServices) throw new Error("[AL-Additions] Core services not configured before module access.");
@@ -3186,6 +4939,9 @@
 				if (!isClosed()) CoreHooks.emitGqlFetch(event);
 			},
 			onGqlFetch: (cb) => whenAlive(() => CoreHooks.onGqlFetch(cb)),
+			hasGqlInterceptors: () => CoreHooks.hasGqlInterceptors(),
+			interceptGql: (fn) => whenAlive(() => CoreHooks.interceptGql(fn)),
+			applyGqlInterceptors: (ctx) => CoreHooks.applyGqlInterceptors(ctx),
 			blockRpc: (fn) => whenAlive(() => CoreHooks.blockRpc(fn)),
 			isRpcBlocked: (q, v) => CoreHooks.isRpcBlocked(q, v),
 			setPrefetchPaused: (paused) => whenAlive(() => CoreHooks.setPrefetchPaused(paused)),
@@ -3422,6 +5178,70 @@
 				onRetained: (event, cb) => whenAlive(() => EventBus.onRetained(event, cb))
 			},
 			hooks: trackedHooks,
+			catalog: { subscribe: (entity, select, opts) => {
+				if (isClosed()) return {
+					entity,
+					getAll: async () => [],
+					getByIds: async () => [],
+					hydrate: async () => [],
+					getStats: async () => ({
+						entity,
+						count: 0,
+						completeCount: 0,
+						seedTop: 0,
+						seedFloorReached: false,
+						maxSeenId: 0,
+						nextSeedPage: 1,
+						compactionPending: false
+					}),
+					onUpdate: () => noop,
+					clear: async () => {},
+					unsubscribe: noop
+				};
+				const handle = CoreCatalog.subscribe(entity, select, opts);
+				const disposeHandle = whenAlive(() => handle.unsubscribe);
+				const withSignal = (callerSignal) => callerSignal ? composeAbortSignals(ac.signal, callerSignal) : {
+					signal: ac.signal,
+					dispose: noop
+				};
+				return {
+					entity: handle.entity,
+					getAll: async (callOpts) => {
+						if (isClosed()) return [];
+						const composed = withSignal(callOpts?.signal);
+						try {
+							return await handle.getAll({ signal: composed.signal });
+						} finally {
+							composed.dispose();
+						}
+					},
+					getByIds: async (ids, callOpts) => {
+						if (isClosed()) return [];
+						const composed = withSignal(callOpts?.signal);
+						try {
+							return await handle.getByIds(ids, { signal: composed.signal });
+						} finally {
+							composed.dispose();
+						}
+					},
+					hydrate: async (ids, callOpts) => {
+						if (isClosed()) return [];
+						const composed = withSignal(callOpts?.signal);
+						try {
+							return await handle.hydrate(ids, {
+								...callOpts,
+								signal: composed.signal
+							});
+						} finally {
+							composed.dispose();
+						}
+					},
+					getStats: () => handle.getStats(),
+					onUpdate: (cb) => whenAlive(() => handle.onUpdate(cb)),
+					clear: () => isClosed() ? Promise.resolve() : handle.clear(),
+					unsubscribe: disposeHandle
+				};
+			} },
 			log: ctxLog,
 			setStandalonePaused: (paused) => {
 				if (isClosed()) return;
@@ -9885,38 +11705,41 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				fastLoadLog?.debug("Cache HIT (24h storage):", getTaxonomyKind(parsed));
 				const HeadersCtor = win.Headers || Headers;
 				const ResponseCtor = win.Response || Response;
-				return Promise.resolve(new ResponseCtor(storedTax.text, {
+				emitRequestPhase(job);
+				return finalizeGraphqlResponse(new ResponseCtor(storedTax.text, {
 					status: storedTax.status || 200,
 					statusText: storedTax.statusText || "OK",
 					headers: new HeadersCtor(storedTax.headers)
-				}));
+				}), job, init?.signal);
 			}
 		}
 		if (cached && cached.time >= freshFloor && now - cached.time < ttl) {
 			stats.cacheHits++;
 			fastLoadLog?.debug("Cache HIT (RAM):", isMediaListQuery(parsed) ? "MediaListCollection" : "GraphQL query", `${Math.round((now - cached.time) / 1e3)}s old`);
-			return Promise.resolve(toResponse(cached.snap));
+			emitRequestPhase(job);
+			return finalizeGraphqlResponse(toResponse(cached.snap), job, init?.signal);
 		}
 		const flying = inflight.get(key);
 		if (flying) {
 			stats.deduped++;
 			fastLoadLog?.debug("Attached to in-flight request:", isMediaListQuery(parsed) ? "MediaListCollection" : "GraphQL query");
+			emitRequestPhase(job);
 			return abortable(flying.then((result) => {
-				if (result) return toResponse(result.snap);
+				if (result) return finalizeGraphqlResponse(toResponse(result.snap), job, init?.signal);
 				if (init?.signal?.aborted) throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 				if (Date.now() < pausedUntil) throw new Error("FastLoad paused due to rate limit");
-				return nativeFetch(input, init);
+				return trackedNativeFetch(nativeFetch, job, input, init, false).then((res) => finalizeGraphqlResponse(res, job, init?.signal));
 			}, (err) => {
 				if (init?.signal?.aborted) throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 				if (Date.now() < pausedUntil) throw err;
-				return nativeFetch(input, init);
+				return trackedNativeFetch(nativeFetch, job, input, init, false).then((res) => finalizeGraphqlResponse(res, job, init?.signal));
 			}), init?.signal);
 		}
 		const myEpoch = epoch;
 		const stale = cached && now - cached.time < CFG.gqlStaleTtl ? cached.snap : null;
 		const opName = parsed.operationName || (isMediaListQuery(parsed) ? "MediaListCollection" : "query");
 		fastLoadLog?.debug(alflMode === "replay" ? "Cache MISS (prefetch fetch):" : "Cache MISS (network fetch):", opName, "key:", key);
-		const original = trackedNativeFetch(nativeFetch, job, input, init);
+		const original = trackedNativeFetch(nativeFetch, job, input, init, false);
 		const snapshot = original.then(async (res) => {
 			note429(res);
 			if (res.bodyUsed || typeof res.clone !== "function") {
@@ -9953,8 +11776,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}, () => {
 			if (inflight.get(key) === snapshot) inflight.delete(key);
 		});
-		if (!stale) return original;
-		return original.then((res) => {
+		return (!stale ? original : original.then((res) => {
 			if (res.status === 429 || res.status >= 500) {
 				stats.staleServed++;
 				return toResponse(stale, res);
@@ -9964,9 +11786,88 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (init?.signal?.aborted || err?.name === "AbortError") throw err;
 			stats.staleServed++;
 			return toResponse(stale);
+		})).then((res) => finalizeGraphqlResponse(res, job, init?.signal));
+	}
+	function emitRequestPhase(job) {
+		if (!coreHooks?.hasGqlFetchSubscribers()) return;
+		const { desc, parsed } = job;
+		const query = String(parsed?.query || "");
+		if (!query) return;
+		const variables = parsed?.variables && typeof parsed.variables === "object" ? parsed.variables : {};
+		const operationName = typeof parsed?.operationName === "string" ? parsed.operationName : void 0;
+		coreHooks.emitGqlFetch({
+			phase: "request",
+			url: String(desc?.url || ""),
+			query,
+			variables,
+			operationName
 		});
 	}
-	function trackedNativeFetch(nativeFetch, job, input, init) {
+	async function finalizeGraphqlResponse(res, job, signal) {
+		const hasInterceptors = Boolean(coreHooks?.hasGqlInterceptors());
+		const hasSubscribers = Boolean(coreHooks?.hasGqlFetchSubscribers());
+		if (!hasInterceptors && !hasSubscribers) return res;
+		if (!res || res.bodyUsed || typeof res.clone !== "function") return res;
+		const { desc, parsed } = job;
+		const query = String(parsed?.query || "");
+		if (!query) return res;
+		const variables = parsed?.variables && typeof parsed.variables === "object" ? parsed.variables : {};
+		const operationName = typeof parsed?.operationName === "string" ? parsed.operationName : void 0;
+		const url = String(desc?.url || "");
+		let json = null;
+		let parsedOk = false;
+		try {
+			json = await res.clone().json();
+			parsedOk = json !== null && typeof json === "object";
+		} catch {}
+		let finalRes = res;
+		let finalData = parsedOk ? json?.data : void 0;
+		let finalErrors = parsedOk && Array.isArray(json?.errors) ? json.errors : void 0;
+		if (hasInterceptors && parsedOk && coreHooks) {
+			const patched = await coreHooks.applyGqlInterceptors({
+				url,
+				query,
+				variables,
+				operationName,
+				status: res.status,
+				ok: res.ok,
+				data: finalData,
+				errors: finalErrors,
+				signal: signal ?? void 0
+			});
+			if (patched) {
+				if (patched.data !== void 0) finalData = patched.data;
+				if (patched.errors !== void 0) finalErrors = patched.errors;
+				const HeadersCtor = win.Headers || Headers;
+				const ResponseCtor = win.Response || Response;
+				const headers = new HeadersCtor();
+				try {
+					for (const [k, v] of res.headers.entries()) if (!SKIP_HEADERS.test(k)) headers.set(k, v);
+				} catch {}
+				if (!headers.has("content-type")) headers.set("content-type", "application/json");
+				const bodyObj = { data: finalData };
+				if (finalErrors !== void 0) bodyObj.errors = finalErrors;
+				finalRes = new ResponseCtor(JSON.stringify(bodyObj), {
+					status: res.status || 200,
+					statusText: res.statusText || "OK",
+					headers
+				});
+			}
+		}
+		if (hasSubscribers && coreHooks) coreHooks.emitGqlFetch({
+			phase: "response",
+			url,
+			query,
+			variables,
+			operationName,
+			status: finalRes.status,
+			ok: finalRes.ok,
+			data: finalData,
+			errors: finalErrors
+		});
+		return finalRes;
+	}
+	function trackedNativeFetch(nativeFetch, job, input, init, emitResponseAsync = true) {
 		const subscribeActive = coreHooks?.hasGqlFetchSubscribers();
 		const { desc, parsed } = job;
 		const query = String(parsed?.query || "");
@@ -9981,7 +11882,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			operationName
 		});
 		const p = nativeFetch(input, init);
-		if (subscribeActive && query) p.then(async (res) => {
+		if (emitResponseAsync && subscribeActive && query) p.then(async (res) => {
 			let data = void 0;
 			let errors = void 0;
 			if (res && !res.bodyUsed && typeof res.clone === "function") try {
@@ -10015,18 +11916,17 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			stats.graphqlRequests++;
 			if (job.mutation) {
 				clearGlobalCache();
-				const p = trackedNativeFetch(nativeFetch, job, input, init);
+				const p = trackedNativeFetch(nativeFetch, job, input, init, true);
 				p.then((res) => {
 					note429(res);
 					clearGlobalCache();
 				}, () => clearGlobalCache());
 				return p;
 			}
-			if (job.bypass) {
-				const p = trackedNativeFetch(nativeFetch, job, input, init);
-				p.then(note429, () => {});
-				return p;
-			}
+			if (job.bypass) return trackedNativeFetch(nativeFetch, job, input, init, false).then((res) => {
+				note429(res);
+				return finalizeGraphqlResponse(res, job, init?.signal);
+			});
 			return cachedFetch(nativeFetch, job, input, init, init?.__alfl);
 		};
 		win.fetch = wrappedFetch;

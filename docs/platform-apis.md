@@ -80,6 +80,14 @@ Simple queries on `Media` (scoped by `id` and `type`, or `*` when untyped; inval
 
 `getMediaList` checks its entity cache (requiring all normalized base `MediaListResult` fields plus any parsed `mediaFields` paths to be present so partial `query()` results are bypassed) and any unfiltered, complete (`hasNextChunk !== true`, required `mediaId`, `media`, and `status` entry fields present, and matching any requested `mediaFields` paths on `entry.media`) `MediaListCollection` entries in the caches that Fast Load fills (deduplicating identical pending worker prefetch flights across keys and falling back cleanly to `/graphql` on upstream prefetch aborts unless the caller's `signal` aborted) before querying the network. Treat the result as read-only.
 
+### Shared Offline Catalog (`ctx.catalog`)
+
+`ctx.catalog.subscribe(entity, select, opts?)` declares per-entity GraphQL field subscriptions (`'Media:ANIME'`, `'Media:MANGA'`, `'Character'`, `'Staff'`, `'User'`, `'Studio'`) backed by a shared kernel IndexedDB store (`ala_catalog_v1`, with automatic in-memory fallback when `indexedDB` is unavailable).
+
+- **Selection syntax:** Keys may select nested subfields (`{ title: { romaji: true, english: true } }`) or `true` wildcards (`{ title: true }`, expanding all cycle-free schema fields for that entity).
+- **Passive harvesting & `BigInt` completeness:** Active subscriptions listen to `CoreHooks.onGqlFetch`, intersect `ev.query` against active bucket trees (including aliased/fragment queries, `MediaListCollection.lists.entries.media`, and ancestor `type` arguments), patch-merge richer fields without clobbering, and track resolved leaves per record using a persistent `BigInt` bitmask.
+- **Maintenance & lifecycle:** When multiple modules subscribe to the same entity, their trees merge cleanly; newly subscribed fields backfill missing slices via 50-item `id_in` queries, `seedTop` gently populates `'Media:ANIME'`/`'Media:MANGA'` (`POPULARITY_DESC`) or `'Character'`/`'Staff'` (`FAVOURITES_DESC`), and unsubscribing/disposing removes unsubscribed fields on idle compaction. Returns a lifecycle-bound `CatalogHandle` (`getAll`, `getByIds`, `hydrate`, `getStats`, `onUpdate`, `clear`, `unsubscribe`).
+
 After disposal (or after route/editor teardown for `rc.api` / `ec.api`), `clearViewer()`, `invalidate()`, and `invalidateMediaList()` do nothing, `media.save()` and GraphQL `mutation` calls via `query()` reject (`Context disposed`), non-mutation reads reject with `AbortError` because the scope `signal` (`ctx.signal`, `rc.signal`, or `ec.signal`) is aborted, and `hasAuth()` performs a pure read without reconciling.
 
 Handling an auth failure:

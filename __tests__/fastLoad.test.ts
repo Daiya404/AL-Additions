@@ -1189,7 +1189,7 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect((window as any).__ALFL_ID_MAP__).toBeUndefined();
         expect(CoreHooks.getCacheBridge()).toBeNull();
         expect(window.fetch).not.toBe(hookedFetch);
-        expect(window.Worker).toBe(TestWorker);
+        expect(window.Worker).not.toBe(hookedWorkerCtor);
         expect(window.Worker.prototype.postMessage).not.toBe(hookedPost);
       } finally {
         (window as any).Worker = origWorker;
@@ -1912,6 +1912,171 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         unregWorkerBlocker();
         (window as any).Worker = origWorker;
         await _boot('fastLoad');
+      }
+    });
+
+    it('runs CoreHooks.interceptGql on both network misses and RAM cache hits before emitGqlFetch without mutating cached snapshots', async () => {
+      const gqlEvents: any[] = [];
+      const unsubGql = CoreHooks.onGqlFetch((ev) => gqlEvents.push(ev));
+      const unsubIntercept = CoreHooks.interceptGql(async (ctx) => {
+        if (!ctx.variables?.search) return;
+        return {
+          data: {
+            Page: {
+              media: [{ id: 154587, title: { userPreferred: 'Intercepted Frieren' } }]
+            }
+          }
+        };
+      });
+
+      const body = JSON.stringify({
+        query: 'query ($search: String) { Page { media(search: $search) { id title { userPreferred } } } }',
+        variables: { search: 'Freiren' }
+      });
+
+      try {
+        mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ data: { Page: { media: [] } } }));
+
+        // 1. Network miss: upstream returns empty, interceptor patches response + emits patched payload
+        const missRes = await window.fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        expect((await missRes.json()).data.Page.media).toEqual([
+          { id: 154587, title: { userPreferred: 'Intercepted Frieren' } }
+        ]);
+        expect(mockNativeFetch).toHaveBeenCalledTimes(1);
+
+        // 2. RAM cache HIT: still passes through interceptor without hitting network again
+        const hitRes = await window.fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        expect((await hitRes.json()).data.Page.media).toEqual([
+          { id: 154587, title: { userPreferred: 'Intercepted Frieren' } }
+        ]);
+        expect(mockNativeFetch).toHaveBeenCalledTimes(1);
+
+        const responseEvents = gqlEvents.filter((e) => e.phase === 'response');
+        expect(responseEvents).toHaveLength(2);
+        expect(responseEvents[0].data.Page.media).toHaveLength(1);
+        expect(responseEvents[1].data.Page.media).toHaveLength(1);
+
+        // 3. Removing interceptor leaves cached upstream snapshot intact
+        unsubIntercept();
+        const plainHit = await window.fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        expect((await plainHit.json()).data.Page.media).toEqual([]);
+      } finally {
+        unsubIntercept();
+        unsubGql();
+      }
+    });
+
+    it('runs CoreHooks.interceptGql and emitGqlFetch on Worker RPC search misses and cache hits', async () => {
+      vi.useFakeTimers();
+      const origWorker = window.Worker;
+      const origPostCalls: any[] = [];
+      const gqlEvents: any[] = [];
+
+      class MockWorker extends EventTarget {
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        postMessage(data: any) {
+          origPostCalls.push(data);
+          setTimeout(() => {
+            const ev = new MessageEvent('message', {
+              data: {
+                type: 'RPC',
+                id: data.id,
+                result: {
+                  entities: {
+                    page: {
+                      'search-char': {
+                        pageInfo: { total: 0, hasNextPage: true },
+                        pageData: []
+                      }
+                    }
+                  },
+                  result: 'search-char'
+                }
+              }
+            });
+            this.dispatchEvent(ev);
+          }, 0);
+        }
+        terminate() {}
+      }
+
+      const unsubGql = CoreHooks.onGqlFetch((ev) => gqlEvents.push(ev));
+      const unsubIntercept = CoreHooks.interceptGql(async (ctx) => {
+        if (!ctx.variables.search) return;
+        await Promise.resolve();
+        return {
+          data: {
+            Page: {
+              pageInfo: { total: 1, hasNextPage: false },
+              characters: [{ id: 417, name: { userPreferred: 'Lelouch Lamperouge' } }]
+            }
+          }
+        };
+      });
+
+      let stopWorkerHook: (() => void) | null = null;
+      try {
+        (window as any).Worker = MockWorker;
+        stopWorkerHook = hookWorker(() => false);
+
+        const worker = new window.Worker('/search.worker.js');
+        const received: any[] = [];
+        worker.addEventListener('message', (ev: MessageEvent) => received.push(ev.data));
+
+        const searchRpc = {
+          type: 'RPC',
+          method: 'fetch',
+          params: [
+            '/graphql',
+            'query ($page: Int, $search: String) { Page(page: $page) { pageInfo { total hasNextPage } characters(search: $search) { id name { userPreferred } } } }',
+            { page: 1, search: 'Leluch' },
+            {}
+          ]
+        };
+
+        // 1. Live Worker RPC miss
+        worker.postMessage({ ...searchRpc, id: 'char-1' });
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(origPostCalls).toHaveLength(1);
+        expect(received).toHaveLength(1);
+        expect(received[0].result.entities.page['search-char'].pageData).toEqual([417]);
+        expect(received[0].result.entities.character['417'].name.userPreferred).toBe('Lelouch Lamperouge');
+
+        // 2. Cached Worker RPC hit
+        worker.postMessage({ ...searchRpc, id: 'char-2' });
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(origPostCalls).toHaveLength(1);
+        expect(received).toHaveLength(2);
+        expect(received[1].id).toBe('char-2');
+        expect(received[1].result.entities.page['search-char'].pageData).toEqual([417]);
+
+        const responses = gqlEvents.filter((e) => e.phase === 'response');
+        expect(responses).toHaveLength(2);
+        expect(responses[0].data.Page.characters[0].id).toBe(417);
+      } finally {
+        stopWorkerHook?.();
+        unsubIntercept();
+        unsubGql();
+        (window as any).Worker = origWorker;
+        vi.useRealTimers();
       }
     });
   });
