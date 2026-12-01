@@ -873,6 +873,363 @@
 			}
 		}
 	}
+	var OP_SEARCH_CHECK_RE = /\bsearch\s*:/i;
+	function isSearchCandidateRpc(query, variables) {
+		if (variables && typeof variables.search === "string" && variables.search.trim().length >= 2) {
+			if (variables.id_in !== void 0 || variables.id !== void 0) return false;
+			return true;
+		}
+		return OP_SEARCH_CHECK_RE.test(query);
+	}
+	function skipGqlQuoted(source, i) {
+		if (source[i + 1] === "\"" && source[i + 2] === "\"") {
+			const end = source.indexOf("\"\"\"", i + 3);
+			return end >= 0 ? end + 3 : source.length;
+		}
+		i++;
+		while (i < source.length) {
+			if (source[i] === "\\") {
+				i += 2;
+				continue;
+			}
+			if (source[i] === "\"") return i + 1;
+			i++;
+		}
+		return source.length;
+	}
+	function skipGqlBalanced(source, i, openCh, closeCh) {
+		let depth = 0;
+		while (i < source.length) {
+			const ch = source[i];
+			if (ch === "#") {
+				while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i++;
+				continue;
+			}
+			if (ch === "\"") {
+				i = skipGqlQuoted(source, i);
+				continue;
+			}
+			if (ch === openCh) depth++;
+			else if (ch === closeCh) {
+				depth--;
+				if (depth === 0) return i + 1;
+			}
+			i++;
+		}
+		return source.length;
+	}
+	var PAGE_CHILD_BUCKET_MAP = {
+		characters: {
+			entityBucket: "character",
+			listKey: "characters"
+		},
+		staff: {
+			entityBucket: "staff",
+			listKey: "staff"
+		},
+		users: {
+			entityBucket: "user",
+			listKey: "users"
+		},
+		studios: {
+			entityBucket: "studio",
+			listKey: "studios"
+		},
+		media: {
+			entityBucket: "media",
+			listKey: "media"
+		}
+	};
+	function detectPageListShape(query) {
+		const pageRe = /\bPage\b/g;
+		let match;
+		while ((match = pageRe.exec(query)) !== null) {
+			let i = match.index + 4;
+			while (i < query.length && /[\s,]/.test(query[i])) i++;
+			if (query[i] === "(") i = skipGqlBalanced(query, i, "(", ")");
+			while (i < query.length && /[\s,]/.test(query[i])) i++;
+			if (query[i] !== "{") continue;
+			const closeEnd = skipGqlBalanced(query, i, "{", "}");
+			i++;
+			while (i < closeEnd - 1) {
+				while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+				if (query[i] === "#") {
+					while (i < closeEnd - 1 && query[i] !== "\n" && query[i] !== "\r") i++;
+					continue;
+				}
+				if (query.startsWith("...", i)) {
+					i += 3;
+					continue;
+				}
+				if (!/[A-Za-z_]/.test(query[i])) {
+					i++;
+					continue;
+				}
+				const idStart = i;
+				while (i < closeEnd - 1 && /[A-Za-z0-9_]/.test(query[i])) i++;
+				let fieldName = query.slice(idStart, i);
+				while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+				if (query[i] === ":") {
+					i++;
+					while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+					const aliasTargetStart = i;
+					while (i < closeEnd - 1 && /[A-Za-z0-9_]/.test(query[i])) i++;
+					if (i > aliasTargetStart) fieldName = query.slice(aliasTargetStart, i);
+					while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+				}
+				if (query[i] === "(") {
+					i = skipGqlBalanced(query, i, "(", ")");
+					while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+				}
+				while (query[i] === "@") {
+					i++;
+					while (i < closeEnd - 1 && /[A-Za-z0-9_]/.test(query[i])) i++;
+					while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+					if (query[i] === "(") {
+						i = skipGqlBalanced(query, i, "(", ")");
+						while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+					}
+				}
+				if (query[i] === "{") i = skipGqlBalanced(query, i, "{", "}");
+				if (PAGE_CHILD_BUCKET_MAP[fieldName]) return PAGE_CHILD_BUCKET_MAP[fieldName];
+			}
+		}
+		return {
+			entityBucket: "media",
+			listKey: "media"
+		};
+	}
+	var QUICK_SEARCH_ROOT_BUCKET = {
+		anime: "media",
+		manga: "media",
+		characters: "character",
+		staff: "staff",
+		studios: "studio",
+		users: "user"
+	};
+	function extractRpcPayloadData(result, query) {
+		if (!result || typeof result !== "object") return {
+			gqlData: void 0,
+			isNormalized: false
+		};
+		if (result.data && typeof result.data === "object") return {
+			gqlData: result.data,
+			isNormalized: false
+		};
+		const entities = result.entities;
+		if (entities && typeof entities === "object") {
+			if (entities.page && typeof entities.page === "object") {
+				const pageKey = typeof result.result === "string" && entities.page[result.result] ? result.result : Object.keys(entities.page)[0];
+				const pageObj = pageKey ? entities.page[pageKey] : null;
+				if (pageObj && typeof pageObj === "object") {
+					if (Array.isArray(pageObj.pageData)) {
+						const { entityBucket, listKey } = detectPageListShape(query);
+						const bucketMap = entities[entityBucket] && typeof entities[entityBucket] === "object" ? entities[entityBucket] : {};
+						const items = [];
+						for (const ref of pageObj.pageData) {
+							const rawId = ref && typeof ref === "object" ? ref.id : ref;
+							const item = bucketMap[rawId] ?? bucketMap[String(rawId)];
+							if (item && typeof item === "object") items.push(item);
+						}
+						return {
+							gqlData: { Page: {
+								...pageObj.pageInfo ? { pageInfo: pageObj.pageInfo } : {},
+								[listKey]: items
+							} },
+							isNormalized: true,
+							pageKey,
+							entityBucket,
+							listKey
+						};
+					}
+					const qsData = {};
+					let hasQuickSearchRoot = false;
+					for (const [rootKey, bucketName] of Object.entries(QUICK_SEARCH_ROOT_BUCKET)) {
+						const section = pageObj[rootKey];
+						if (section && typeof section === "object" && Array.isArray(section.results)) {
+							hasQuickSearchRoot = true;
+							const bucketMap = entities[bucketName] && typeof entities[bucketName] === "object" ? entities[bucketName] : {};
+							const items = [];
+							for (const ref of section.results) {
+								const rawId = ref && typeof ref === "object" ? ref.id : ref;
+								const item = bucketMap[rawId] ?? bucketMap[String(rawId)];
+								if (item && typeof item === "object") items.push(item);
+							}
+							qsData[rootKey] = {
+								...section.pageInfo ? { pageInfo: section.pageInfo } : {},
+								results: items
+							};
+						}
+					}
+					if (hasQuickSearchRoot) return {
+						gqlData: qsData,
+						isNormalized: true,
+						isQuickSearch: true,
+						pageKey
+					};
+				}
+			}
+			const singleId = typeof result.result === "number" || typeof result.result === "string" ? result.result : null;
+			if (singleId !== null) {
+				if (entities.media?.[singleId] || entities.media?.[String(singleId)]) return {
+					gqlData: { Media: entities.media[singleId] ?? entities.media[String(singleId)] },
+					isNormalized: true
+				};
+				if (entities.character?.[singleId] || entities.character?.[String(singleId)]) return {
+					gqlData: { Character: entities.character[singleId] ?? entities.character[String(singleId)] },
+					isNormalized: true
+				};
+				if (entities.staff?.[singleId] || entities.staff?.[String(singleId)]) return {
+					gqlData: { Staff: entities.staff[singleId] ?? entities.staff[String(singleId)] },
+					isNormalized: true
+				};
+			}
+		}
+		if (result.Page || result.Media || result.Character || result.Staff || result.User || result.Studio || result.MediaListCollection || result.anime || result.manga || result.characters || result.staff) return {
+			gqlData: result,
+			isNormalized: false
+		};
+		return {
+			gqlData: void 0,
+			isNormalized: false
+		};
+	}
+	function normalizePatchedItem(item, entityBucket, entitiesOut) {
+		if (!item || typeof item !== "object") return item;
+		if (entityBucket !== "media") return item;
+		let copy = null;
+		if (item.studios && Array.isArray(item.studios.edges)) {
+			const nextStudios = { ...entitiesOut.studio || {} };
+			const nextEdges = item.studios.edges.map((edge) => {
+				if (edge?.node && typeof edge.node === "object" && typeof edge.node.id === "number") {
+					const sid = String(edge.node.id);
+					nextStudios[sid] = {
+						...nextStudios[sid] || {},
+						...edge.node
+					};
+					return {
+						...edge,
+						node: edge.node.id
+					};
+				}
+				return edge;
+			});
+			entitiesOut.studio = nextStudios;
+			copy = {
+				...item,
+				studios: {
+					...item.studios,
+					edges: nextEdges
+				}
+			};
+		}
+		if (item.mediaListEntry && typeof item.mediaListEntry === "object" && typeof item.mediaListEntry.id === "number") {
+			const nextEntries = { ...entitiesOut.listEntry || {} };
+			const eid = String(item.mediaListEntry.id);
+			nextEntries[eid] = {
+				...nextEntries[eid] || {},
+				...item.mediaListEntry
+			};
+			entitiesOut.listEntry = nextEntries;
+			copy = {
+				...copy || item,
+				mediaListEntry: item.mediaListEntry.id
+			};
+		}
+		return copy || item;
+	}
+	function patchRpcResultWithGqlData(origResult, patchedData, meta) {
+		if (!origResult || typeof origResult !== "object" || !patchedData || typeof patchedData !== "object") return origResult;
+		if (!meta.isNormalized) {
+			if (origResult.data && typeof origResult.data === "object") return {
+				...origResult,
+				data: patchedData
+			};
+			return patchedData;
+		}
+		if (meta.isQuickSearch && meta.pageKey) {
+			const origEntities = origResult.entities || {};
+			const origPage = origEntities.page?.[meta.pageKey] || {};
+			const nextEntities = { ...origEntities };
+			const nextPageObj = { ...origPage };
+			for (const [rootKey, bucketName] of Object.entries(QUICK_SEARCH_ROOT_BUCKET)) {
+				const patchedRoot = patchedData[rootKey];
+				const origRoot = origPage[rootKey];
+				if (!patchedRoot || typeof patchedRoot !== "object" || !Array.isArray(patchedRoot.results)) continue;
+				const firstRef = Array.isArray(origRoot?.results) ? origRoot.results[0] : void 0;
+				const useSchemaRef = Boolean(firstRef && typeof firstRef === "object" && "id" in firstRef && "schema" in firstRef);
+				const nextBucket = { ...nextEntities[bucketName] || {} };
+				const nextIds = [];
+				for (const rawItem of patchedRoot.results) {
+					if (!rawItem || typeof rawItem.id !== "number") continue;
+					const item = normalizePatchedItem(rawItem, bucketName, nextEntities);
+					const key = String(item.id);
+					nextBucket[key] = {
+						...nextBucket[key] && typeof nextBucket[key] === "object" ? nextBucket[key] : {},
+						...item
+					};
+					nextIds.push(useSchemaRef ? {
+						id: item.id,
+						schema: firstRef.schema
+					} : item.id);
+				}
+				nextEntities[bucketName] = nextBucket;
+				nextPageObj[rootKey] = {
+					...origRoot && typeof origRoot === "object" ? origRoot : {},
+					...patchedRoot.pageInfo ? { pageInfo: patchedRoot.pageInfo } : {},
+					results: nextIds
+				};
+			}
+			return {
+				...origResult,
+				entities: {
+					...nextEntities,
+					page: {
+						...origEntities.page || {},
+						[meta.pageKey]: nextPageObj
+					}
+				}
+			};
+		}
+		if (!meta.pageKey || !meta.entityBucket || !meta.listKey) return origResult;
+		const patchedPage = patchedData.Page;
+		const patchedItems = patchedPage?.[meta.listKey];
+		if (!Array.isArray(patchedItems)) return origResult;
+		const origEntities = origResult.entities || {};
+		const origPage = origEntities.page?.[meta.pageKey] || {};
+		const firstRef = Array.isArray(origPage.pageData) ? origPage.pageData[0] : void 0;
+		const useSchemaRef = Boolean(firstRef && typeof firstRef === "object" && "id" in firstRef && "schema" in firstRef);
+		const nextEntities = { ...origEntities };
+		const nextBucket = { ...nextEntities[meta.entityBucket] || {} };
+		const nextPageData = [];
+		for (const rawItem of patchedItems) {
+			if (!rawItem || typeof rawItem.id !== "number") continue;
+			const item = normalizePatchedItem(rawItem, meta.entityBucket, nextEntities);
+			const key = String(item.id);
+			nextBucket[key] = {
+				...nextBucket[key] && typeof nextBucket[key] === "object" ? nextBucket[key] : {},
+				...item
+			};
+			nextPageData.push(useSchemaRef ? {
+				id: item.id,
+				schema: firstRef.schema
+			} : item.id);
+		}
+		const nextPageObj = {
+			...origPage,
+			...patchedPage.pageInfo ? { pageInfo: patchedPage.pageInfo } : {},
+			pageData: nextPageData
+		};
+		nextEntities[meta.entityBucket] = nextBucket;
+		nextEntities.page = {
+			...origEntities.page || {},
+			[meta.pageKey]: nextPageObj
+		};
+		return {
+			...origResult,
+			entities: nextEntities
+		};
+	}
 	var coreLog$3 = createCoreLogger("core");
 	var ServiceRegistryImpl = class {
 		services = new Map();
@@ -1082,6 +1439,8 @@
 		let cacheBridgeOwner = null;
 		const fetchOwners = new Set();
 		const isFetchOwned = () => fetchOwners.size > 0;
+		const workerOwners = new Set();
+		const isWorkerOwned = () => workerOwners.size > 0;
 		const gqlListeners = new Set();
 		const gqlInterceptors = new Set();
 		const rpcBlockers = new Set();
@@ -1091,12 +1450,24 @@
 		let origFetch = null;
 		let wrappedFetch = null;
 		let deactivateFallback = null;
+		let fallbackWorkerInstalled = false;
+		let fallbackWorkerTargetWin = null;
+		let origWorkerCtor = null;
+		let ProxiedFallbackWorker = null;
+		let fallbackWorkerProto = null;
+		let origWorkerPost = null;
+		let wrappedFallbackPost = null;
+		let deactivateFallbackWorker = null;
+		const fallbackWorkerWatched = new WeakSet();
+		const fallbackBypassMessages = new WeakSet();
+		const fallbackWorkerPending = new WeakMap();
 		function syncMirror() {
 			try {
 				const win = resolvePageWindow();
 				const snapshot = {
 					sessionClearing: clearingDepth > 0,
 					fetchOwner: isFetchOwned(),
+					workerOwner: isWorkerOwned(),
 					hasCacheBridge: !!cacheBridge,
 					rpcBlockers: rpcBlockers.size,
 					prefetchSuppressed: prefetchTokens.size > 0,
@@ -1241,6 +1612,203 @@
 			wrappedFetch = null;
 			fallbackTargetWin = null;
 		}
+		function installFallbackWorker() {
+			const win = resolvePageWindow();
+			const host = win?.location?.hostname || location.hostname;
+			if (fallbackWorkerInstalled || isWorkerOwned() || !hasActiveFallbackHooks()) return;
+			if (host !== "anilist.co") return;
+			const currentCtor = win?.Worker;
+			if (!currentCtor?.prototype || typeof currentCtor.prototype.postMessage !== "function") return;
+			if (currentCtor.prototype.__alfl_hooked || currentCtor.prototype.__ala_fallback_worker_hooked) return;
+			let instanceActive = true;
+			const canInterceptWorker = () => {
+				const curHost = win?.location?.hostname || location.hostname;
+				return instanceActive && !isWorkerOwned() && hasActiveFallbackHooks() && curHost === "anilist.co";
+			};
+			const onFallbackWorkerMessage = function(ev) {
+				const d = ev?.data;
+				if (!d || d.type !== "RPC") return;
+				if (typeof d === "object" && fallbackBypassMessages.has(d)) return;
+				const id = String(d.id ?? "");
+				const worker = ev?.currentTarget || ev?.target || this;
+				const pMap = worker ? fallbackWorkerPending.get(worker) : void 0;
+				const pending = pMap?.get(id);
+				if (!pending) return;
+				pMap.delete(id);
+				if (!canInterceptWorker()) return;
+				const hasInterceptors = gqlInterceptors.size > 0;
+				const hasListeners = gqlListeners.size > 0;
+				if (!hasInterceptors && !hasListeners) return;
+				const errors = d.error != null ? [{ message: String(d.error) }] : Array.isArray(d.result?.errors) ? d.result.errors : void 0;
+				const extracted = d.error == null ? extractRpcPayloadData(d.result, pending.query) : {
+					gqlData: void 0,
+					isNormalized: false
+				};
+				if (hasInterceptors && d.error == null && extracted.gqlData !== void 0 && isSearchCandidateRpc(pending.query, pending.variables)) {
+					ev.stopImmediatePropagation();
+					(async () => {
+						let finalData = extracted.gqlData;
+						let finalErrors = errors;
+						let replyMsg = d;
+						try {
+							const patched = await applyGqlInterceptors({
+								url: pending.url,
+								query: pending.query,
+								variables: pending.variables,
+								operationName: pending.operationName,
+								status: 200,
+								ok: true,
+								data: extracted.gqlData,
+								errors
+							});
+							if (patched) {
+								if (patched.data !== void 0) finalData = patched.data;
+								if (patched.errors !== void 0) finalErrors = patched.errors;
+								const patchedResult = patchRpcResultWithGqlData(d.result, finalData, extracted);
+								replyMsg = {
+									...d,
+									result: patchedResult
+								};
+							}
+						} catch (e) {
+							coreLog$3.error("Fallback Worker RPC interceptor failed:", e);
+						}
+						if (hasListeners) emitGqlFetch({
+							phase: "response",
+							url: pending.url,
+							query: pending.query,
+							variables: pending.variables,
+							operationName: pending.operationName,
+							status: d.error == null ? 200 : 500,
+							ok: d.error == null,
+							data: finalData,
+							errors: finalErrors
+						});
+						try {
+							if (replyMsg && typeof replyMsg === "object") fallbackBypassMessages.add(replyMsg);
+							const MessageEventCtor = win.MessageEvent || MessageEvent;
+							worker.dispatchEvent(new MessageEventCtor("message", { data: replyMsg }));
+						} catch (e) {
+							coreLog$3.error("Failed to re-dispatch Worker RPC message:", e);
+						}
+					})();
+					return;
+				}
+				if (hasListeners) emitGqlFetch({
+					phase: "response",
+					url: pending.url,
+					query: pending.query,
+					variables: pending.variables,
+					operationName: pending.operationName,
+					status: d.error == null ? 200 : 500,
+					ok: d.error == null,
+					data: extracted.gqlData,
+					errors
+				});
+			};
+			const attachWorkerListener = (worker) => {
+				if (!worker || typeof worker !== "object" || fallbackWorkerWatched.has(worker)) return;
+				fallbackWorkerWatched.add(worker);
+				try {
+					const prevOnMsg = typeof worker.onmessage === "function" ? worker.onmessage : null;
+					if (prevOnMsg) {
+						worker.onmessage = null;
+						worker.addEventListener("message", onFallbackWorkerMessage);
+						worker.onmessage = prevOnMsg;
+					} else worker.addEventListener("message", onFallbackWorkerMessage);
+				} catch {
+					try {
+						worker.addEventListener?.("message", onFallbackWorkerMessage);
+					} catch {}
+				}
+			};
+			const localOrigCtor = currentCtor;
+			const localProto = currentCtor.prototype;
+			const localOrigPost = localProto.postMessage;
+			origWorkerCtor = localOrigCtor;
+			fallbackWorkerTargetWin = win;
+			fallbackWorkerProto = localProto;
+			origWorkerPost = localOrigPost;
+			deactivateFallbackWorker = () => {
+				instanceActive = false;
+			};
+			try {
+				ProxiedFallbackWorker = function(scriptURL, options) {
+					const instance = options !== void 0 ? new localOrigCtor(scriptURL, options) : new localOrigCtor(scriptURL);
+					if (canInterceptWorker()) attachWorkerListener(instance);
+					return instance;
+				};
+				ProxiedFallbackWorker.prototype = localProto;
+				ProxiedFallbackWorker.__ala_fallback_worker_ctor_hooked = true;
+				win.Worker = ProxiedFallbackWorker;
+			} catch {
+				ProxiedFallbackWorker = null;
+			}
+			wrappedFallbackPost = function(data, ...rest) {
+				try {
+					if (canInterceptWorker() && data && data.type === "RPC" && data.method === "fetch" && Array.isArray(data.params) && data.params.length >= 2 && isAniListGraphqlUrl(String(data.params[0] || ""))) {
+						const id = String(data.id ?? "");
+						if (!id.startsWith("alfl_prefetch_")) {
+							attachWorkerListener(this);
+							const url = String(data.params[0] || "/graphql");
+							const query = normalizeGqlQuery$1(data.params[1]);
+							const variables = normalizeGqlVariables(data.params[2]);
+							const opMatch = query.match(/^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/);
+							const operationName = opMatch ? opMatch[1] : void 0;
+							if (gqlListeners.size > 0 && query) emitGqlFetch({
+								phase: "request",
+								url,
+								query,
+								variables,
+								operationName
+							});
+							if (query && data.id != null) {
+								let pMap = fallbackWorkerPending.get(this);
+								if (!pMap) {
+									pMap = new Map();
+									fallbackWorkerPending.set(this, pMap);
+								}
+								pMap.set(id, {
+									url,
+									query,
+									variables,
+									operationName
+								});
+							}
+						}
+					}
+				} catch {}
+				return localOrigPost.apply(this, [data, ...rest]);
+			};
+			try {
+				localProto.__ala_fallback_worker_hooked = true;
+				localProto.postMessage = wrappedFallbackPost;
+				fallbackWorkerInstalled = true;
+			} catch {
+				uninstallFallbackWorker();
+			}
+		}
+		function uninstallFallbackWorker() {
+			deactivateFallbackWorker?.();
+			deactivateFallbackWorker = null;
+			try {
+				if (fallbackWorkerTargetWin && ProxiedFallbackWorker && fallbackWorkerTargetWin.Worker === ProxiedFallbackWorker) fallbackWorkerTargetWin.Worker = origWorkerCtor;
+				if (ProxiedFallbackWorker) delete ProxiedFallbackWorker.__ala_fallback_worker_ctor_hooked;
+			} catch {}
+			try {
+				if (fallbackWorkerProto) {
+					if (fallbackWorkerProto.postMessage === wrappedFallbackPost && origWorkerPost) fallbackWorkerProto.postMessage = origWorkerPost;
+					delete fallbackWorkerProto.__ala_fallback_worker_hooked;
+				}
+			} catch {}
+			fallbackWorkerInstalled = false;
+			fallbackWorkerTargetWin = null;
+			origWorkerCtor = null;
+			ProxiedFallbackWorker = null;
+			fallbackWorkerProto = null;
+			origWorkerPost = null;
+			wrappedFallbackPost = null;
+		}
 		function emitGqlFetch(event) {
 			if (!event || typeof event !== "object") return;
 			const query = normalizeGqlQuery$1(event.query);
@@ -1367,6 +1935,25 @@
 					syncMirror();
 				};
 			},
+			markWorkerOwner(active) {
+				if (!active) {
+					if (!isWorkerOwned() && hasActiveFallbackHooks()) installFallbackWorker();
+					syncMirror();
+					return () => {};
+				}
+				let released = false;
+				const token = Symbol("worker-owner");
+				workerOwners.add(token);
+				uninstallFallbackWorker();
+				syncMirror();
+				return () => {
+					if (released) return;
+					released = true;
+					workerOwners.delete(token);
+					if (!isWorkerOwned() && hasActiveFallbackHooks()) installFallbackWorker();
+					syncMirror();
+				};
+			},
 			hasGqlFetchSubscribers() {
 				return gqlListeners.size > 0;
 			},
@@ -1378,12 +1965,16 @@
 				};
 				gqlListeners.add(entry);
 				installFallbackFetch();
+				installFallbackWorker();
 				syncMirror();
 				return () => {
 					if (!entry.active) return;
 					entry.active = false;
 					gqlListeners.delete(entry);
-					if (!hasActiveFallbackHooks()) uninstallFallbackFetch();
+					if (!hasActiveFallbackHooks()) {
+						uninstallFallbackFetch();
+						uninstallFallbackWorker();
+					}
 					syncMirror();
 				};
 			},
@@ -1397,12 +1988,16 @@
 				};
 				gqlInterceptors.add(entry);
 				installFallbackFetch();
+				installFallbackWorker();
 				syncMirror();
 				return () => {
 					if (!entry.active) return;
 					entry.active = false;
 					gqlInterceptors.delete(entry);
-					if (!hasActiveFallbackHooks()) uninstallFallbackFetch();
+					if (!hasActiveFallbackHooks()) {
+						uninstallFallbackFetch();
+						uninstallFallbackWorker();
+					}
 					syncMirror();
 				};
 			},
@@ -2281,7 +2876,7 @@
 	]);
 	var DEFAULT_FLUSH_DELAY_MS = 120;
 	var DEFAULT_MAINTENANCE_INITIAL_MS = 350;
-	var DEFAULT_MAINTENANCE_STEP_MS = 1500;
+	var DEFAULT_MAINTENANCE_STEP_MS = 1400;
 	var DELTA_INTERVAL_MS = 864e5;
 	var STALE_ACTIVE_TTL_MS = 432e5;
 	var STALE_ARCHIVE_TTL_MS = 6048e5;
@@ -2729,7 +3324,10 @@
 			const sig = `${ev.query}\u0000${JSON.stringify(ev.variables || {})}`;
 			if (internalQueries.has(sig)) return;
 			const extracted = extractCatalogEntitiesFromGql(ev.query, ev.variables, ev.data, activeTrees);
-			if (extracted.length > 0) applyExtractedRecords(extracted, false);
+			if (extracted.length > 0) {
+				catalogLog.debug("Catalog passive harvest:", extracted.length, "records");
+				applyExtractedRecords(extracted, false);
+			}
 		};
 		const syncGqlListener = () => {
 			const hasSubs = [...buckets.values()].some((b) => [...b.subscribers].some((s) => s.active));
@@ -2799,6 +3397,7 @@
 				await persistence.clearEntity(bucket.entity);
 				bucket.rowsCache = new Map();
 				bucket.meta = defaultMeta(bucket.entity);
+				catalogLog.debug("Catalog cleared unsubscribed store:", bucket.entity);
 				return true;
 			}
 			const changedRows = [];
@@ -2822,6 +3421,7 @@
 			meta.pathToBit = nextPathMap;
 			meta.compactionPending = false;
 			await persistence.saveMeta(meta);
+			catalogLog.debug("Catalog compacted", bucket.entity, "pruned rows:", changedRows.length);
 			return changedRows.length > 0;
 		};
 		const effectiveSeedTop = (bucket) => {
@@ -2862,6 +3462,7 @@
 						else if (bucket.entity === "Media:MANGA") vars.type = "MANGA";
 						const extracted = extractCatalogEntitiesFromGql(query, vars, await runInternalQuery(query, vars), new Map([[bucket.entity, bucket.activeTree]]));
 						if (extracted.length > 0) await applyExtractedRecords(extracted, true);
+						catalogLog.debug("Catalog backfilled", bucket.entity, "ids:", ids.length, "extracted:", extracted.length);
 						return "did-network";
 					}
 				}
@@ -2886,6 +3487,7 @@
 					meta.nextSeedPage = page + 1;
 					if (!hasNextPage || page >= maxPages || extracted.length === 0) meta.seedFloorReached = true;
 					await persistence.saveMeta(meta);
+					catalogLog.debug("Catalog seed", bucket.entity, `page ${page}/${maxPages}`, "extracted:", extracted.length, "totalRows:", rows.size);
 					return "did-network";
 				} else {
 					meta.seedFloorReached = true;
@@ -2929,15 +3531,23 @@
 			}
 			return "idle";
 		};
+		let nextMaintEntityIdx = 0;
 		const runMaintenanceCycle = async () => {
 			if (disposed || maintRunning) return;
 			maintRunning = true;
 			try {
-				for (const entity of ALL_ENTITIES) {
+				const total = ALL_ENTITIES.length;
+				for (let offset = 0; offset < total; offset++) {
 					if (disposed) break;
+					const idx = (nextMaintEntityIdx + offset) % total;
+					const entity = ALL_ENTITIES[idx];
 					const bucket = buckets.get(entity);
 					if (!bucket) continue;
-					if (await maintainBucket(bucket) === "did-network") break;
+					const outcome = await maintainBucket(bucket);
+					if (outcome === "did-network" || outcome === "did-work") {
+						nextMaintEntityIdx = (idx + 1) % total;
+						if (outcome === "did-network") break;
+					}
 				}
 			} catch (err) {
 				catalogLog.debug("Catalog maintenance step skipped:", err);
@@ -2983,6 +3593,7 @@
 				updateListeners: new Set()
 			};
 			bucket.subscribers.add(sub);
+			catalogLog.debug("Catalog subscribed:", entity, "seedTop:", seedTop, "fields:", leafPaths.length);
 			recomputeBucket(bucket, false).then(() => {
 				scheduleMaintenance(maintInitialMs);
 			});
@@ -4934,6 +5545,7 @@
 				contextFetchLeases.add(leaseRef);
 				return leaseRef;
 			},
+			markWorkerOwner: (active) => whenAlive(() => CoreHooks.markWorkerOwner(active)),
 			hasGqlFetchSubscribers: () => CoreHooks.hasGqlFetchSubscribers(),
 			emitGqlFetch: (event) => {
 				if (!isClosed()) CoreHooks.emitGqlFetch(event);
@@ -8648,12 +9260,12 @@
 			type
 		};
 	}
-	function safeCoverUrl$1(url) {
+	function safeCoverUrl$2(url) {
 		const trimmed = String(url || "").trim();
 		return /^https?:\/\//i.test(trimmed) ? trimmed : "";
 	}
 	function resolveCompareCoverUrl(otherEntry, myEntry) {
-		return safeCoverUrl$1(otherEntry.media?.coverImage?.medium) || safeCoverUrl$1(otherEntry.media?.coverImage?.large) || safeCoverUrl$1(otherEntry.media?.coverImage?.extraLarge) || safeCoverUrl$1(myEntry.media?.coverImage?.medium) || safeCoverUrl$1(myEntry.media?.coverImage?.large) || safeCoverUrl$1(myEntry.media?.coverImage?.extraLarge);
+		return safeCoverUrl$2(otherEntry.media?.coverImage?.medium) || safeCoverUrl$2(otherEntry.media?.coverImage?.large) || safeCoverUrl$2(otherEntry.media?.coverImage?.extraLarge) || safeCoverUrl$2(myEntry.media?.coverImage?.medium) || safeCoverUrl$2(myEntry.media?.coverImage?.large) || safeCoverUrl$2(myEntry.media?.coverImage?.extraLarge);
 	}
 	function buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers = true) {
 		const mediaId = otherEntry.mediaId;
@@ -10913,6 +11525,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var workerPending = new WeakMap();
 	var watched = new WeakSet();
+	var bypassWorkerMessages = new WeakSet();
 	var workerUrl = null;
 	var workerOpts;
 	var WorkerCtor = null;
@@ -10961,10 +11574,105 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (user && user.id && user.name) rememberUser(String(user.name), Number(user.id));
 		});
 	}
+	function attachWatchedWorker(w) {
+		if (!w || typeof w !== "object" || watched.has(w)) return;
+		watched.add(w);
+		try {
+			const prevOnMsg = typeof w.onmessage === "function" ? w.onmessage : null;
+			if (prevOnMsg) {
+				w.onmessage = null;
+				w.addEventListener("message", onIn);
+				w.onmessage = prevOnMsg;
+			} else w.addEventListener("message", onIn);
+		} catch {
+			try {
+				w.addEventListener?.("message", onIn);
+			} catch {}
+		}
+	}
+	function dispatchWorkerMessage(worker, msg) {
+		if (msg && typeof msg === "object") bypassWorkerMessages.add(msg);
+		const MessageEventCtor = win.MessageEvent || MessageEvent;
+		try {
+			worker.dispatchEvent(new MessageEventCtor("message", { data: msg }));
+		} catch {
+			const ev = (win.document || document).createEvent("Event");
+			ev.initEvent("message", false, false);
+			ev.data = msg;
+			worker.dispatchEvent(ev);
+		}
+	}
+	function deliverWorkerReplyWithHooks(worker, replyMsg, meta, evToStop) {
+		const hasInterceptors = Boolean(coreHooks?.hasGqlInterceptors());
+		const hasListeners = Boolean(coreHooks?.hasGqlFetchSubscribers());
+		if (!hasInterceptors && !hasListeners || !meta.query) return false;
+		const errors = replyMsg.error != null ? [{ message: String(replyMsg.error) }] : Array.isArray(replyMsg.result?.errors) ? replyMsg.result.errors : void 0;
+		const extracted = replyMsg.error == null ? extractRpcPayloadData(replyMsg.result, meta.query) : {
+			gqlData: void 0,
+			isNormalized: false
+		};
+		if (hasInterceptors && replyMsg.error == null && extracted.gqlData !== void 0 && isSearchCandidateRpc(meta.query, meta.variables)) {
+			evToStop?.stopImmediatePropagation();
+			(async () => {
+				let finalData = extracted.gqlData;
+				let finalErrors = errors;
+				let outMsg = replyMsg;
+				try {
+					const patched = await coreHooks.applyGqlInterceptors({
+						url: meta.url,
+						query: meta.query,
+						variables: meta.variables,
+						operationName: meta.operationName,
+						status: 200,
+						ok: true,
+						data: extracted.gqlData,
+						errors
+					});
+					if (patched) {
+						if (patched.data !== void 0) finalData = patched.data;
+						if (patched.errors !== void 0) finalErrors = patched.errors;
+						const patchedResult = patchRpcResultWithGqlData(replyMsg.result, finalData, extracted);
+						outMsg = {
+							...replyMsg,
+							result: patchedResult
+						};
+					}
+				} catch (e) {
+					fastLoadRpcLog?.debug("Worker RPC interceptor failed:", e);
+				}
+				if (hasListeners) coreHooks.emitGqlFetch({
+					phase: "response",
+					url: meta.url,
+					query: meta.query,
+					variables: meta.variables,
+					operationName: meta.operationName,
+					status: replyMsg.error == null ? 200 : 500,
+					ok: replyMsg.error == null,
+					data: finalData,
+					errors: finalErrors
+				});
+				dispatchWorkerMessage(worker, outMsg);
+			})();
+			return true;
+		}
+		if (hasListeners) coreHooks.emitGqlFetch({
+			phase: "response",
+			url: meta.url,
+			query: meta.query,
+			variables: meta.variables,
+			operationName: meta.operationName,
+			status: replyMsg.error == null ? 200 : 500,
+			ok: replyMsg.error == null,
+			data: extracted.gqlData,
+			errors
+		});
+		return false;
+	}
 	var onIn = function(ev) {
 		if (isWorkerInactive()) return;
 		const d = ev.data;
 		if (!d || d.type !== "RPC") return;
+		if (typeof d === "object" && bypassWorkerMessages.has(d)) return;
 		const id = String(d.id);
 		const worker = ev.currentTarget || ev.target || this;
 		const pMap = workerPending.get(worker);
@@ -11019,6 +11727,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 			while (rpcCache.size > RPC_MAX_ENTRIES) rpcCache.delete(rpcCache.keys().next().value);
 		});
+		if (p.query) deliverWorkerReplyWithHooks(worker, d, {
+			url: p.url || "/graphql",
+			query: p.query,
+			variables: p.variables || {},
+			operationName: p.operationName
+		}, ev);
 	};
 	var getMediaListKeys = (type, userId, userName) => {
 		const keys = new Set();
@@ -11233,6 +11947,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		activeYielded = yielded;
 		let hookDisposed = false;
 		const isInactive = () => hookDisposed || workerDisposed || yielded();
+		const releaseWorkerOwner = coreHooks?.markWorkerOwner(true);
 		let pageWin = null;
 		let origCtor = null;
 		let ProxiedWorker = null;
@@ -11245,7 +11960,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			WorkerCtor = origCtor;
 			if (origCtor && !origCtor.__alfl_ctor_hooked) try {
 				ProxiedWorker = function(scriptURL, options) {
-					const instance = Reflect.construct(origCtor, [scriptURL, options], new.target || ProxiedWorker);
+					const instance = options !== void 0 ? new origCtor(scriptURL, options) : new origCtor(scriptURL);
 					if (!isInactive()) {
 						const urlStr = String(scriptURL || "");
 						if (urlStr.includes("worker.js") && !urlStr.includes("cloudflare")) {
@@ -11256,10 +11971,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 							workerOpts = options;
 							fastLoadRpcLog?.debug("Page worker created:", urlStr);
 						}
-						if (!watched.has(instance)) {
-							watched.add(instance);
-							instance.addEventListener("message", onIn);
-						}
+						attachWatchedWorker(instance);
 					}
 					return instance;
 				};
@@ -11328,10 +12040,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 							}, 0);
 							return;
 						}
-						if (!watched.has(this)) {
-							watched.add(this);
-							this.addEventListener("message", onIn);
-						}
+						attachWatchedWorker(this);
 						const h = data.params[3] || {};
 						const a = h.Authorization ?? h.authorization;
 						if (a && /^Bearer\s+/i.test(String(a)) && !coreHooks?.isSessionClearing()) {
@@ -11341,6 +12050,17 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						const q = {
 							query: data.params[1],
 							variables: data.params[2]
+						};
+						const queryStr = String(q.query || "");
+						const varsObj = q.variables && typeof q.variables === "object" ? q.variables : {};
+						const opMatch = queryStr.match(/^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/);
+						const operationName = opMatch ? opMatch[1] : void 0;
+						const url = String(data.params[0] || "/graphql");
+						const rpcMeta = {
+							url,
+							query: queryStr,
+							variables: varsObj,
+							operationName
 						};
 						const mlcInfo = resolveMediaListQuery(q);
 						const unfilteredMediaList = mlcInfo.canonical;
@@ -11359,11 +12079,6 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						});
 						if (isMutation(q)) {
 							clearGlobalCache();
-							const queryStr = String(q.query || "");
-							const varsObj = q.variables && typeof q.variables === "object" ? q.variables : {};
-							const opMatch = queryStr.match(/^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/);
-							const operationName = opMatch ? opMatch[1] : void 0;
-							const url = String(data.params[0] || "/graphql");
 							if (coreHooks?.hasGqlFetchSubscribers() && queryStr) coreHooks.emitGqlFetch({
 								phase: "request",
 								url,
@@ -11384,103 +12099,128 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 								variables: varsObj,
 								operationName
 							});
-						} else if (!isVolatile(q)) {
-							const key = rpcKey(data.params);
-							const label = String(q.query).replace(/\s+/g, " ").slice(0, 50);
-							let hit = null;
-							let flying = null;
-							let extraKeys;
-							if (unfilteredMediaList) {
-								let { type = "ANIME", userId, userName } = mlcInfo.vars;
-								if (!userName && userId) userName = idToUserMap.get(userId);
-								if (!userId && userName) userId = userMap.get(userName.toLowerCase());
-								extraKeys = [...new Set([key, ...getMediaListKeys(type || "ANIME", userId, userName)])];
-								for (const k of extraKeys) {
-									if (!hit) {
-										const h = rpcCache.get(k);
-										if (h && h.time >= freshFloor && Date.now() - h.time < 3e5) hit = h;
+						} else {
+							if (coreHooks?.hasGqlFetchSubscribers() && queryStr) coreHooks.emitGqlFetch({
+								phase: "request",
+								url,
+								query: queryStr,
+								variables: varsObj,
+								operationName
+							});
+							if (!isVolatile(q)) {
+								const key = rpcKey(data.params);
+								const label = String(q.query).replace(/\s+/g, " ").slice(0, 50);
+								let hit = null;
+								let flying = null;
+								let extraKeys;
+								if (unfilteredMediaList) {
+									let { type = "ANIME", userId, userName } = mlcInfo.vars;
+									if (!userName && userId) userName = idToUserMap.get(userId);
+									if (!userId && userName) userId = userMap.get(userName.toLowerCase());
+									extraKeys = [...new Set([key, ...getMediaListKeys(type || "ANIME", userId, userName)])];
+									for (const k of extraKeys) {
+										if (!hit) {
+											const h = rpcCache.get(k);
+											if (h && h.time >= freshFloor && Date.now() - h.time < 3e5) hit = h;
+										}
+										if (!flying) {
+											const f = rpcInflight.get(k);
+											if (f) flying = f;
+										}
 									}
-									if (!flying) {
-										const f = rpcInflight.get(k);
-										if (f) flying = f;
-									}
+								} else {
+									const rpcTtl = isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q) ? 3e5 : isUserQuery(q) ? 6e4 : 15e3;
+									const h = rpcCache.get(key);
+									if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) hit = h;
+									flying = rpcInflight.get(key);
 								}
-							} else {
-								const rpcTtl = isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q) ? 3e5 : isUserQuery(q) ? 6e4 : 15e3;
-								const h = rpcCache.get(key);
-								if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) hit = h;
-								flying = rpcInflight.get(key);
-							}
-							if (hit) {
-								stats.cacheHits++;
-								fastLoadRpcLog?.debug("HIT", label, `${Math.round((Date.now() - hit.time) / 1e3)}s old`);
-								const worker = this;
-								const reply = {
-									...clone(hit.msg),
-									id: data.id
-								};
-								const MessageEventCtor = win.MessageEvent || MessageEvent;
-								let dispatched = false;
-								setTimeout(() => {
-									if (dispatched) return;
-									dispatched = true;
-									if (isInactive()) {
-										origPost.apply(worker, [data, ...rest]);
-										return;
-									}
-									worker.dispatchEvent(new MessageEventCtor("message", { data: reply }));
-								}, 0);
-								return;
-							}
-							if (flying) {
-								stats.deduped++;
-								fastLoadRpcLog?.debug("Attached to in-flight prefetch:", label);
-								const worker = this;
-								const replyId = data.id;
-								let dispatched = false;
-								const forwardOriginal = () => {
-									if (dispatched) return;
-									dispatched = true;
-									origPost.apply(worker, [data, ...rest]);
-								};
-								flying.promise.then((msg) => {
-									if (dispatched) return;
-									if (isInactive()) {
-										forwardOriginal();
-										return;
-									}
-									fastLoadRpcLog?.debug("In-flight prefetch delivered to page:", label);
+								if (hit) {
+									stats.cacheHits++;
+									fastLoadRpcLog?.debug("HIT", label, `${Math.round((Date.now() - hit.time) / 1e3)}s old`);
+									const worker = this;
 									const reply = {
-										...clone(msg),
-										id: replyId
+										...clone(hit.msg),
+										id: data.id
 									};
-									const MessageEventCtor = win.MessageEvent || MessageEvent;
+									let dispatched = false;
 									setTimeout(() => {
+										if (dispatched) return;
+										dispatched = true;
+										if (isInactive()) {
+											origPost.apply(worker, [data, ...rest]);
+											return;
+										}
+										if (!deliverWorkerReplyWithHooks(worker, reply, rpcMeta)) dispatchWorkerMessage(worker, reply);
+									}, 0);
+									return;
+								}
+								if (flying) {
+									stats.deduped++;
+									fastLoadRpcLog?.debug("Attached to in-flight prefetch:", label);
+									const worker = this;
+									const replyId = data.id;
+									let dispatched = false;
+									const forwardOriginal = () => {
+										if (dispatched) return;
+										dispatched = true;
+										origPost.apply(worker, [data, ...rest]);
+									};
+									flying.promise.then((msg) => {
 										if (dispatched) return;
 										if (isInactive()) {
 											forwardOriginal();
 											return;
 										}
-										dispatched = true;
-										worker.dispatchEvent(new MessageEventCtor("message", { data: reply }));
-									}, 0);
-								}, () => {
-									forwardOriginal();
+										fastLoadRpcLog?.debug("In-flight prefetch delivered to page:", label);
+										const reply = {
+											...clone(msg),
+											id: replyId
+										};
+										setTimeout(() => {
+											if (dispatched) return;
+											if (isInactive()) {
+												forwardOriginal();
+												return;
+											}
+											dispatched = true;
+											if (!deliverWorkerReplyWithHooks(worker, reply, rpcMeta)) dispatchWorkerMessage(worker, reply);
+										}, 0);
+									}, () => {
+										forwardOriginal();
+									});
+									return;
+								}
+								fastLoadRpcLog?.debug("MISS", label, JSON.stringify(q.variables).slice(0, 80));
+								let pMap = workerPending.get(this);
+								if (!pMap) {
+									pMap = new Map();
+									workerPending.set(this, pMap);
+								}
+								pMap.set(id, {
+									key,
+									mutation: false,
+									epoch: rpcEpoch,
+									extraKeys,
+									url,
+									query: queryStr,
+									variables: varsObj,
+									operationName
 								});
-								return;
+							} else if ((coreHooks?.hasGqlFetchSubscribers() || coreHooks?.hasGqlInterceptors()) && queryStr) {
+								let pMap = workerPending.get(this);
+								if (!pMap) {
+									pMap = new Map();
+									workerPending.set(this, pMap);
+								}
+								pMap.set(id, {
+									key: null,
+									mutation: false,
+									url,
+									query: queryStr,
+									variables: varsObj,
+									operationName
+								});
 							}
-							fastLoadRpcLog?.debug("MISS", label, JSON.stringify(q.variables).slice(0, 80));
-							let pMap = workerPending.get(this);
-							if (!pMap) {
-								pMap = new Map();
-								workerPending.set(this, pMap);
-							}
-							pMap.set(id, {
-								key,
-								mutation: false,
-								epoch: rpcEpoch,
-								extraKeys
-							});
 						}
 					}
 				} catch {}
@@ -11504,6 +12244,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (hookedProto.__alfl_hooked) delete hookedProto.__alfl_hooked;
 			}
 			if (WorkerCtor === origCtor) WorkerCtor = null;
+			releaseWorkerOwner?.();
 		};
 	}
 	var isGraphQL = (u) => {
@@ -12543,6 +13284,2291 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				setCoreSession(null);
 				setCoreHooks(null);
 			});
+		}
+	});
+	var DELIM_RE = /['’".,:;!?/\\()[\]{}<>|~_*+×–—・…\-\s]+/g;
+	var DELIM_CHAR_RE = /['’".,:;!?/\\()[\]{}<>|~_*+×–—・…\-\s]/;
+	var CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+	var SCORE_MATCH = 16;
+	var BONUS_BOUNDARY = 8;
+	var BONUS_CONSECUTIVE = 5;
+	var PENALTY_GAP_JUMP = 13;
+	var PENALTY_STOPWORD_JUMP = 15;
+	var scratchPrevRun1 = new Int32Array(256);
+	var scratchPrevRun2Plus = new Int32Array(256);
+	var scratchCurrRun1 = new Int32Array(256);
+	var scratchCurrRun2Plus = new Int32Array(256);
+	var scratchWordIds = new Uint16Array(256);
+	var scratchWordLens = new Uint16Array(256);
+	var scratchWordMaxValidPrev = new Int32Array(256);
+	var dlPrevPrev = new Int32Array(64);
+	var dlPrev = new Int32Array(64);
+	var dlCurr = new Int32Array(64);
+	function ensureDpCapacity(n) {
+		if (n <= scratchPrevRun1.length) return;
+		let cap = scratchPrevRun1.length;
+		while (cap < n) cap *= 2;
+		scratchPrevRun1 = new Int32Array(cap);
+		scratchPrevRun2Plus = new Int32Array(cap);
+		scratchCurrRun1 = new Int32Array(cap);
+		scratchCurrRun2Plus = new Int32Array(cap);
+		scratchWordIds = new Uint16Array(cap);
+		scratchWordLens = new Uint16Array(cap);
+		scratchWordMaxValidPrev = new Int32Array(cap);
+	}
+	function ensureDlCapacity(n) {
+		if (n <= dlPrev.length) return;
+		let cap = dlPrev.length;
+		while (cap < n) cap *= 2;
+		dlPrevPrev = new Int32Array(cap);
+		dlPrev = new Int32Array(cap);
+		dlCurr = new Int32Array(cap);
+	}
+	function normalizeSearchText(raw) {
+		if (typeof raw !== "string") return "";
+		return raw.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(DELIM_RE, " ").replace(/\s+/g, " ").trim();
+	}
+	function tokenizeNorm(norm) {
+		return norm ? norm.split(" ").filter(Boolean) : [];
+	}
+	function extractAcronyms(stripped, normTokens) {
+		const out = new Set();
+		if (normTokens.length >= 2) {
+			const standard = normTokens.map((t) => t[0]).join("");
+			if (standard.length >= 2) out.add(standard);
+			const lettersOnly = normTokens.filter((t) => t.charCodeAt(0) >= 97 && t.charCodeAt(0) <= 122).map((t) => t[0]).join("");
+			if (lettersOnly.length >= 2) out.add(lettersOnly);
+		}
+		const camelTokens = tokenizeNorm(normalizeSearchText(stripped.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Za-z])(\d)/g, "$1 $2").replace(/(\d)([A-Za-z])/g, "$1 $2")));
+		if (camelTokens.length >= 2) {
+			const camelAcr = camelTokens.map((t) => t[0]).join("");
+			if (camelAcr.length >= 2) out.add(camelAcr);
+		}
+		const colonIdx = stripped.search(/:\s+|\s+-\s+/);
+		if (colonIdx !== -1) {
+			const subTokens = tokenizeNorm(normalizeSearchText(stripped.slice(colonIdx + 1)));
+			if (subTokens.length >= 3) out.add(subTokens.map((t) => t[0]).join(""));
+		}
+		return [...out];
+	}
+	function prepareStringEntry(raw) {
+		if (typeof raw !== "string") return null;
+		const stripped = raw.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").trim();
+		if (!stripped) return null;
+		const norm = normalizeSearchText(stripped);
+		if (!norm) return null;
+		const tokens = tokenizeNorm(norm);
+		const compactChars = [];
+		const boundaryFlags = [];
+		let nextIsBoundary = true;
+		let prevWasLower = false;
+		let prevWasLetter = false;
+		let prevWasDigit = false;
+		for (let i = 0; i < stripped.length; i++) {
+			const ch = stripped[i];
+			if (DELIM_CHAR_RE.test(ch)) {
+				nextIsBoundary = true;
+				prevWasLower = false;
+				prevWasLetter = false;
+				prevWasDigit = false;
+				continue;
+			}
+			const isUpper = ch >= "A" && ch <= "Z";
+			const isLower = ch >= "a" && ch <= "z";
+			const isDigit = ch >= "0" && ch <= "9";
+			const isLetter = isUpper || isLower;
+			const isBoundary = nextIsBoundary || prevWasLower && isUpper || prevWasLetter && isDigit || prevWasDigit && isLetter;
+			compactChars.push(ch.toLowerCase());
+			boundaryFlags.push(isBoundary ? 1 : 0);
+			nextIsBoundary = false;
+			prevWasLower = isLower;
+			prevWasLetter = isLetter;
+			prevWasDigit = isDigit;
+		}
+		const compact = compactChars.join("");
+		if (!compact) return null;
+		return {
+			norm,
+			tokens,
+			compact,
+			acronyms: extractAcronyms(stripped, tokens),
+			boundaries: Uint8Array.from(boundaryFlags),
+			isCjk: CJK_RE.test(compact)
+		};
+	}
+	function resolveBoundaries(cand) {
+		if (cand.boundaries && cand.boundaries.length === cand.compact.length) return cand.boundaries;
+		const flags = new Uint8Array(cand.compact.length);
+		let pos = 0;
+		for (const tok of cand.tokens) {
+			if (pos < flags.length) flags[pos] = 1;
+			pos += tok.length;
+		}
+		return flags;
+	}
+	function scoreAcronym(queryCompact, acronyms) {
+		if (!acronyms || acronyms.length === 0 || queryCompact.length < 2 || queryCompact.length > 8) return 0;
+		let best = 0;
+		for (const acr of acronyms) if (acr === queryCompact) {
+			const score = queryCompact.length === 2 ? .9 : .92;
+			if (score > best) best = score;
+		} else if (queryCompact.length >= 3 && acr.startsWith(queryCompact)) {
+			const score = .82 + queryCompact.length / acr.length * .06;
+			if (score > best) best = score;
+		}
+		return best;
+	}
+	function fzfBoundaryScore(queryCompact, cand, queryHasCjk) {
+		const target = cand.compact;
+		const m = queryCompact.length;
+		const n = target.length;
+		if (m === 0 || n === 0 || m > n) return 0;
+		if (target === queryCompact) return 1;
+		if (queryHasCjk && m >= 2 && target.includes(queryCompact)) return Math.min(.98, .86 + .1 * (m / n));
+		const boundaries = resolveBoundaries(cand);
+		const isCjk = cand.isCjk ?? CJK_RE.test(target);
+		const allowMidStart = queryHasCjk && isCjk;
+		let qi = 0;
+		for (let ti = 0; ti < n && qi < m; ti++) {
+			if (qi === 0 && !allowMidStart && boundaries[ti] === 0) continue;
+			if (target.charCodeAt(ti) === queryCompact.charCodeAt(qi)) qi++;
+		}
+		if (qi < m) return 0;
+		ensureDpCapacity(n);
+		const wordIds = scratchWordIds;
+		const wordLens = scratchWordLens;
+		let wIdx = 0;
+		let curLen = 0;
+		for (let j = 0; j < n; j++) {
+			if (j > 0 && boundaries[j] === 1) {
+				wordLens[wIdx] = curLen;
+				wIdx++;
+				curLen = 0;
+			}
+			wordIds[j] = wIdx;
+			curLen++;
+		}
+		wordLens[wIdx] = curLen;
+		const wordCount = wIdx + 1;
+		let prevRun1 = scratchPrevRun1;
+		let prevRun2Plus = scratchPrevRun2Plus;
+		let currRun1 = scratchCurrRun1;
+		let currRun2Plus = scratchCurrRun2Plus;
+		const wordMaxValidPrev = scratchWordMaxValidPrev;
+		for (let i = 0; i < m; i++) {
+			const qCode = queryCompact.charCodeAt(i);
+			currRun1.fill(0, 0, n);
+			currRun2Plus.fill(0, 0, n);
+			if (i > 0) {
+				wordMaxValidPrev.fill(0, 0, wordCount);
+				for (let k = 0; k < n; k++) {
+					const w = wordIds[k];
+					const valid = Math.max(prevRun2Plus[k], wordLens[w] === 1 ? prevRun1[k] : 0);
+					if (valid > wordMaxValidPrev[w]) wordMaxValidPrev[w] = valid;
+				}
+			}
+			let rowHits = 0;
+			for (let j = i; j < n; j++) {
+				if (target.charCodeAt(j) !== qCode) continue;
+				const isBound = boundaries[j] === 1;
+				if (i === 0) {
+					if (!isBound && !(queryHasCjk && isCjk)) continue;
+					currRun1[j] = SCORE_MATCH + (j === 0 ? 16 : BONUS_BOUNDARY);
+					rowHits++;
+					continue;
+				}
+				const curW = wordIds[j];
+				let bestR1 = 0;
+				let bestR2 = 0;
+				if (j > 0) {
+					if (isBound) {
+						const prevW = wordIds[j - 1];
+						const validCross = Math.max(prevRun2Plus[j - 1], wordLens[prevW] === 1 ? prevRun1[j - 1] : 0);
+						if (validCross > 0) bestR1 = validCross + SCORE_MATCH + BONUS_BOUNDARY;
+					} else {
+						const prevAny = Math.max(prevRun1[j - 1], prevRun2Plus[j - 1]);
+						if (prevAny > 0) bestR2 = prevAny + SCORE_MATCH + BONUS_CONSECUTIVE;
+					}
+				}
+				if (isBound) {
+					if (curW >= 1 && wordMaxValidPrev[curW - 1] > 0) {
+						const jumpScore = wordMaxValidPrev[curW - 1] + SCORE_MATCH + BONUS_BOUNDARY - PENALTY_GAP_JUMP;
+						if (jumpScore > bestR1) bestR1 = jumpScore;
+					}
+					if (curW >= 2 && wordLens[curW - 1] <= 3 && wordMaxValidPrev[curW - 2] > 0) {
+						const stopJumpScore = wordMaxValidPrev[curW - 2] + SCORE_MATCH + BONUS_BOUNDARY - PENALTY_STOPWORD_JUMP;
+						if (stopJumpScore > bestR1) bestR1 = stopJumpScore;
+					}
+				}
+				if (bestR1 > 0) currRun1[j] = bestR1;
+				if (bestR2 > 0) currRun2Plus[j] = bestR2;
+				if (bestR1 > 0 || bestR2 > 0) rowHits++;
+			}
+			if (rowHits === 0) return 0;
+			const tmp1 = prevRun1;
+			prevRun1 = currRun1;
+			currRun1 = tmp1;
+			const tmp2 = prevRun2Plus;
+			prevRun2Plus = currRun2Plus;
+			currRun2Plus = tmp2;
+		}
+		let bestRaw = 0;
+		for (let j = m - 1; j < n; j++) {
+			const s = Math.max(prevRun1[j], prevRun2Plus[j]);
+			if (s > bestRaw) bestRaw = s;
+		}
+		if (bestRaw <= 0) return 0;
+		const maxIdeal = 32 + (m - 1) * 21;
+		const score = Math.min(1, bestRaw / maxIdeal) * (.86 + .14 * (m / n));
+		if (m === 2 && !queryHasCjk && score < .78) return 0;
+		return score;
+	}
+	function damerauLevenshtein(a, b, maxDist = 4) {
+		const alen = a.length;
+		const blen = b.length;
+		if (a === b) return 0;
+		if (Math.abs(alen - blen) > maxDist) return maxDist + 1;
+		if (alen === 0) return blen;
+		if (blen === 0) return alen;
+		ensureDlCapacity(blen + 1);
+		let prevPrev = dlPrevPrev;
+		let prev = dlPrev;
+		let curr = dlCurr;
+		for (let j = 0; j <= blen; j++) prev[j] = j;
+		for (let i = 1; i <= alen; i++) {
+			curr[0] = i;
+			let rowMin = i;
+			const ai = a.charCodeAt(i - 1);
+			for (let j = 1; j <= blen; j++) {
+				const bj = b.charCodeAt(j - 1);
+				const cost = ai === bj ? 0 : 1;
+				let val = prev[j] + 1;
+				const ins = curr[j - 1] + 1;
+				if (ins < val) val = ins;
+				const sub = prev[j - 1] + cost;
+				if (sub < val) val = sub;
+				if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === bj) {
+					const trans = prevPrev[j - 2] + 1;
+					if (trans < val) val = trans;
+				}
+				curr[j] = val;
+				if (val < rowMin) rowMin = val;
+			}
+			if (rowMin > maxDist) return maxDist + 1;
+			const tmp = prevPrev;
+			prevPrev = prev;
+			prev = curr;
+			curr = tmp;
+		}
+		return prev[blen] <= maxDist ? prev[blen] : maxDist + 1;
+	}
+	function isAdjacentTransposition(a, b) {
+		if (a.length !== b.length || a.length < 2) return false;
+		let swapIdx = -1;
+		for (let i = 0; i < a.length; i++) {
+			if (a.charCodeAt(i) === b.charCodeAt(i)) continue;
+			if (swapIdx === -1 && i + 1 < a.length && a.charCodeAt(i) === b.charCodeAt(i + 1) && a.charCodeAt(i + 1) === b.charCodeAt(i)) {
+				swapIdx = i;
+				i++;
+				continue;
+			}
+			return false;
+		}
+		return swapIdx !== -1;
+	}
+	function isTranspositionAtZero(a, b) {
+		if (a.length !== b.length || a.length < 3) return false;
+		if (a.charCodeAt(0) !== b.charCodeAt(1) || a.charCodeAt(1) !== b.charCodeAt(0)) return false;
+		for (let i = 2; i < a.length; i++) if (a.charCodeAt(i) !== b.charCodeAt(i)) return false;
+		return true;
+	}
+	function maxTokenEditDist(qLen) {
+		if (qLen <= 4) return 0;
+		if (qLen <= 6) return 1;
+		return 2;
+	}
+	function maxSliceEditDist(qLen) {
+		if (qLen <= 4) return 0;
+		if (qLen <= 7) return 1;
+		return 2;
+	}
+	function nonTranspositionMult(denom) {
+		return denom <= 5 ? .87 : .89;
+	}
+	function hasPrefixOverlap(a, b, k) {
+		const al = Math.min(k, a.length);
+		const bl = Math.min(k, b.length);
+		for (let i = 0; i < al; i++) {
+			const ch = a.charCodeAt(i);
+			for (let j = 0; j < bl; j++) if (ch === b.charCodeAt(j)) return true;
+		}
+		return false;
+	}
+	function scoreTypoToken(qTok, cTok) {
+		if (qTok === cTok) return 1;
+		const qLen = qTok.length;
+		const cLen = cTok.length;
+		const q0 = qTok.charCodeAt(0);
+		const c0 = cTok.charCodeAt(0);
+		const needsLeadGuard = qLen <= 6;
+		const canLeadSwap = cLen >= 2 && q0 === cTok.charCodeAt(1) && qTok.charCodeAt(1) === c0;
+		if (qLen >= 2 && c0 === q0 && cTok.startsWith(qTok)) return .9 + Math.min(.06, qLen / Math.max(1, cLen) * .06);
+		if (cLen >= 3 && c0 === q0 && qTok.startsWith(cTok)) return .78 * (cLen / qLen);
+		if (qLen < 4) return 0;
+		if (needsLeadGuard) {
+			if (q0 !== c0 && !canLeadSwap) return 0;
+		} else if (!hasPrefixOverlap(qTok, cTok, 3)) return 0;
+		if (qLen === 4) {
+			if (cLen === 4 && isAdjacentTransposition(qTok, cTok)) return .72;
+			if (cLen > 4) {
+				if (isAdjacentTransposition(qTok, cTok.slice(0, 4))) return .72;
+			}
+			return 0;
+		}
+		let best = 0;
+		const maxDist = maxTokenEditDist(qLen);
+		if (maxDist > 0 && Math.abs(qLen - cLen) <= maxDist && (!needsLeadGuard || q0 === c0 || isTranspositionAtZero(qTok, cTok))) {
+			if (isAdjacentTransposition(qTok, cTok)) best = Math.max(best, (1 - 1 / qLen) * .96);
+			else {
+				const fullDist = damerauLevenshtein(qTok, cTok, maxDist);
+				if (fullDist <= maxDist) {
+					const denom = Math.max(qLen, cLen);
+					best = Math.max(best, (1 - fullDist / denom) * nonTranspositionMult(denom));
+				}
+			}
+		}
+		if (cLen > qLen) {
+			const sliceMax = maxSliceEditDist(qLen);
+			for (const prefixLen of [
+				qLen,
+				qLen + 1,
+				qLen - 1
+			]) {
+				if (prefixLen < 4 || prefixLen > cLen) continue;
+				const slice = cTok.slice(0, prefixLen);
+				if (needsLeadGuard && q0 !== c0 && !isTranspositionAtZero(qTok, slice)) continue;
+				if (isAdjacentTransposition(qTok, slice)) {
+					const s = (1 - 1 / prefixLen) * .96;
+					if (s > best) best = s;
+					continue;
+				}
+				if (sliceMax === 0) continue;
+				const prefixDist = damerauLevenshtein(qTok, slice, sliceMax);
+				if (prefixDist <= sliceMax && prefixDist < qLen / 2) {
+					const denom = Math.max(qLen, slice.length);
+					const prefixScore = (1 - prefixDist / denom) * nonTranspositionMult(denom);
+					if (prefixScore > best) best = prefixScore;
+				}
+			}
+		}
+		return best;
+	}
+	function typoFallbackScore(queryTokens, queryCompact, cand) {
+		const qCompactLen = queryCompact.length;
+		if (qCompactLen < 4) return 0;
+		let best = 0;
+		if (cand.compact.length >= 4) {
+			if (qCompactLen === 4) {
+				if (cand.compact.length >= 4 && (queryCompact.charCodeAt(0) === cand.compact.charCodeAt(0) || queryCompact.charCodeAt(0) === cand.compact.charCodeAt(1) && queryCompact.charCodeAt(1) === cand.compact.charCodeAt(0))) {
+					if (isAdjacentTransposition(queryCompact, cand.compact.slice(0, 4))) {
+						const coverage = 4 / cand.compact.length;
+						best = Math.max(best, .72 + Math.min(.03, coverage * .03));
+					}
+				}
+			} else {
+				const sliceMax = maxSliceEditDist(qCompactLen);
+				const needsLeadGuard = qCompactLen <= 6;
+				const q0 = queryCompact.charCodeAt(0);
+				const c0 = cand.compact.charCodeAt(0);
+				const canCompactSwap = cand.compact.length >= 2 && q0 === cand.compact.charCodeAt(1) && queryCompact.charCodeAt(1) === c0;
+				if (needsLeadGuard ? q0 === c0 || canCompactSwap : hasPrefixOverlap(queryCompact, cand.compact, 3)) for (const rawLen of [
+					qCompactLen,
+					qCompactLen + 1,
+					qCompactLen - 1
+				]) {
+					const sliceLen = Math.min(cand.compact.length, rawLen);
+					if (sliceLen < 4) continue;
+					const slice = cand.compact.slice(0, sliceLen);
+					if (needsLeadGuard && q0 !== c0 && !isTranspositionAtZero(queryCompact, slice)) continue;
+					const coverage = slice.length / cand.compact.length;
+					const covTie = Math.min(.03, coverage * .03);
+					if (isAdjacentTransposition(queryCompact, slice)) {
+						const score = (1 - 1 / sliceLen) * .96 + covTie;
+						if (score > best) best = score;
+						continue;
+					}
+					if (sliceMax > 0) {
+						const cDist = damerauLevenshtein(queryCompact, slice, sliceMax);
+						if (cDist <= sliceMax) {
+							const denom = Math.max(qCompactLen, slice.length);
+							const score = (1 - cDist / denom) * nonTranspositionMult(denom) + covTie;
+							if (score > best) best = score;
+						}
+					}
+				}
+			}
+		}
+		if (queryTokens.length === 1) {
+			const qTok = queryTokens[0];
+			for (let idx = 0; idx < cand.tokens.length; idx++) {
+				const tokScore = scoreTypoToken(qTok, cand.tokens[idx]);
+				if (tokScore <= 0) continue;
+				const tieBreak = idx === 0 ? .01 : Math.max(0, .008 - idx * .002);
+				const score = Math.min(.99, tokScore + tieBreak);
+				if (score > best) best = score;
+			}
+			return best;
+		}
+		const usedTargets = new Uint8Array(cand.tokens.length);
+		let tokenSum = 0;
+		let strongCount = 0;
+		for (const qTok of queryTokens) {
+			let tokBest = 0;
+			let bestIdx = -1;
+			for (let j = 0; j < cand.tokens.length; j++) {
+				if (usedTargets[j] === 1) continue;
+				const s = scoreTypoToken(qTok, cand.tokens[j]);
+				if (s > tokBest) {
+					tokBest = s;
+					bestIdx = j;
+				}
+				if (tokBest >= 1) break;
+			}
+			if (bestIdx !== -1) {
+				usedTargets[bestIdx] = 1;
+				tokenSum += tokBest;
+				if (tokBest >= .65) strongCount++;
+			}
+		}
+		const avg = tokenSum / queryTokens.length;
+		const coverage = strongCount / queryTokens.length;
+		if (coverage >= .5 && avg >= .56) {
+			const combined = avg * .82 + coverage * .14;
+			if (combined > best) best = combined;
+		}
+		if (qCompactLen >= 6) {
+			const compactMax = maxTokenEditDist(qCompactLen);
+			if (compactMax > 0) {
+				const fullDist = damerauLevenshtein(queryCompact, cand.compact, compactMax);
+				if (fullDist <= compactMax) {
+					const denom = Math.max(qCompactLen, cand.compact.length);
+					const mult = fullDist === 1 && isAdjacentTransposition(queryCompact, cand.compact) ? .96 : nonTranspositionMult(denom);
+					const fullScore = (1 - fullDist / denom) * mult;
+					if (fullScore > best) best = fullScore;
+				}
+			}
+		}
+		return best;
+	}
+	function hasExactAcronymMatch(queryNorm, candidates) {
+		const compact = normalizeSearchText(queryNorm).replace(/\s+/g, "");
+		if (!compact) return false;
+		for (const cand of candidates) if (cand.acronyms?.includes(compact)) return true;
+		return false;
+	}
+	function scoreCandidateStrings(queryNorm, queryTokens, candidates) {
+		if (!queryNorm || queryTokens.length === 0) return 0;
+		const queryCompact = queryNorm.replace(/\s+/g, "");
+		if (!queryCompact) return 0;
+		const queryHasCjk = CJK_RE.test(queryCompact);
+		let bestScore = 0;
+		for (const cand of candidates) {
+			if (!cand.norm) continue;
+			if (cand.norm === queryNorm || cand.compact === queryCompact) return 1;
+			if (cand.norm.startsWith(queryNorm)) {
+				const s = Math.min(.99, .93 + .06 * (queryNorm.length / cand.norm.length));
+				if (s > bestScore) bestScore = s;
+				continue;
+			}
+			const acrHit = scoreAcronym(queryCompact, cand.acronyms);
+			if (acrHit > bestScore) bestScore = acrHit;
+			if (queryTokens.length === 1) {
+				const qTok = queryTokens[0];
+				let tokHit = 0;
+				if (qTok.length >= 2) for (let idx = 0; idx < cand.tokens.length; idx++) {
+					const t = cand.tokens[idx];
+					if (t === qTok) {
+						const lenBonus = .03 * (queryNorm.length / cand.norm.length);
+						tokHit = Math.max(tokHit, (idx === 0 ? .94 : .9) + lenBonus);
+						break;
+					}
+					if (t.startsWith(qTok)) {
+						const wordCov = qTok.length / t.length;
+						tokHit = Math.max(tokHit, (idx === 0 ? .91 : .89) + .04 * wordCov);
+					}
+				}
+				if (tokHit > bestScore) bestScore = tokHit;
+				if (tokHit === 0 && queryNorm.length >= 5 && cand.norm.includes(queryNorm)) {
+					const subScore = .68 + .04 * (queryNorm.length / cand.norm.length);
+					if (subScore > bestScore) bestScore = subScore;
+				}
+			} else {
+				let idx = cand.norm.indexOf(queryNorm);
+				while (idx > 0 && cand.norm.charCodeAt(idx - 1) !== 32) idx = cand.norm.indexOf(queryNorm, idx + 1);
+				if (idx !== -1) {
+					const s = Math.min(.95, .88 + .06 * (queryNorm.length / cand.norm.length));
+					if (s > bestScore) bestScore = s;
+				}
+			}
+			const fzf = fzfBoundaryScore(queryCompact, cand, queryHasCjk);
+			if (fzf > bestScore) bestScore = fzf;
+			if (bestScore < .78 && queryCompact.length >= 4) {
+				const typo = typoFallbackScore(queryTokens, queryCompact, cand);
+				if (typo > bestScore) bestScore = typo;
+			}
+			if (bestScore >= .99) break;
+		}
+		return bestScore >= .54 ? bestScore : 0;
+	}
+	function fuzzyScoreStrings(query, rawCandidates) {
+		const queryNorm = normalizeSearchText(query);
+		if (!queryNorm) return 0;
+		const queryTokens = tokenizeNorm(queryNorm);
+		const prepared = [];
+		for (const s of rawCandidates) {
+			const entry = prepareStringEntry(s);
+			if (entry) prepared.push(entry);
+		}
+		return scoreCandidateStrings(queryNorm, queryTokens, prepared);
+	}
+	function buildPreparedStrings(values) {
+		const seen = new Set();
+		const out = [];
+		for (const val of values) {
+			const entry = prepareStringEntry(val);
+			if (!entry || seen.has(entry.norm)) continue;
+			seen.add(entry.norm);
+			out.push(entry);
+		}
+		return out;
+	}
+	function extractMediaSearchStrings(item) {
+		const out = [];
+		if (item.title?.userPreferred) out.push(item.title.userPreferred);
+		if (item.title?.romaji) out.push(item.title.romaji);
+		if (item.title?.english) out.push(item.title.english);
+		if (item.title?.native) out.push(item.title.native);
+		if (Array.isArray(item.synonyms)) {
+			for (const s of item.synonyms) if (typeof s === "string" && s.trim()) out.push(s);
+		}
+		return out;
+	}
+	function extractPersonSearchStrings(item) {
+		const out = [];
+		if (item.name?.userPreferred) out.push(item.name.userPreferred);
+		if (item.name?.full) out.push(item.name.full);
+		if (item.name?.native) out.push(item.name.native);
+		if (Array.isArray(item.name?.alternative)) {
+			for (const alt of item.name.alternative) if (typeof alt === "string" && alt.trim()) out.push(alt);
+		}
+		return out;
+	}
+	function toStringArray(val) {
+		if (typeof val === "string" && val.trim()) return [val.trim()];
+		if (Array.isArray(val)) return val.filter((x) => typeof x === "string" && x.trim().length > 0);
+		return [];
+	}
+	function parseAniListYearPrefix(raw) {
+		if (typeof raw === "number" && Number.isFinite(raw)) return Math.floor(raw);
+		if (typeof raw === "string") {
+			const m = raw.trim().match(/^(\d{4})/);
+			if (m) return Number(m[1]);
+		}
+		return null;
+	}
+	function parseFuzzyDateInt(raw) {
+		if (typeof raw === "number" && Number.isFinite(raw)) return Math.floor(raw);
+		if (typeof raw === "string" && /^\d{8}$/.test(raw.trim())) return Number(raw.trim());
+		return null;
+	}
+	function rowStartDateInt(row) {
+		if (row.startDate?.year) {
+			const y = row.startDate.year;
+			const m = row.startDate.month ?? 1;
+			const d = row.startDate.day ?? 1;
+			return y * 1e4 + m * 100 + d;
+		}
+		if (row.seasonYear) return row.seasonYear * 1e4 + 101;
+		return null;
+	}
+	function matchesMediaFilters(row, vars) {
+		if (!vars) return true;
+		if (typeof vars.isAdult === "boolean" && row.isAdult !== void 0 && row.isAdult !== null) {
+			if (row.isAdult !== vars.isAdult) return false;
+		}
+		const reqGenres = [...toStringArray(vars.genre), ...toStringArray(vars.genre_in)];
+		if (reqGenres.length > 0 && Array.isArray(row.genres)) {
+			const lowerSet = new Set(row.genres.map((g) => g.toLowerCase()));
+			for (const req of reqGenres) if (!lowerSet.has(req.toLowerCase())) return false;
+		}
+		const excludedGenres = toStringArray(vars.genre_not_in);
+		if (excludedGenres.length > 0 && Array.isArray(row.genres)) {
+			const lowerSet = new Set(row.genres.map((g) => g.toLowerCase()));
+			for (const ex of excludedGenres) if (lowerSet.has(ex.toLowerCase())) return false;
+		}
+		const minTagRank = typeof vars.minimumTagRank === "number" && Number.isFinite(vars.minimumTagRank) ? vars.minimumTagRank : 0;
+		const reqTags = [...toStringArray(vars.tag), ...toStringArray(vars.tag_in)];
+		if (reqTags.length > 0 && Array.isArray(row.tags)) {
+			const tagMap = new Map();
+			for (const t of row.tags) if (typeof t?.name === "string") tagMap.set(t.name.toLowerCase(), typeof t.rank === "number" ? t.rank : 100);
+			for (const req of reqTags) {
+				const rank = tagMap.get(req.toLowerCase());
+				if (rank === void 0 || rank < minTagRank) return false;
+			}
+		}
+		const excludedTags = toStringArray(vars.tag_not_in);
+		if (excludedTags.length > 0 && Array.isArray(row.tags)) {
+			const tagSet = new Set(row.tags.map((t) => t?.name?.toLowerCase()).filter(Boolean));
+			for (const ex of excludedTags) if (tagSet.has(ex.toLowerCase())) return false;
+		}
+		const reqYear = parseAniListYearPrefix(vars.year) ?? parseAniListYearPrefix(vars.seasonYear);
+		const rowYear = row.seasonYear ?? row.startDate?.year ?? null;
+		if (reqYear !== null && rowYear !== null && rowYear !== reqYear) return false;
+		const startGreater = parseFuzzyDateInt(vars.startDate_greater);
+		const startLesser = parseFuzzyDateInt(vars.startDate_lesser);
+		const rowDateInt = rowStartDateInt(row);
+		if (rowDateInt !== null) {
+			if (startGreater !== null && rowDateInt < startGreater) return false;
+			if (startLesser !== null && rowDateInt > startLesser) return false;
+		}
+		if (typeof vars.season === "string" && vars.season && row.season) {
+			if (row.season.toUpperCase() !== vars.season.toUpperCase()) return false;
+		}
+		const reqFormats = [...toStringArray(vars.format), ...toStringArray(vars.format_in)];
+		if (reqFormats.length > 0 && row.format) {
+			const fmtUpper = row.format.toUpperCase();
+			if (!reqFormats.some((f) => f.toUpperCase() === fmtUpper)) return false;
+		}
+		const exFormats = toStringArray(vars.format_not_in);
+		if (exFormats.length > 0 && row.format) {
+			const fmtUpper = row.format.toUpperCase();
+			if (exFormats.some((f) => f.toUpperCase() === fmtUpper)) return false;
+		}
+		const reqStatuses = [...toStringArray(vars.status), ...toStringArray(vars.status_in)];
+		if (reqStatuses.length > 0 && row.status) {
+			const stUpper = row.status.toUpperCase();
+			if (!reqStatuses.some((s) => s.toUpperCase() === stUpper)) return false;
+		}
+		const exStatuses = toStringArray(vars.status_not_in);
+		if (exStatuses.length > 0 && row.status) {
+			const stUpper = row.status.toUpperCase();
+			if (exStatuses.some((s) => s.toUpperCase() === stUpper)) return false;
+		}
+		if (typeof vars.countryOfOrigin === "string" && vars.countryOfOrigin && row.countryOfOrigin) {
+			if (row.countryOfOrigin.toUpperCase() !== vars.countryOfOrigin.toUpperCase()) return false;
+		}
+		const reqSources = [...toStringArray(vars.source), ...toStringArray(vars.source_in)];
+		if (reqSources.length > 0 && row.source) {
+			const srcUpper = row.source.toUpperCase();
+			if (!reqSources.some((s) => s.toUpperCase() === srcUpper)) return false;
+		}
+		const reqLicensedSites = [...toStringArray(vars.licensedBy), ...toStringArray(vars.licensedBy_in)];
+		if (reqLicensedSites.length > 0 && Array.isArray(row.externalLinks)) {
+			const sites = new Set(row.externalLinks.map((l) => typeof l?.site === "string" ? l.site.toLowerCase() : "").filter(Boolean));
+			if (!reqLicensedSites.some((s) => sites.has(s.toLowerCase()))) return false;
+		}
+		return true;
+	}
+	function rankCandidates(query, candidates, opts) {
+		const queryNorm = normalizeSearchText(query);
+		if (!queryNorm) return [];
+		const queryTokens = tokenizeNorm(queryNorm);
+		const minScore = opts?.minScore ?? .54;
+		const capWeight = opts?.maxDrop !== void 0 || opts?.weakHitLimit !== void 0;
+		let hits = [];
+		for (const cand of candidates) {
+			if (opts?.filter && !opts.filter(cand.raw)) continue;
+			const textScore = scoreCandidateStrings(queryNorm, queryTokens, cand.strings);
+			if (textScore < minScore) continue;
+			const w = capWeight ? Math.min(.02, Math.max(0, cand.weight)) : cand.weight;
+			hits.push({
+				id: cand.id,
+				textScore,
+				score: textScore + w,
+				raw: cand.raw
+			});
+		}
+		if (hits.length === 0) return [];
+		hits.sort((a, b) => b.score - a.score || a.id - b.id);
+		let topTextScore = 0;
+		for (const h of hits) if (h.textScore > topTextScore) topTextScore = h.textScore;
+		let maxDropApplied = false;
+		if (opts?.maxDrop !== void 0) {
+			const floor = topTextScore - opts.maxDrop;
+			const minStrong = opts.maxDropMinStrong ?? 1;
+			let strongInWindow = 0;
+			for (const h of hits) if (h.textScore >= floor) strongInWindow++;
+			if (topTextScore < .85 || strongInWindow >= minStrong) {
+				hits = hits.filter((h) => h.textScore >= floor);
+				maxDropApplied = true;
+			}
+		}
+		if (opts?.weakHitLimit !== void 0 && (topTextScore < .85 || !maxDropApplied)) {
+			const cap = typeof opts.weakHitLimit === "function" ? opts.weakHitLimit(queryNorm.length) : opts.weakHitLimit;
+			if (cap >= 0 && hits.length > cap) hits = hits.slice(0, cap);
+		}
+		return opts?.limit ? hits.slice(0, opts.limit) : hits;
+	}
+	function createLazyCatalogIndex(handle, toCandidate) {
+		let dirty = true;
+		let cached = null;
+		let inflightLoad = null;
+		const compiledById = new Map();
+		handle.onUpdate(() => {
+			dirty = true;
+		});
+		async function getEntries(signal) {
+			if (!dirty && cached) return cached;
+			if (inflightLoad) return inflightLoad;
+			inflightLoad = handle.getAll({ signal }).then((rows) => {
+				const compiled = [];
+				const seenIds = new Set();
+				for (const row of rows) {
+					seenIds.add(row.id);
+					const prev = compiledById.get(row.id);
+					if (prev && prev.row === row) {
+						compiled.push(prev.record);
+						continue;
+					}
+					const rec = toCandidate(row);
+					compiledById.set(row.id, {
+						row,
+						record: rec
+					});
+					compiled.push(rec);
+				}
+				if (compiledById.size > seenIds.size) {
+					for (const id of compiledById.keys()) if (!seenIds.has(id)) compiledById.delete(id);
+				}
+				cached = compiled;
+				dirty = false;
+				return compiled;
+			}).finally(() => {
+				inflightLoad = null;
+			});
+			return inflightLoad;
+		}
+		return {
+			getEntries,
+			async search(query, opts) {
+				return rankCandidates(query, await getEntries(opts?.signal), opts);
+			}
+		};
+	}
+	function skipBalanced(source, openIdx, openChar, closeChar) {
+		let depth = 0;
+		let i = openIdx;
+		const len = source.length;
+		while (i < len) {
+			const ch = source[i];
+			if (ch === "#") {
+				while (i < len && source[i] !== "\n" && source[i] !== "\r") i++;
+				continue;
+			}
+			if (ch === "\"") {
+				if (source[i + 1] === "\"" && source[i + 2] === "\"") {
+					const end = source.indexOf("\"\"\"", i + 3);
+					i = end >= 0 ? end + 3 : len;
+				} else {
+					i++;
+					while (i < len) {
+						if (source[i] === "\\") {
+							i += 2;
+							continue;
+						}
+						if (source[i] === "\"") {
+							i++;
+							break;
+						}
+						i++;
+					}
+				}
+				continue;
+			}
+			if (ch === openChar) depth++;
+			else if (ch === closeChar) {
+				depth--;
+				if (depth === 0) return i;
+			}
+			i++;
+		}
+		return -1;
+	}
+	function skipWhitespaceAndComments(source, start) {
+		let i = start;
+		const len = source.length;
+		while (i < len) if (/\s|,/.test(source[i])) i++;
+		else if (source[i] === "#") while (i < len && source[i] !== "\n" && source[i] !== "\r") i++;
+		else break;
+		return i;
+	}
+	function parseBlockFields(source, openBraceIdx, closeBraceIdx) {
+		const fields = [];
+		let i = openBraceIdx + 1;
+		while (i < closeBraceIdx) {
+			i = skipWhitespaceAndComments(source, i);
+			if (i >= closeBraceIdx) break;
+			if (source.startsWith("...", i)) {
+				i += 3;
+				i = skipWhitespaceAndComments(source, i);
+				if (source.startsWith("on", i) && !/[a-zA-Z0-9_]/.test(source[i + 2] || "")) {
+					i += 2;
+					i = skipWhitespaceAndComments(source, i);
+					while (i < closeBraceIdx && /[a-zA-Z0-9_]/.test(source[i])) i++;
+					i = skipWhitespaceAndComments(source, i);
+				} else while (i < closeBraceIdx && /[a-zA-Z0-9_]/.test(source[i])) i++;
+				if (source[i] === "{") {
+					const end = skipBalanced(source, i, "{", "}");
+					i = end >= 0 ? end + 1 : closeBraceIdx;
+				}
+				continue;
+			}
+			if (!/[a-zA-Z_]/.test(source[i])) {
+				i++;
+				continue;
+			}
+			let identEnd = i + 1;
+			while (identEnd < closeBraceIdx && /[a-zA-Z0-9_]/.test(source[identEnd])) identEnd++;
+			const firstIdent = source.slice(i, identEnd);
+			i = skipWhitespaceAndComments(source, identEnd);
+			let responseKey = firstIdent;
+			let fieldName = firstIdent;
+			if (source[i] === ":") {
+				i = skipWhitespaceAndComments(source, i + 1);
+				if (i < closeBraceIdx && /[a-zA-Z_]/.test(source[i])) {
+					let nameEnd = i + 1;
+					while (nameEnd < closeBraceIdx && /[a-zA-Z0-9_]/.test(source[nameEnd])) nameEnd++;
+					fieldName = source.slice(i, nameEnd);
+					i = skipWhitespaceAndComments(source, nameEnd);
+				}
+			}
+			let argsRaw = "";
+			if (source[i] === "(") {
+				const argsEnd = skipBalanced(source, i, "(", ")");
+				if (argsEnd < 0) break;
+				argsRaw = source.slice(i + 1, argsEnd);
+				i = skipWhitespaceAndComments(source, argsEnd + 1);
+			}
+			while (source[i] === "@") {
+				i++;
+				while (i < closeBraceIdx && /[a-zA-Z0-9_]/.test(source[i])) i++;
+				i = skipWhitespaceAndComments(source, i);
+				if (source[i] === "(") {
+					const dirEnd = skipBalanced(source, i, "(", ")");
+					if (dirEnd < 0) break;
+					i = skipWhitespaceAndComments(source, dirEnd + 1);
+				}
+			}
+			if (source[i] === "{") {
+				const bodyEnd = skipBalanced(source, i, "{", "}");
+				if (bodyEnd < 0) break;
+				fields.push({
+					fieldName,
+					responseKey,
+					argsRaw,
+					bodyStart: i,
+					bodyEnd,
+					bodyText: source.slice(i + 1, bodyEnd)
+				});
+				i = bodyEnd + 1;
+			} else fields.push({
+				fieldName,
+				responseKey,
+				argsRaw,
+				bodyStart: i,
+				bodyEnd: i,
+				bodyText: ""
+			});
+		}
+		return fields;
+	}
+	function parseArgPairs(argsRaw) {
+		const out = new Map();
+		let i = 0;
+		const len = argsRaw.length;
+		while (i < len) {
+			i = skipWhitespaceAndComments(argsRaw, i);
+			if (i >= len) break;
+			if (!/[a-zA-Z_]/.test(argsRaw[i])) {
+				i++;
+				continue;
+			}
+			let keyEnd = i + 1;
+			while (keyEnd < len && /[a-zA-Z0-9_]/.test(argsRaw[keyEnd])) keyEnd++;
+			const key = argsRaw.slice(i, keyEnd);
+			i = skipWhitespaceAndComments(argsRaw, keyEnd);
+			if (argsRaw[i] !== ":") continue;
+			i = skipWhitespaceAndComments(argsRaw, i + 1);
+			const valStart = i;
+			while (i < len) {
+				const ch = argsRaw[i];
+				if (ch === "\"" && argsRaw[i + 1] === "\"" && argsRaw[i + 2] === "\"") {
+					const end = argsRaw.indexOf("\"\"\"", i + 3);
+					i = end >= 0 ? end + 3 : len;
+					continue;
+				}
+				if (ch === "\"") {
+					i++;
+					while (i < len) {
+						if (argsRaw[i] === "\\") {
+							i += 2;
+							continue;
+						}
+						if (argsRaw[i] === "\"") {
+							i++;
+							break;
+						}
+						i++;
+					}
+					continue;
+				}
+				if (ch === "[") {
+					const end = skipBalanced(argsRaw, i, "[", "]");
+					i = end >= 0 ? end + 1 : len;
+					continue;
+				}
+				if (ch === "{") {
+					const end = skipBalanced(argsRaw, i, "{", "}");
+					i = end >= 0 ? end + 1 : len;
+					continue;
+				}
+				if (ch === "(") {
+					const end = skipBalanced(argsRaw, i, "(", ")");
+					i = end >= 0 ? end + 1 : len;
+					continue;
+				}
+				if (/[\s,]/.test(ch)) break;
+				i++;
+			}
+			out.set(key, argsRaw.slice(valStart, i).trim());
+		}
+		return out;
+	}
+	function resolveStringArg(raw, vars) {
+		if (!raw) return void 0;
+		if (raw.startsWith("$")) {
+			const val = vars[raw.slice(1)];
+			return typeof val === "string" ? val : void 0;
+		}
+		if (raw.startsWith("\"") && raw.endsWith("\"")) try {
+			return JSON.parse(raw);
+		} catch {
+			return raw.slice(1, -1);
+		}
+		return raw;
+	}
+	function resolveNumberArg(raw, vars) {
+		if (!raw) return void 0;
+		if (raw.startsWith("$")) {
+			const rawVal = vars[raw.slice(1)];
+			if (rawVal === void 0 || rawVal === null || rawVal === "") return void 0;
+			const val = Number(rawVal);
+			return Number.isFinite(val) && val > 0 ? val : void 0;
+		}
+		const n = Number(raw);
+		return Number.isFinite(n) && n > 0 ? n : void 0;
+	}
+	function hasConcreteArgValue(raw, vars) {
+		if (!raw) return false;
+		if (raw.startsWith("$")) {
+			const v = vars[raw.slice(1)];
+			return v !== void 0 && v !== null;
+		}
+		return raw !== "null";
+	}
+	function parseVarDecls(declRaw, out) {
+		let i = 0;
+		const len = declRaw.length;
+		while (i < len) {
+			i = skipWhitespaceAndComments(declRaw, i);
+			if (i >= len) break;
+			if (declRaw[i] !== "$") {
+				i++;
+				continue;
+			}
+			i++;
+			const nameStart = i;
+			while (i < len && /[a-zA-Z0-9_]/.test(declRaw[i])) i++;
+			const name = declRaw.slice(nameStart, i);
+			i = skipWhitespaceAndComments(declRaw, i);
+			if (!name || declRaw[i] !== ":") continue;
+			i = skipWhitespaceAndComments(declRaw, i + 1);
+			const typeStart = i;
+			const scanValueExpr = () => {
+				while (i < len) {
+					const ch = declRaw[i];
+					if (ch === "[") {
+						const end = skipBalanced(declRaw, i, "[", "]");
+						i = end >= 0 ? end + 1 : len;
+						continue;
+					}
+					if (ch === "{") {
+						const end = skipBalanced(declRaw, i, "{", "}");
+						i = end >= 0 ? end + 1 : len;
+						continue;
+					}
+					if (ch === "\"") {
+						if (declRaw[i + 1] === "\"" && declRaw[i + 2] === "\"") {
+							const end = declRaw.indexOf("\"\"\"", i + 3);
+							i = end >= 0 ? end + 3 : len;
+						} else {
+							i++;
+							while (i < len) {
+								if (declRaw[i] === "\\") {
+									i += 2;
+									continue;
+								}
+								if (declRaw[i] === "\"") {
+									i++;
+									break;
+								}
+								i++;
+							}
+						}
+						continue;
+					}
+					if (/[\s,$]/.test(ch)) break;
+					i++;
+				}
+			};
+			scanValueExpr();
+			while (declRaw[i] === "!") i++;
+			const afterType = skipWhitespaceAndComments(declRaw, i);
+			if (declRaw[afterType] === "=") {
+				i = skipWhitespaceAndComments(declRaw, afterType + 1);
+				scanValueExpr();
+			}
+			const typeExpr = declRaw.slice(typeStart, i).trim();
+			if (typeExpr) out.set(name, typeExpr);
+		}
+	}
+	function parseOperationHeaderAndFragments(query) {
+		const varDecls = new Map();
+		const fragmentChunks = [];
+		let opOpenIdx = -1;
+		let opCloseIdx = -1;
+		let i = 0;
+		const len = query.length;
+		while (i < len) {
+			i = skipWhitespaceAndComments(query, i);
+			if (i >= len) break;
+			if (query[i] === "{") {
+				const end = skipBalanced(query, i, "{", "}");
+				if (end < 0) break;
+				if (opOpenIdx < 0) {
+					opOpenIdx = i;
+					opCloseIdx = end;
+				}
+				i = end + 1;
+				continue;
+			}
+			if (/[a-zA-Z_]/.test(query[i])) {
+				let kwEnd = i + 1;
+				while (kwEnd < len && /[a-zA-Z0-9_]/.test(query[kwEnd])) kwEnd++;
+				const kw = query.slice(i, kwEnd);
+				i = skipWhitespaceAndComments(query, kwEnd);
+				if (kw === "fragment") {
+					const brace = query.indexOf("{", i);
+					if (brace < 0) break;
+					const end = skipBalanced(query, brace, "{", "}");
+					if (end < 0) break;
+					fragmentChunks.push(`fragment ${query.slice(i, end + 1).trim()}`);
+					i = end + 1;
+					continue;
+				}
+				if (kw === "mutation" || kw === "subscription") return null;
+				if (kw === "query") {
+					if (query[i] && /[a-zA-Z_]/.test(query[i])) {
+						while (i < len && /[a-zA-Z0-9_]/.test(query[i])) i++;
+						i = skipWhitespaceAndComments(query, i);
+					}
+					if (query[i] === "(") {
+						const endArgs = skipBalanced(query, i, "(", ")");
+						if (endArgs < 0) break;
+						parseVarDecls(query.slice(i + 1, endArgs), varDecls);
+						i = skipWhitespaceAndComments(query, endArgs + 1);
+					}
+					while (query[i] === "@") {
+						i++;
+						while (i < len && /[a-zA-Z0-9_]/.test(query[i])) i++;
+						i = skipWhitespaceAndComments(query, i);
+						if (query[i] === "(") {
+							const dEnd = skipBalanced(query, i, "(", ")");
+							if (dEnd < 0) break;
+							i = skipWhitespaceAndComments(query, dEnd + 1);
+						}
+					}
+					if (query[i] === "{") {
+						const end = skipBalanced(query, i, "{", "}");
+						if (end < 0) break;
+						if (opOpenIdx < 0) {
+							opOpenIdx = i;
+							opCloseIdx = end;
+						}
+						i = end + 1;
+						continue;
+					}
+				}
+			}
+			i++;
+		}
+		if (opOpenIdx < 0 || opCloseIdx < 0) return null;
+		return {
+			varDecls,
+			opOpenIdx,
+			opCloseIdx,
+			fragmentsText: fragmentChunks.join("\n")
+		};
+	}
+	function inferMediaTypeFallback(pageAlias) {
+		if (/anime/i.test(pageAlias)) return "ANIME";
+		if (/manga/i.test(pageAlias)) return "MANGA";
+		if (typeof location !== "undefined") {
+			if (/^\/search\/anime(?:\/|$)/i.test(location.pathname)) return "ANIME";
+			if (/^\/search\/manga(?:\/|$)/i.test(location.pathname)) return "MANGA";
+		}
+		return null;
+	}
+	function sanitizeHydrationArgs(argsRaw, idVarName) {
+		const pairs = parseArgPairs(argsRaw);
+		const kept = [`id_in: $${idVarName}`];
+		for (const [k, v] of pairs.entries()) {
+			if (k === "search" || k === "id" || k === "id_in" || k === "id_not_in" || k === "sort") continue;
+			kept.push(`${k}: ${v}`);
+		}
+		return kept.join(", ");
+	}
+	function sanitizeProbeArgs(argsRaw, probeVarName, kind) {
+		const pairs = parseArgPairs(argsRaw);
+		const sortVal = kind === "Character" || kind === "Staff" ? "FAVOURITES_DESC" : "POPULARITY_DESC";
+		const kept = [`search: $${probeVarName}`, `sort: ${sortVal}`];
+		for (const [k, v] of pairs.entries()) {
+			if (k === "search" || k === "id" || k === "id_in" || k === "id_not_in" || k === "sort") continue;
+			kept.push(`${k}: ${v}`);
+		}
+		return kept.join(", ");
+	}
+	function pickIntactProbeWord(searchQuery) {
+		const tokens = normalizeSearchText(searchQuery).split(/\s+/).filter((w) => w.length > 0);
+		if (tokens.length < 2) return null;
+		let best = "";
+		for (const tok of tokens) if (tok.length >= 4 && tok.length > best.length) best = tok;
+		return best || null;
+	}
+	function buildReferencedQueryVars(bodyText, varDecls, sourceVars, extraDecls) {
+		const referencedVars = new Set();
+		const varRefRe = /\$([a-zA-Z_][a-zA-Z0-9_]*)/g;
+		let vm;
+		while ((vm = varRefRe.exec(bodyText)) !== null) referencedVars.add(vm[1]);
+		const opVarDecls = [];
+		const variables = {};
+		for (const vName of referencedVars) {
+			const extra = extraDecls[vName];
+			if (extra) {
+				opVarDecls.push(`$${vName}: ${extra.type}`);
+				variables[vName] = extra.value;
+				continue;
+			}
+			const declType = varDecls.get(vName);
+			if (declType) {
+				opVarDecls.push(`$${vName}: ${declType}`);
+				if (sourceVars && vName in sourceVars) variables[vName] = sourceVars[vName];
+			}
+		}
+		return {
+			opHeader: opVarDecls.length > 0 ? `query (${opVarDecls.join(", ")})` : "query",
+			variables
+		};
+	}
+	function hasStrongFullPageMatch(searchQuery, items, kind) {
+		if (items.length < 16) return false;
+		let best = 0;
+		for (const item of items) {
+			if (!item || typeof item !== "object") continue;
+			const s = fuzzyScoreStrings(searchQuery, kind === "Character" || kind === "Staff" ? extractPersonSearchStrings(item) : extractMediaSearchStrings(item));
+			if (s > best) best = s;
+		}
+		return best >= .85;
+	}
+	function dedupeAndRankResults(searchQuery, nativeItems, hydratedItems, candidateOrder, kind, limit) {
+		const byId = new Map();
+		for (const item of hydratedItems) if (item && typeof item.id === "number") byId.set(item.id, item);
+		for (const item of nativeItems) if (item && typeof item.id === "number" && !byId.has(item.id)) byId.set(item.id, item);
+		const orderRank = new Map();
+		for (let i = 0; i < candidateOrder.length; i++) orderRank.set(candidateOrder[i], candidateOrder.length - i);
+		const scored = [];
+		for (const item of byId.values()) {
+			const textScore = fuzzyScoreStrings(searchQuery, kind === "Character" || kind === "Staff" ? extractPersonSearchStrings(item) : extractMediaSearchStrings(item));
+			const stat = kind === "Character" || kind === "Staff" ? Number(item.favourites || 0) : Number(item.popularity || 0);
+			const boost = stat > 0 ? Math.log10(Math.max(10, stat)) * .035 : (orderRank.get(item.id) ?? 0) * .001;
+			scored.push({
+				item,
+				score: textScore + boost
+			});
+		}
+		scored.sort((a, b) => b.score - a.score || (a.item.id ?? 0) - (b.item.id ?? 0));
+		return scored.slice(0, limit).map((s) => s.item);
+	}
+	var MAX_HYDRATE_PER_ROOT = 30;
+	var MAX_CACHED_CARDS_PER_SHAPE = 250;
+	function createFuzzySearchGqlInterceptor(config) {
+		const cardCache = new Map();
+		const activeFlights = new Map();
+		const runSearchQuery = (query, variables, signal) => {
+			if (config.fastQuery) return config.fastQuery(query, variables, signal);
+			return config.api.query(query, variables, { signal });
+		};
+		const getShapeCache = (entityKind, selectionBody) => {
+			const key = `${entityKind}:${selectionBody.replace(/\s+/g, "")}`;
+			let map = cardCache.get(key);
+			if (!map) {
+				map = new Map();
+				cardCache.set(key, map);
+			}
+			return map;
+		};
+		const rememberCards = (cache, items) => {
+			for (const item of items) {
+				if (!item || typeof item.id !== "number") continue;
+				if (cache.has(item.id)) cache.delete(item.id);
+				cache.set(item.id, item);
+				while (cache.size > MAX_CACHED_CARDS_PER_SHAPE) cache.delete(cache.keys().next().value);
+			}
+		};
+		return async (ctx) => {
+			if (!ctx.ok || ctx.errors?.length || !ctx.data || typeof ctx.data !== "object") return;
+			if (!config.isMediaEnabled() && !config.isPeopleEnabled()) return;
+			if (ctx.variables?.id_in !== void 0 || ctx.variables?.id !== void 0) return;
+			const parsedOp = parseOperationHeaderAndFragments(ctx.query);
+			if (!parsedOp) return;
+			const topFields = parseBlockFields(ctx.query, parsedOp.opOpenIdx, parsedOp.opCloseIdx);
+			const targets = [];
+			for (const pageField of topFields) {
+				if (pageField.fieldName !== "Page" || pageField.bodyEnd <= pageField.bodyStart) continue;
+				const explicitPage = resolveNumberArg(parseArgPairs(pageField.argsRaw).get("page"), ctx.variables);
+				const rawVarPage = ctx.variables?.page;
+				const varPage = rawVarPage !== void 0 && rawVarPage !== null && rawVarPage !== "" ? Number(rawVarPage) : NaN;
+				const pageNum = explicitPage ?? (Number.isFinite(varPage) && varPage > 0 ? varPage : 1);
+				if (pageNum !== 1) continue;
+				const innerFields = parseBlockFields(ctx.query, pageField.bodyStart, pageField.bodyEnd);
+				const pageInfoField = innerFields.find((f) => f.fieldName === "pageInfo");
+				for (const listField of innerFields) {
+					if (listField.bodyEnd <= listField.bodyStart) continue;
+					if (listField.fieldName !== "media" && listField.fieldName !== "characters" && listField.fieldName !== "staff") continue;
+					const listArgs = parseArgPairs(listField.argsRaw);
+					const hasIdLookup = hasConcreteArgValue(listArgs.get("id"), ctx.variables) || hasConcreteArgValue(listArgs.get("id_in"), ctx.variables);
+					if (hasIdLookup) continue;
+					const searchTerm = resolveStringArg(listArgs.get("search"), ctx.variables) ?? (typeof ctx.variables?.search === "string" ? ctx.variables.search : void 0);
+					if (!searchTerm || normalizeSearchText(searchTerm).length < 2) continue;
+					if (listField.fieldName === "media") {
+						if (!config.isMediaEnabled()) continue;
+						const rawType = resolveStringArg(listArgs.get("type"), ctx.variables);
+						const resolvedType = rawType === "ANIME" || rawType === "MANGA" ? rawType : inferMediaTypeFallback(pageField.responseKey);
+						if (!resolvedType) continue;
+						targets.push({
+							pageAlias: pageField.responseKey,
+							pageArgsRaw: pageField.argsRaw,
+							listField: "media",
+							listAlias: listField.responseKey,
+							listArgsRaw: listField.argsRaw,
+							listSelectionBody: listField.bodyText,
+							hasPageInfo: Boolean(pageInfoField),
+							pageInfoKey: pageInfoField?.responseKey ?? "pageInfo",
+							entityKind: resolvedType === "ANIME" ? "Media:ANIME" : "Media:MANGA",
+							searchArgVal: searchTerm,
+							hasIdLookup,
+							pageNum
+						});
+					} else if (listField.fieldName === "characters" || listField.fieldName === "staff") {
+						if (!config.isPeopleEnabled()) continue;
+						targets.push({
+							pageAlias: pageField.responseKey,
+							pageArgsRaw: pageField.argsRaw,
+							listField: listField.fieldName,
+							listAlias: listField.responseKey,
+							listArgsRaw: listField.argsRaw,
+							listSelectionBody: listField.bodyText,
+							hasPageInfo: Boolean(pageInfoField),
+							pageInfoKey: pageInfoField?.responseKey ?? "pageInfo",
+							entityKind: listField.fieldName === "characters" ? "Character" : "Staff",
+							searchArgVal: searchTerm,
+							hasIdLookup,
+							pageNum
+						});
+					}
+				}
+			}
+			if (targets.length === 0) return;
+			const flightKey = targets.map((t) => `${t.entityKind}:${t.pageAlias}`).sort().join("|");
+			activeFlights.get(flightKey)?.abort();
+			const flightAc = new AbortController();
+			activeFlights.set(flightKey, flightAc);
+			const onCallerAbort = () => flightAc.abort();
+			ctx.signal?.addEventListener("abort", onCallerAbort, { once: true });
+			if (ctx.signal?.aborted) flightAc.abort();
+			const finishFlight = () => {
+				ctx.signal?.removeEventListener("abort", onCallerAbort);
+				if (activeFlights.get(flightKey) === flightAc) activeFlights.delete(flightKey);
+			};
+			try {
+				config.onLogDebug?.("Inspecting search targets:", targets.map((t) => `${t.entityKind}:${t.pageAlias}("${t.searchArgVal}")`));
+				const probeFallbackIds = async (t, searchTerm, existing) => {
+					if (flightAc.signal.aborted) return [];
+					const probeWord = pickIntactProbeWord(searchTerm);
+					if (!probeWord) return [];
+					const probeVarName = "__alaProbeSearch";
+					const probeArgs = sanitizeProbeArgs(t.listArgsRaw, probeVarName, t.entityKind);
+					const selection = t.entityKind === "Character" || t.entityKind === "Staff" ? "id favourites name { full native alternative userPreferred }" : "id popularity title { romaji english native userPreferred } synonyms";
+					const selectionBlock = `Page(page: 1, perPage: 50) { items: ${t.listField}(${probeArgs}) { ${selection} } }`;
+					const { opHeader, variables } = buildReferencedQueryVars(selectionBlock, parsedOp.varDecls, ctx.variables, { [probeVarName]: {
+						type: "String",
+						value: probeWord
+					} });
+					const probeQuery = `${opHeader} {\n${selectionBlock}\n}`;
+					try {
+						const res = await runSearchQuery(probeQuery, variables, flightAc.signal);
+						if (flightAc.signal.aborted) return [];
+						const rawItems = Array.isArray(res?.Page?.items) ? res.Page.items : [];
+						const scored = [];
+						for (const item of rawItems) {
+							if (!item || typeof item.id !== "number" || existing.has(item.id)) continue;
+							const s = fuzzyScoreStrings(searchTerm, t.entityKind === "Character" || t.entityKind === "Staff" ? extractPersonSearchStrings(item) : extractMediaSearchStrings(item));
+							if (s >= .54) scored.push({
+								id: item.id,
+								score: s
+							});
+						}
+						scored.sort((a, b) => b.score - a.score || a.id - b.id);
+						const out = scored.slice(0, 15).map((r) => r.id);
+						config.onLogDebug?.(`Probe fallback "${probeWord}" for "${searchTerm}" (${t.entityKind}) ->`, out.length, "ids");
+						return out;
+					} catch (err) {
+						if (!flightAc.signal.aborted) config.onLogDebug?.("Probe fallback query failed:", err);
+						return [];
+					}
+				};
+				const pending = [];
+				for (let i = 0; i < targets.length; i++) {
+					if (flightAc.signal.aborted) return;
+					const t = targets[i];
+					const pageData = ctx.data[t.pageAlias];
+					if (!pageData || typeof pageData !== "object") continue;
+					const nativeRaw = pageData[t.listAlias];
+					if (!Array.isArray(nativeRaw)) continue;
+					const shapeCache = getShapeCache(t.entityKind, t.listSelectionBody);
+					rememberCards(shapeCache, nativeRaw);
+					const searchTerm = t.searchArgVal;
+					if (hasStrongFullPageMatch(searchTerm, nativeRaw, t.entityKind)) {
+						config.onLogDebug?.("Native full-page results strong, skipping:", t.entityKind, searchTerm, "count:", nativeRaw.length);
+						continue;
+					}
+					const existingIds = new Set(nativeRaw.map((x) => x?.id).filter((id) => typeof id === "number"));
+					const hits = t.entityKind === "Media:ANIME" || t.entityKind === "Media:MANGA" ? await config.indexes.searchMedia(t.entityKind === "Media:ANIME" ? "ANIME" : "MANGA", searchTerm, ctx.variables, MAX_HYDRATE_PER_ROOT, flightAc.signal) : await config.indexes.searchPeople(t.entityKind === "Character" ? "CHARACTER" : "STAFF", searchTerm, MAX_HYDRATE_PER_ROOT, flightAc.signal);
+					if (flightAc.signal.aborted) return;
+					const topHits = hits.filter((h) => !existingIds.has(h.id)).slice(0, MAX_HYDRATE_PER_ROOT);
+					const candidateIds = topHits.map((h) => h.id);
+					let topExtraTextScore = 0;
+					for (const h of topHits) {
+						const ts = h.textScore ?? h.score;
+						if (ts > topExtraTextScore) topExtraTextScore = ts;
+					}
+					if (candidateIds.length === 0 || candidateIds.length < 2 && topExtraTextScore < .72) {
+						const extraIds = await probeFallbackIds(t, searchTerm, new Set([...existingIds, ...candidateIds]));
+						if (flightAc.signal.aborted) return;
+						for (const id of extraIds) {
+							if (candidateIds.length >= MAX_HYDRATE_PER_ROOT) break;
+							candidateIds.push(id);
+						}
+					}
+					if (candidateIds.length === 0) {
+						config.onLogDebug?.("No missing fuzzy candidates for:", t.entityKind, searchTerm);
+						continue;
+					}
+					const cachedItems = [];
+					const missingIds = [];
+					for (const id of candidateIds) {
+						const hitCard = shapeCache.get(id);
+						if (hitCard) cachedItems.push(hitCard);
+						else missingIds.push(id);
+					}
+					config.onLogDebug?.("Queuing augmentation for", t.entityKind, searchTerm, `cached=${cachedItems.length}`, `fetch=${missingIds.length}`);
+					pending.push({
+						target: t,
+						nativeItems: nativeRaw,
+						candidateIds,
+						cachedItems,
+						missingIds,
+						shapeCache,
+						idVarName: `__alaFuzzyIds_${i}`,
+						aliasKey: `__alaFuzzy_${i}`
+					});
+				}
+				if (pending.length === 0 || flightAc.signal.aborted) return;
+				const toFetch = pending.filter((p) => p.missingIds.length > 0);
+				let hydratedData = null;
+				if (toFetch.length > 0) {
+					const rootSelections = [];
+					const extraHydrateDecls = {};
+					for (const p of toFetch) {
+						const filteredArgs = sanitizeHydrationArgs(p.target.listArgsRaw, p.idVarName);
+						const argsPart = filteredArgs ? `(${filteredArgs})` : "";
+						rootSelections.push(`${p.aliasKey}: Page(page: 1, perPage: ${p.missingIds.length}) { items: ${p.target.listField}${argsPart} { ${p.target.listSelectionBody} } }`);
+						extraHydrateDecls[p.idVarName] = {
+							type: "[Int]",
+							value: p.missingIds
+						};
+					}
+					const { opHeader, variables: hydrateVars } = buildReferencedQueryVars(`${rootSelections.join("\n")}\n${parsedOp.fragmentsText}`, parsedOp.varDecls, ctx.variables, extraHydrateDecls);
+					const hydrateQuery = `${opHeader} {\n${rootSelections.join("\n")}\n}${parsedOp.fragmentsText ? `\n${parsedOp.fragmentsText}` : ""}`;
+					try {
+						hydratedData = await runSearchQuery(hydrateQuery, hydrateVars, flightAc.signal);
+					} catch (err) {
+						if (flightAc.signal.aborted) return;
+						config.onLogDebug?.("Fuzzy hydration query failed:", err);
+						if (pending.every((p) => p.cachedItems.length === 0)) return;
+					}
+				}
+				if (flightAc.signal.aborted) return;
+				const nextData = { ...ctx.data };
+				let changed = false;
+				for (const p of pending) {
+					const fetchedItems = Array.isArray(hydratedData?.[p.aliasKey]?.items) ? hydratedData[p.aliasKey].items : [];
+					if (fetchedItems.length > 0) rememberCards(p.shapeCache, fetchedItems);
+					const hydratedItems = [...p.cachedItems, ...fetchedItems];
+					if (hydratedItems.length === 0) continue;
+					const pageCopy = { ...nextData[p.target.pageAlias] };
+					const limit = Math.max(p.nativeItems.length + hydratedItems.length, 20);
+					const merged = dedupeAndRankResults(p.target.searchArgVal, p.nativeItems, hydratedItems, p.candidateIds, p.target.entityKind, limit);
+					pageCopy[p.target.listAlias] = merged;
+					if (p.target.hasPageInfo && pageCopy[p.target.pageInfoKey]) {
+						const prevInfo = pageCopy[p.target.pageInfoKey];
+						const prevTotal = typeof prevInfo.total === "number" ? prevInfo.total : 0;
+						pageCopy[p.target.pageInfoKey] = {
+							...prevInfo,
+							...p.nativeItems.length === 0 ? { hasNextPage: false } : {},
+							total: Math.max(prevTotal, merged.length)
+						};
+					}
+					nextData[p.target.pageAlias] = pageCopy;
+					changed = true;
+					config.onLogDebug?.("Augmented search results:", p.target.entityKind, p.target.searchArgVal, `native=${p.nativeItems.length}`, `cached=${p.cachedItems.length}`, `fetched=${fetchedItems.length}`, `merged=${merged.length}`);
+				}
+				if (!changed) return;
+				return { data: nextData };
+			} finally {
+				finishFlight();
+			}
+		};
+	}
+	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)\/?$/i;
+	var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+	var isQueryableNorm = (norm) => norm.length >= 3 || norm.length === 2 && !norm.includes(" ");
+	function safeCoverUrl$1(raw) {
+		if (typeof raw !== "string") return "";
+		const trimmed = raw.trim();
+		return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+	}
+	function collectScopeAttrs(el) {
+		if (!el) return [];
+		const out = [];
+		for (const attr of Array.from(el.attributes)) if (attr.name.startsWith("data-v-")) out.push(attr.name);
+		return out;
+	}
+	function applyScopeAttrs(el, attrs) {
+		for (const name of attrs) if (!el.hasAttribute(name)) el.setAttribute(name, "");
+	}
+	function captureChildScopeAttrs(root, selectors) {
+		const map = {};
+		if (!root) return map;
+		for (const sel of selectors) {
+			const child = root.querySelector(sel);
+			if (child) map[sel] = collectScopeAttrs(child);
+		}
+		return map;
+	}
+	function getSearchInputs() {
+		const found = document.querySelectorAll(".filters input, .filter-group input, input[placeholder*=\"Filter\" i]");
+		const out = [];
+		for (const el of found) {
+			if (el.closest(".el-select")) continue;
+			const t = (el.getAttribute("type") || "text").toLowerCase();
+			if (t === "text" || t === "search" || t === "") out.push(el);
+		}
+		return out;
+	}
+	function formatEntryTitle(entry) {
+		const t = entry.media?.title;
+		return t?.userPreferred || t?.romaji || t?.english || t?.native || `Media #${entry.mediaId}`;
+	}
+	function formatEntryTotal(entry, type) {
+		const total = type === "ANIME" ? entry.media?.episodes : entry.media?.chapters;
+		const prog = entry.progress ?? 0;
+		if (total && prog === total) return String(prog);
+		return total ? `${prog}/${total}` : `${prog}`;
+	}
+	function formatEntryStatus(status) {
+		if (typeof status !== "string" || !status) return "";
+		const low = status.toLowerCase();
+		return low.charAt(0).toUpperCase() + low.slice(1);
+	}
+	var FORMAT_LABELS = {
+		TV: "TV",
+		TV_SHORT: "TV Short",
+		MOVIE: "Movie",
+		SPECIAL: "Special",
+		OVA: "OVA",
+		ONA: "ONA",
+		MUSIC: "Music",
+		MANGA: "Manga",
+		NOVEL: "Novel",
+		ONE_SHOT: "One Shot"
+	};
+	function formatMediaFormat(format) {
+		if (typeof format !== "string" || !format) return "";
+		return FORMAT_LABELS[format] || format;
+	}
+	function setupUserListFuzzySearch(ctx, opts) {
+		ctx.onRoute(USER_LIST_RE, (rc) => {
+			if (!opts.isEnabled() || !rc.match) return;
+			const snap = ctx.session.peek({ reconcile: false });
+			let userName = "";
+			if (rc.match[1]) {
+				userName = rc.match[1];
+				try {
+					userName = decodeURIComponent(userName);
+				} catch {}
+			} else if (snap.username) userName = snap.username;
+			const type = rc.match[2].toLowerCase().startsWith("manga") ? "MANGA" : "ANIME";
+			const mediaPathKind = type === "ANIME" ? "anime" : "manga";
+			const matchingViewerId = snap.userId && (!rc.match[1] || snap.username && snap.username.toLowerCase() === userName.toLowerCase()) ? snap.userId : void 0;
+			if (!userName && !matchingViewerId) {
+				opts.debugLog?.("userList skipping route (no target username or viewer id)");
+				return;
+			}
+			opts.debugLog?.("userList active on", location.pathname, "target:", userName || matchingViewerId, "type:", type);
+			let compiledPromise = null;
+			let loadedCandidatesById = null;
+			let activeHits = [];
+			let currentQuery = "";
+			let mutatingOwnDom = false;
+			const entrySectionsMap = new Map();
+			const sectionOrder = [];
+			const FUZZY_MARKER_ATTR = "data-ala-fuzzy";
+			const domTemplate = {
+				wrapAttrs: [],
+				sectionNameAttrs: [],
+				sectionAttrs: [],
+				entriesAttrs: [],
+				headClone: null,
+				rowAttrs: [],
+				rowChildAttrs: {},
+				cardAttrs: [],
+				cardChildAttrs: {}
+			};
+			const captureTemplateMetadata = () => {
+				const listsRoot = document.querySelector(".lists");
+				if (!listsRoot) return;
+				const sampleWrap = Array.from(listsRoot.querySelectorAll(".list-wrap")).find((el) => !el.hasAttribute(FUZZY_MARKER_ATTR));
+				if (!sampleWrap) return;
+				if (domTemplate.wrapAttrs.length === 0) domTemplate.wrapAttrs = collectScopeAttrs(sampleWrap);
+				if (domTemplate.sectionNameAttrs.length === 0) domTemplate.sectionNameAttrs = collectScopeAttrs(sampleWrap.querySelector(".section-name"));
+				if (domTemplate.sectionAttrs.length === 0) domTemplate.sectionAttrs = collectScopeAttrs(sampleWrap.querySelector(".list-section"));
+				if (domTemplate.entriesAttrs.length === 0) domTemplate.entriesAttrs = collectScopeAttrs(sampleWrap.querySelector(".list-entries"));
+				if (!domTemplate.headClone) {
+					const head = sampleWrap.querySelector(".list-head");
+					if (head) domTemplate.headClone = head.cloneNode(true);
+				}
+				if (domTemplate.rowAttrs.length === 0) {
+					const row = sampleWrap.querySelector(".list-entries .entry");
+					if (row) {
+						domTemplate.rowAttrs = collectScopeAttrs(row);
+						domTemplate.rowChildAttrs = captureChildScopeAttrs(row, [
+							".cover",
+							".cover .image",
+							".title",
+							".title a",
+							".score",
+							".progress",
+							".format"
+						]);
+					}
+				}
+				if (domTemplate.cardAttrs.length === 0) {
+					const card = sampleWrap.querySelector(".list-entries .entry-card");
+					if (card) {
+						domTemplate.cardAttrs = collectScopeAttrs(card);
+						domTemplate.cardChildAttrs = captureChildScopeAttrs(card, [
+							".cover",
+							".cover .image",
+							".title",
+							".title a",
+							".score",
+							".progress"
+						]);
+					}
+				}
+			};
+			const loadCandidates = () => {
+				if (compiledPromise) return compiledPromise;
+				compiledPromise = rc.api.getMediaList(matchingViewerId ?? userName, type, {
+					userId: matchingViewerId,
+					userName: matchingViewerId ? void 0 : userName,
+					signal: rc.signal
+				}).then((res) => {
+					opts.debugLog?.("userList loaded entries:", res.allEntries.length);
+					entrySectionsMap.clear();
+					sectionOrder.length = 0;
+					if (Array.isArray(res.lists)) for (const list of res.lists) {
+						const name = typeof list?.name === "string" && list.name.trim() ? list.name.trim() : "";
+						if (!name) continue;
+						if (!sectionOrder.includes(name)) sectionOrder.push(name);
+						const isCustomList = Boolean(list.isCustomList);
+						if (!Array.isArray(list.entries)) continue;
+						for (const e of list.entries) {
+							let listRefs = entrySectionsMap.get(e.mediaId);
+							if (!listRefs) {
+								listRefs = [];
+								entrySectionsMap.set(e.mediaId, listRefs);
+							}
+							if (!listRefs.some((s) => s.sectionName.toLowerCase() === name.toLowerCase())) listRefs.push({
+								sectionName: name,
+								isCustomList
+							});
+						}
+					}
+					const records = res.allEntries.map((entry) => {
+						if (!entrySectionsMap.has(entry.mediaId)) {
+							const fallbackName = formatEntryStatus(entry.status) || "Other";
+							entrySectionsMap.set(entry.mediaId, [{
+								sectionName: fallbackName,
+								isCustomList: false
+							}]);
+							if (!sectionOrder.includes(fallbackName)) sectionOrder.push(fallbackName);
+						}
+						const extraSyns = opts.getExtraSynonyms?.(type, entry.mediaId) ?? [];
+						const strs = buildPreparedStrings([...extractMediaSearchStrings(entry.media ?? {}), ...extraSyns]);
+						return {
+							id: entry.mediaId,
+							raw: entry,
+							strings: strs,
+							weight: 0
+						};
+					});
+					const byId = new Map();
+					for (const rec of records) byId.set(rec.id, rec);
+					loadedCandidatesById = byId;
+					return records;
+				}).catch(() => []);
+				return compiledPromise;
+			};
+			const createChildEl = (tag, className, scopedAttrs, fallbackAttrs) => {
+				const el = document.createElement(tag);
+				if (className) el.className = className;
+				applyScopeAttrs(el, scopedAttrs.length > 0 ? scopedAttrs : fallbackAttrs);
+				return el;
+			};
+			const removeInjectedDom = () => {
+				mutatingOwnDom = true;
+				try {
+					document.querySelectorAll(`[${FUZZY_MARKER_ATTR}]`).forEach((node) => node.remove());
+				} finally {
+					mutatingOwnDom = false;
+				}
+			};
+			const buildEntryElement = (entry, isCardsView) => {
+				const baseAttrs = isCardsView ? domTemplate.cardAttrs : domTemplate.rowAttrs;
+				const childMap = isCardsView ? domTemplate.cardChildAttrs : domTemplate.rowChildAttrs;
+				const row = createChildEl("div", isCardsView ? "entry-card row" : "entry row", baseAttrs, domTemplate.entriesAttrs);
+				row.setAttribute(FUZZY_MARKER_ATTR, "1");
+				const coverUrl = safeCoverUrl$1(entry.media?.coverImage?.large || entry.media?.coverImage?.medium);
+				const cover = createChildEl("div", "cover", childMap[".cover"] || [], baseAttrs);
+				const image = createChildEl("div", "image", childMap[".cover .image"] || [], baseAttrs);
+				if (coverUrl) image.style.backgroundImage = `url("${coverUrl}")`;
+				cover.appendChild(image);
+				row.appendChild(cover);
+				const titleWrap = createChildEl("div", "title", childMap[".title"] || [], baseAttrs);
+				const link = createChildEl("a", "", childMap[".title a"] || [], baseAttrs);
+				link.href = `/${mediaPathKind}/${entry.mediaId}`;
+				link.textContent = formatEntryTitle(entry);
+				titleWrap.appendChild(link);
+				row.appendChild(titleWrap);
+				const scoreEl = createChildEl("div", "score", childMap[".score"] || [], baseAttrs);
+				scoreEl.setAttribute("score", String(entry.score ?? 0));
+				scoreEl.setAttribute("label", "Score");
+				scoreEl.textContent = entry.score ? String(entry.score) : "";
+				row.appendChild(scoreEl);
+				const progressEl = createChildEl("div", "progress", childMap[".progress"] || [], baseAttrs);
+				progressEl.setAttribute("label", "Progress");
+				progressEl.textContent = formatEntryTotal(entry, type);
+				row.appendChild(progressEl);
+				if (!isCardsView) {
+					if (type === "MANGA") {
+						const volEl = createChildEl("div", "progress progress-volumes", childMap[".progress"] || [], baseAttrs);
+						volEl.setAttribute("label", "Volumes");
+						const vp = entry.progressVolumes ?? 0;
+						const vt = entry.media?.volumes;
+						volEl.textContent = vt ? `${vp}/${vt}` : `${vp}`;
+						row.appendChild(volEl);
+					}
+					const statusEl = createChildEl("div", "status", [], baseAttrs);
+					statusEl.setAttribute("label", "Status");
+					statusEl.textContent = formatEntryStatus(entry.status);
+					row.appendChild(statusEl);
+					const formatEl = createChildEl("div", "format", childMap[".format"] || [], baseAttrs);
+					formatEl.setAttribute("label", "Format");
+					formatEl.textContent = formatMediaFormat(entry.media?.format);
+					row.appendChild(formatEl);
+				}
+				const mediaStatus = typeof entry.media?.status === "string" ? entry.media.status : "";
+				const releaseDot = document.createElement("span");
+				releaseDot.className = mediaStatus ? `release-status ${mediaStatus}` : "release-status";
+				row.appendChild(releaseDot);
+				return row;
+			};
+			const extractSidebarLabel = (el) => {
+				let directText = "";
+				for (const node of Array.from(el.childNodes)) if (node.nodeType === Node.TEXT_NODE) directText += node.textContent || "";
+				return (directText || el.textContent || "").replace(/\(\d+\)\s*$/, "").replace(/\s+\d+\s*$/, "").trim();
+			};
+			const getSidebarSectionOrder = () => {
+				const listsGroup = document.querySelector(".filters .filter-group");
+				if (!listsGroup) return [];
+				const out = [];
+				const seen = new Set();
+				for (const span of listsGroup.querySelectorAll("span")) {
+					if (span.parentElement !== listsGroup) continue;
+					const label = extractSidebarLabel(span);
+					const low = label.toLowerCase();
+					if (!label || low === "all" || seen.has(low)) continue;
+					seen.add(low);
+					out.push(label);
+				}
+				return out;
+			};
+			const getActiveSidebarSection = () => {
+				const activeSpan = document.querySelector(".filters .filter-group")?.querySelector("span.active");
+				if (!activeSpan) return null;
+				const raw = extractSidebarLabel(activeSpan);
+				if (!raw || /^all$/i.test(raw)) return null;
+				return raw;
+			};
+			const renderMatchesIntoSections = () => {
+				captureTemplateMetadata();
+				removeInjectedDom();
+				if (activeHits.length === 0) return;
+				const listsRoot = document.querySelector(".lists");
+				if (!listsRoot) return;
+				const existingWraps = new Map();
+				const existingIdsBySection = new Map();
+				const idLinkRe = new RegExp(`/${mediaPathKind}/(\\d+)`, "i");
+				for (const wrap of listsRoot.querySelectorAll(".list-wrap")) {
+					if (wrap.hasAttribute(FUZZY_MARKER_ATTR)) continue;
+					const name = (wrap.querySelector(".section-name")?.textContent || "").trim().toLowerCase();
+					if (!name) continue;
+					existingWraps.set(name, wrap);
+					const idsInWrap = new Set();
+					for (const a of wrap.querySelectorAll(`a[href*="/${mediaPathKind}/"]`)) {
+						const m = (a.getAttribute("href") || "").match(idLinkRe);
+						if (m) idsInWrap.add(Number(m[1]));
+					}
+					existingIdsBySection.set(name, idsInWrap);
+				}
+				const activeSidebarSection = getActiveSidebarSection();
+				const grouped = new Map();
+				for (const hit of activeHits) {
+					const sections = entrySectionsMap.get(hit.mediaId) ?? [{
+						sectionName: formatEntryStatus(hit.status) || "Other",
+						isCustomList: false
+					}];
+					for (const info of sections) {
+						if (activeSidebarSection && info.sectionName.toLowerCase() !== activeSidebarSection.toLowerCase()) continue;
+						const secKey = info.sectionName.toLowerCase();
+						if (existingIdsBySection.get(secKey)?.has(hit.mediaId)) continue;
+						let bucket = grouped.get(info.sectionName);
+						if (!bucket) {
+							bucket = {
+								isCustomList: info.isCustomList,
+								hits: []
+							};
+							grouped.set(info.sectionName, bucket);
+						}
+						if (!bucket.hits.some((x) => x.mediaId === hit.mediaId)) bucket.hits.push(hit);
+					}
+				}
+				if (grouped.size === 0) {
+					opts.debugLog?.("userList nothing to inject (all visible or filtered by section):", activeSidebarSection);
+					return;
+				}
+				opts.debugLog?.("userList rendering sections:", [...grouped.keys()]);
+				const isCardsView = Boolean(document.querySelector(".medialist.cards"));
+				const orderIndex = new Map();
+				const pushOrderKey = (name) => {
+					const key = name.trim().toLowerCase();
+					if (key && !orderIndex.has(key)) orderIndex.set(key, orderIndex.size);
+				};
+				for (const name of getSidebarSectionOrder()) pushOrderKey(name);
+				for (const name of sectionOrder) pushOrderKey(name);
+				for (const name of grouped.keys()) pushOrderKey(name);
+				const orderedNames = [...grouped.keys()].sort((a, b) => (orderIndex.get(a.toLowerCase()) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b.toLowerCase()) ?? Number.MAX_SAFE_INTEGER));
+				mutatingOwnDom = true;
+				try {
+					for (const sectionName of orderedNames) {
+						const group = grouped.get(sectionName);
+						const existingEntriesContainer = existingWraps.get(sectionName.toLowerCase())?.querySelector(".list-entries");
+						if (existingEntriesContainer) {
+							for (const entry of group.hits) existingEntriesContainer.appendChild(buildEntryElement(entry, isCardsView));
+							continue;
+						}
+						const wrap = document.createElement("div");
+						wrap.className = "list-wrap";
+						wrap.setAttribute(FUZZY_MARKER_ATTR, "1");
+						applyScopeAttrs(wrap, domTemplate.wrapAttrs);
+						const heading = createChildEl("h3", "section-name", domTemplate.sectionNameAttrs, domTemplate.wrapAttrs);
+						heading.textContent = sectionName;
+						wrap.appendChild(heading);
+						const sectionClass = group.isCustomList ? "list-section custom-list" : "list-section";
+						const section = createChildEl("div", sectionClass, domTemplate.sectionAttrs, domTemplate.wrapAttrs);
+						if (!isCardsView) {
+							if (domTemplate.headClone) section.appendChild(domTemplate.headClone.cloneNode(true));
+							else {
+								const head = createChildEl("div", "list-head row", domTemplate.sectionAttrs, []);
+								const coverHead = document.createElement("div");
+								coverHead.className = "cover";
+								head.appendChild(coverHead);
+								const cols = [
+									["title", "Title"],
+									["score", "Score"],
+									["progress", type === "MANGA" ? "Chapters" : "Progress"]
+								];
+								if (type === "MANGA") cols.push(["progress", "Volumes"]);
+								cols.push(["status", "Status"], ["format", "Type"]);
+								for (const [cls, label] of cols) {
+									const col = document.createElement("div");
+									col.className = cls;
+									col.textContent = label;
+									head.appendChild(col);
+								}
+								section.appendChild(head);
+							}
+						}
+						const entriesWrap = createChildEl("div", "list-entries", domTemplate.entriesAttrs, domTemplate.sectionAttrs);
+						for (const entry of group.hits) entriesWrap.appendChild(buildEntryElement(entry, isCardsView));
+						section.appendChild(entriesWrap);
+						wrap.appendChild(section);
+						const targetIdx = orderIndex.get(sectionName.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+						let anchorWrap = null;
+						for (const childWrap of listsRoot.querySelectorAll(".list-wrap")) {
+							const childName = (childWrap.querySelector(".section-name")?.textContent || "").trim().toLowerCase();
+							if ((orderIndex.get(childName) ?? Number.MAX_SAFE_INTEGER) > targetIdx) {
+								anchorWrap = childWrap;
+								break;
+							}
+						}
+						if (anchorWrap) listsRoot.insertBefore(wrap, anchorWrap);
+						else listsRoot.appendChild(wrap);
+					}
+				} finally {
+					mutatingOwnDom = false;
+				}
+			};
+			const countVisibleNativeWithStrongMatch = (query) => {
+				const listsRoot = document.querySelector(".lists");
+				if (!listsRoot) return false;
+				const items = Array.from(listsRoot.querySelectorAll(".list-entries .entry, .list-entries .entry-card")).filter((el) => !el.hasAttribute(FUZZY_MARKER_ATTR) && el.style.display !== "none");
+				if (items.length === 0) return false;
+				const queryNorm = normalizeSearchText(query);
+				const queryTokens = queryNorm ? queryNorm.split(" ").filter(Boolean) : [];
+				const isTwoCharLatin = queryNorm.length === 2 && !CJK_CHAR_RE.test(queryNorm);
+				const idLinkRe = new RegExp(`/${mediaPathKind}/(\\d+)`, "i");
+				for (const item of items) {
+					let record;
+					if (loadedCandidatesById && queryTokens.length > 0) {
+						const m = (item.querySelector(`a[href*="/${mediaPathKind}/"]`)?.getAttribute("href") || "").match(idLinkRe);
+						if (m) record = loadedCandidatesById.get(Number(m[1]));
+					}
+					if (isTwoCharLatin) {
+						if (record) {
+							if (hasExactAcronymMatch(queryNorm, record.strings)) return true;
+						} else if (hasExactAcronymMatch(queryNorm, buildPreparedStrings([item.querySelector(".title a, .title, a")?.textContent || ""]))) return true;
+						continue;
+					}
+					if (record && scoreCandidateStrings(queryNorm, queryTokens, record.strings) >= .85) return true;
+					if (fuzzyScoreStrings(query, [item.querySelector(".title a, .title, a")?.textContent || ""]) >= .85) return true;
+				}
+				return false;
+			};
+			const clearMatches = () => {
+				const hadDom = activeHits.length > 0 || Boolean(document.querySelector(`[${FUZZY_MARKER_ATTR}]`));
+				currentQuery = "";
+				activeHits = [];
+				removeInjectedDom();
+				if (hadDom) opts.debugLog?.("userList cleared fuzzy matches");
+			};
+			const evaluateQuery = async (rawQuery) => {
+				if (rc.signal.aborted || !opts.isEnabled()) return;
+				currentQuery = rawQuery;
+				const norm = normalizeSearchText(rawQuery);
+				if (!isQueryableNorm(norm)) {
+					clearMatches();
+					return;
+				}
+				if (countVisibleNativeWithStrongMatch(rawQuery)) {
+					opts.debugLog?.("userList skipping (native list already has strong match for):", rawQuery);
+					clearMatches();
+					return;
+				}
+				const candidates = await loadCandidates();
+				if (rc.signal.aborted || currentQuery !== rawQuery) return;
+				const isTwoCharLatin = norm.length === 2 && !CJK_CHAR_RE.test(norm);
+				const ranked = rankCandidates(rawQuery, candidates, {
+					limit: 150,
+					minScore: isTwoCharLatin ? .89 : .68,
+					maxDrop: .1,
+					maxDropMinStrong: 4,
+					filter: isTwoCharLatin ? (raw) => {
+						const rec = loadedCandidatesById?.get(raw.mediaId);
+						return Boolean(rec && hasExactAcronymMatch(norm, rec.strings));
+					} : void 0
+				});
+				activeHits = ranked.map((r) => r.raw);
+				if (opts.debugLog) {
+					const preview = ranked.slice(0, 5).map((r) => `${formatEntryTitle(r.raw)} (text=${r.textScore.toFixed(3)}, score=${r.score.toFixed(3)})`);
+					opts.debugLog("userList fuzzy matches for", rawQuery, "->", activeHits.length, preview);
+				}
+				renderMatchesIntoSections();
+			};
+			const debouncedEvaluate = rc.debounce((val) => {
+				evaluateQuery(val);
+			}, 90);
+			const handleFilterValueChange = (val) => {
+				if (!isQueryableNorm(normalizeSearchText(val))) {
+					clearMatches();
+					return;
+				}
+				debouncedEvaluate(val);
+			};
+			const syncFromActiveInputs = () => {
+				const nonEmpty = getSearchInputs().find((inp) => isQueryableNorm(normalizeSearchText(inp.value)));
+				if (!nonEmpty) {
+					if (activeHits.length > 0 || currentQuery) clearMatches();
+					return;
+				}
+				if (nonEmpty.value !== currentQuery) debouncedEvaluate(nonEmpty.value);
+			};
+			const debouncedClearSync = rc.debounce(syncFromActiveInputs, 15);
+			const boundInputs = new WeakSet();
+			const bindInputs = () => {
+				if (mutatingOwnDom || rc.signal.aborted || !opts.isEnabled()) return;
+				captureTemplateMetadata();
+				const inputs = getSearchInputs();
+				for (const input of inputs) {
+					if (boundInputs.has(input)) continue;
+					boundInputs.add(input);
+					opts.debugLog?.("userList bound filter input");
+					rc.listen(input, "focus", () => {
+						loadCandidates();
+					});
+					rc.listen(input, "input", () => handleFilterValueChange(input.value));
+					rc.listen(input, "change", () => handleFilterValueChange(input.value));
+					rc.listen(input, "keyup", () => handleFilterValueChange(input.value));
+					rc.listen(input, "search", () => handleFilterValueChange(input.value));
+					if (isQueryableNorm(normalizeSearchText(input.value))) debouncedEvaluate(input.value);
+				}
+				if (activeHits.length > 0 && !document.querySelector(`[${FUZZY_MARKER_ATTR}]`)) renderMatchesIntoSections();
+				if (activeHits.length > 0 || currentQuery) syncFromActiveInputs();
+			};
+			rc.listen(document, "click", (ev) => {
+				const target = ev.target;
+				if (!target) return;
+				if (target.closest(".el-input__clear, .el-icon-circle-close, .el-input__suffix, .filters button, .filters .clear")) {
+					queueMicrotask(syncFromActiveInputs);
+					debouncedClearSync();
+				}
+			});
+			rc.listen(rc.signal, "abort", clearMatches);
+			rc.ready(bindInputs);
+			rc.onBodyMutation(bindInputs);
+		});
+	}
+	defineModule({
+		id: "fuzzySearch",
+		key: "fuzzySearchEnabled",
+		section: "AniList Enhancements",
+		layer: "preload",
+		requiresReload: false,
+		title: "Fuzzy Search",
+		help: "Enable typo-tolerant and prefix fuzzy search across AniList browse/quick search, user lists, and character/staff search.",
+		options: [
+			{
+				key: "fuzzySearchMedia",
+				type: "toggle",
+				def: false,
+				title: "Anime & Manga Search",
+				help: "Show matching anime and manga in Browse and Quick Search when typos or partial titles return few or no results, while respecting active search filters."
+			},
+			{
+				key: "fuzzySearchUserList",
+				type: "toggle",
+				def: false,
+				title: "User Anime/Manga Lists",
+				help: "Find matching entries when filtering any user's anime or manga list, including typos and partial titles that AniList's built-in filter misses."
+			},
+			{
+				key: "fuzzySearchPeople",
+				type: "toggle",
+				def: false,
+				title: "Characters & Staff Search",
+				help: "Show matching characters and staff in Browse and Quick Search when typos or partial names return few or no results."
+			}
+		],
+		debug: {
+			label: "Fuzzy Search",
+			title: "Fuzzy Search Debug",
+			help: "Log search query interception, candidate matching, and hydration calls."
+		},
+		setup(ctx) {
+			const mediaOn = Boolean(ctx.get("fuzzySearchMedia"));
+			const userListOn = Boolean(ctx.get("fuzzySearchUserList"));
+			const peopleOn = Boolean(ctx.get("fuzzySearchPeople"));
+			ctx.log.debug("fuzzySearch setup:", {
+				mediaOn,
+				userListOn,
+				peopleOn
+			});
+			if (!mediaOn && !userListOn && !peopleOn) {
+				ctx.log.debug("All fuzzySearch toggles are disabled; idle.");
+				return;
+			}
+			const MEDIA_SEED_TOP = 3e3;
+			const PEOPLE_SEED_TOP = 1500;
+			const mediaToCandidate = (row) => ({
+				id: row.id,
+				raw: row,
+				strings: buildPreparedStrings(extractMediaSearchStrings(row)),
+				weight: row.popularity ? Math.log10(Math.max(10, row.popularity)) * .035 : 0
+			});
+			const personToCandidate = (row) => ({
+				id: row.id,
+				raw: row,
+				strings: buildPreparedStrings(extractPersonSearchStrings(row)),
+				weight: row.favourites ? Math.log10(Math.max(10, row.favourites)) * .035 : 0
+			});
+			let animeHandle = null;
+			let mangaHandle = null;
+			let animeIndex = null;
+			let mangaIndex = null;
+			const synonymMapAnime = new Map();
+			const synonymMapManga = new Map();
+			if (mediaOn) {
+				animeHandle = ctx.catalog.subscribe("Media:ANIME", {
+					title: true,
+					synonyms: true,
+					genres: true,
+					tags: {
+						name: true,
+						rank: true
+					},
+					format: true,
+					status: true,
+					countryOfOrigin: true,
+					source: true,
+					externalLinks: {
+						site: true,
+						type: true
+					},
+					popularity: true,
+					isAdult: true,
+					episodes: true,
+					seasonYear: true,
+					season: true,
+					startDate: {
+						year: true,
+						month: true,
+						day: true
+					}
+				}, { seedTop: MEDIA_SEED_TOP });
+				mangaHandle = ctx.catalog.subscribe("Media:MANGA", {
+					title: true,
+					synonyms: true,
+					genres: true,
+					tags: {
+						name: true,
+						rank: true
+					},
+					format: true,
+					status: true,
+					countryOfOrigin: true,
+					source: true,
+					externalLinks: {
+						site: true,
+						type: true
+					},
+					popularity: true,
+					isAdult: true,
+					chapters: true,
+					volumes: true,
+					startDate: {
+						year: true,
+						month: true,
+						day: true
+					}
+				}, { seedTop: MEDIA_SEED_TOP });
+				animeIndex = createLazyCatalogIndex(animeHandle, mediaToCandidate);
+				mangaIndex = createLazyCatalogIndex(mangaHandle, mediaToCandidate);
+				animeHandle.onUpdate(() => {
+					animeHandle?.getStats().then((s) => {
+						if (s.count <= 50 || s.count % 500 === 0) ctx.log.debug("Catalog updated Media:ANIME count:", s.count);
+					});
+				});
+				mangaHandle.onUpdate(() => {
+					mangaHandle?.getStats().then((s) => {
+						if (s.count <= 50 || s.count % 500 === 0) ctx.log.debug("Catalog updated Media:MANGA count:", s.count);
+					});
+				});
+			}
+			let charIndex = null;
+			let staffIndex = null;
+			if (peopleOn) {
+				const charHandle = ctx.catalog.subscribe("Character", {
+					name: {
+						full: true,
+						native: true,
+						alternative: true,
+						userPreferred: true
+					},
+					favourites: true,
+					image: { medium: true },
+					gender: true
+				}, { seedTop: PEOPLE_SEED_TOP });
+				const staffHandle = ctx.catalog.subscribe("Staff", {
+					name: {
+						full: true,
+						native: true,
+						alternative: true,
+						userPreferred: true
+					},
+					favourites: true,
+					image: { medium: true },
+					primaryOccupations: true,
+					languageV2: true
+				}, { seedTop: PEOPLE_SEED_TOP });
+				charIndex = createLazyCatalogIndex(charHandle, personToCandidate);
+				staffIndex = createLazyCatalogIndex(staffHandle, personToCandidate);
+				charHandle.onUpdate(() => {
+					charHandle.getStats().then((s) => {
+						if (s.count <= 50 || s.count % 500 === 0) ctx.log.debug("Catalog updated Character count:", s.count);
+					});
+				});
+				staffHandle.onUpdate(() => {
+					staffHandle.getStats().then((s) => {
+						if (s.count <= 50 || s.count % 500 === 0) ctx.log.debug("Catalog updated Staff count:", s.count);
+					});
+				});
+			}
+			if (mediaOn || peopleOn) {
+				ctx.hooks.onGqlFetch((ev) => {
+					if (ev.phase !== "request" || typeof ev.variables?.search !== "string") return;
+					if (ev.variables.search.trim().length < 2) return;
+					if (mediaOn) {
+						animeIndex?.getEntries(ctx.signal).catch(() => []);
+						mangaIndex?.getEntries(ctx.signal).catch(() => []);
+					}
+					if (peopleOn) {
+						charIndex?.getEntries(ctx.signal).catch(() => []);
+						staffIndex?.getEntries(ctx.signal).catch(() => []);
+					}
+				});
+				const fastSearchQuery = async (query, variables, signal) => {
+					if (ctx.api.resumeAt() > Date.now()) return ctx.api.query(query, variables, { signal });
+					const win = typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+					const fetchFn = (typeof win.fetch === "function" ? win.fetch : fetch).bind(win);
+					const headers = {
+						"Content-Type": "application/json",
+						Accept: "application/json"
+					};
+					const csrf = typeof win.al_token === "string" && win.al_token ? win.al_token : "";
+					if (csrf) headers["X-CSRF-TOKEN"] = csrf;
+					const res = await fetchFn(`${win.location?.origin || "https://anilist.co"}/graphql`, {
+						method: "POST",
+						credentials: "include",
+						headers,
+						body: JSON.stringify({
+							query,
+							variables
+						}),
+						signal,
+						__alfl: "internal"
+					});
+					if (!res.ok) {
+						if (res.status === 429) return ctx.api.query(query, variables, { signal });
+						throw new Error(`HTTP ${res.status}`);
+					}
+					const json = await res.json();
+					if (json?.errors?.length) throw new Error(json.errors[0]?.message || "GraphQL error");
+					return json.data;
+				};
+				ctx.hooks.interceptGql(createFuzzySearchGqlInterceptor({
+					isMediaEnabled: () => mediaOn,
+					isPeopleEnabled: () => peopleOn,
+					api: ctx.api,
+					fastQuery: fastSearchQuery,
+					onLogDebug: (...args) => ctx.log.debug(...args),
+					indexes: {
+						async searchMedia(type, query, vars, limit, signal) {
+							const idx = type === "ANIME" ? animeIndex : mangaIndex;
+							if (!idx) return [];
+							const hits = await idx.search(query, {
+								limit,
+								signal,
+								minScore: .68,
+								maxDrop: .1,
+								maxDropMinStrong: 6,
+								weakHitLimit: (len) => len <= 4 ? 12 : len <= 6 ? 16 : 20,
+								filter: (row) => matchesMediaFilters(row, vars)
+							});
+							ctx.log.debug(`Catalog media fuzzy hits (${type}, "${query}"):`, hits.length);
+							return hits;
+						},
+						async searchPeople(kind, query, limit, signal) {
+							const idx = kind === "CHARACTER" ? charIndex : staffIndex;
+							if (!idx) return [];
+							const hits = await idx.search(query, {
+								limit,
+								signal,
+								minScore: .68,
+								maxDrop: .1,
+								maxDropMinStrong: 6,
+								weakHitLimit: (len) => len <= 4 ? 12 : len <= 6 ? 16 : 20
+							});
+							ctx.log.debug(`Catalog people fuzzy hits (${kind}, "${query}"):`, hits.length);
+							return hits;
+						}
+					}
+				}));
+			}
+			if (userListOn) {
+				let synonymsLoaded = false;
+				const warmSynonyms = async () => {
+					if (synonymsLoaded) return;
+					synonymsLoaded = true;
+					if (animeIndex) {
+						const entries = await animeIndex.getEntries(ctx.signal).catch(() => []);
+						for (const e of entries) if (Array.isArray(e.raw.synonyms) && e.raw.synonyms.length) synonymMapAnime.set(e.id, e.raw.synonyms);
+					}
+					if (mangaIndex) {
+						const entries = await mangaIndex.getEntries(ctx.signal).catch(() => []);
+						for (const e of entries) if (Array.isArray(e.raw.synonyms) && e.raw.synonyms.length) synonymMapManga.set(e.id, e.raw.synonyms);
+					}
+				};
+				setupUserListFuzzySearch(ctx, {
+					isEnabled: () => Boolean(ctx.get("fuzzySearchUserList")),
+					debugLog: (...args) => ctx.log.debug(...args),
+					getExtraSynonyms: (type, mediaId) => {
+						warmSynonyms();
+						return type === "ANIME" ? synonymMapAnime.get(mediaId) : synonymMapManga.get(mediaId);
+					}
+				});
+			}
 		}
 	});
 	defineModule({
