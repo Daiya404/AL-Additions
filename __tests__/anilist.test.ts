@@ -2062,4 +2062,335 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     expect(r501.allEntries[0].mediaId).toBe(703);
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('includes coverImage in base getMediaList and appends caller-supplied mediaFields inside the single query', async () => {
+    const { anilist } = await loadFreshAniList();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonRes({
+          data: {
+            MediaListCollection: {
+              user: { id: 500, name: 'Alice' },
+              lists: [
+                {
+                  name: 'Completed',
+                  isCustomList: false,
+                  status: 'COMPLETED',
+                  entries: [
+                    {
+                      id: 1,
+                      mediaId: 101,
+                      status: 'COMPLETED',
+                      score: 9,
+                      progress: 12,
+                      media: {
+                        id: 101,
+                        idMal: 101,
+                        title: { userPreferred: 'Base Show' },
+                        coverImage: {
+                          medium: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/small/101.jpg',
+                          large: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/101.jpg',
+                          extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/101.jpg'
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonRes({
+          data: {
+            MediaListCollection: {
+              user: { id: 501, name: 'Bob' },
+              lists: [
+                {
+                  name: 'Completed',
+                  isCustomList: false,
+                  status: 'COMPLETED',
+                  entries: [
+                    {
+                      id: 2,
+                      mediaId: 102,
+                      status: 'COMPLETED',
+                      score: 8,
+                      progress: 24,
+                      media: {
+                        id: 102,
+                        idMal: 102,
+                        title: { userPreferred: 'Extra Fields Show' },
+                        coverImage: {
+                          medium: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/small/102.jpg',
+                          large: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/102.jpg',
+                          extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/102.jpg'
+                        },
+                        genres: ['Action', 'Drama'],
+                        averageScore: 88
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        })
+      );
+    window.fetch = fetchMock as any;
+
+    const baseRes = await anilist.AniList.getMediaList(500, 'ANIME');
+    const baseBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(baseBody.query).toContain('coverImage { medium large extraLarge }');
+    expect(baseBody.query).not.toContain('genres');
+    expect(baseRes.allEntries[0].media?.coverImage?.medium).toBe(
+      'https://s4.anilist.co/file/anilistcdn/media/anime/cover/small/101.jpg'
+    );
+
+    const res = await anilist.AniList.getMediaList(501, 'ANIME', {
+      mediaFields: ['genres', 'averageScore']
+    });
+    const customBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(customBody.query).toContain('coverImage { medium large extraLarge }');
+    expect(customBody.query).toContain('genres');
+    expect(customBody.query).toContain('averageScore');
+    expect(res.allEntries[0].media?.coverImage).toEqual({
+      medium: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/small/102.jpg',
+      large: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/102.jpg',
+      extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/102.jpg'
+    });
+    expect(res.allEntries[0].media?.genres).toEqual(['Action', 'Drama']);
+    expect(res.allEntries[0].media?.averageScore).toBe(88);
+  });
+
+  it('enforces superset entityCache matching across base and mediaFields calls', async () => {
+    const { anilist } = await loadFreshAniList();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonRes({
+          data: {
+            MediaListCollection: {
+              user: { id: 500, name: 'Alice' },
+              lists: [
+                {
+                  name: 'Completed',
+                  isCustomList: false,
+                  status: 'COMPLETED',
+                  entries: [
+                    {
+                      id: 1,
+                      mediaId: 101,
+                      status: 'COMPLETED',
+                      score: 9,
+                      progress: 12,
+                      media: {
+                        id: 101,
+                        idMal: 101,
+                        title: { userPreferred: 'Base Show' },
+                        coverImage: { medium: 'https://s4.anilist.co/cover/m.jpg' }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonRes({
+          data: {
+            MediaListCollection: {
+              user: { id: 500, name: 'Alice' },
+              lists: [
+                {
+                  name: 'Completed',
+                  isCustomList: false,
+                  status: 'COMPLETED',
+                  entries: [
+                    {
+                      id: 1,
+                      mediaId: 101,
+                      status: 'COMPLETED',
+                      score: 9,
+                      progress: 12,
+                      media: {
+                        id: 101,
+                        idMal: 101,
+                        title: { userPreferred: 'Base Show' },
+                        coverImage: { medium: 'https://s4.anilist.co/cover/m.jpg' },
+                        genres: ['Sci-Fi'],
+                        nextAiringEpisode: { episode: 5, timeUntilAiring: 3600 }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        })
+      );
+    window.fetch = fetchMock as any;
+
+    await anilist.AniList.getMediaList(500, 'ANIME');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Base cache cannot satisfy requested extra fields -> fetches once and upgrades entityCache
+    const rich = await anilist.AniList.getMediaList(500, 'ANIME', {
+      mediaFields: 'genres nextAiringEpisode { episode timeUntilAiring }'
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rich.allEntries[0].media?.genres).toEqual(['Sci-Fi']);
+    expect(rich.allEntries[0].media?.nextAiringEpisode?.episode).toBe(5);
+
+    // Upgraded cache satisfies both lean default callers and matching mediaFields callers
+    await anilist.AniList.getMediaList(500, 'ANIME');
+    await anilist.AniList.getMediaList(500, 'ANIME', {
+      mediaFields: ['genres', 'nextAiringEpisode { episode timeUntilAiring }']
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks requested mediaFields against FastLoad caches and falls back when missing', async () => {
+    const { anilist, bus } = await loadFreshAniList();
+    const encodeGql = (mlc: any) => ({
+      time: Date.now(),
+      snap: { buf: new TextEncoder().encode(JSON.stringify({ data: { MediaListCollection: mlc } })) }
+    });
+
+    const gqlStore = new Map<string, any>();
+    gqlStore.set(
+      'gql:MediaListCollection:ANIME:500:{}',
+      encodeGql({
+        user: { id: 500, name: 'Alice' },
+        lists: [
+          {
+            name: 'Completed',
+            isCustomList: false,
+            status: 'COMPLETED',
+            entries: [
+              {
+                id: 1,
+                mediaId: 101,
+                status: 'COMPLETED',
+                score: 9,
+                progress: 12,
+                media: { id: 101, idMal: 101, title: { userPreferred: 'No Extra Cached' } }
+              }
+            ]
+          }
+        ]
+      })
+    );
+    gqlStore.set(
+      'gql:MediaListCollection:ANIME:501:{}',
+      encodeGql({
+        user: { id: 501, name: 'Bob' },
+        lists: [
+          {
+            name: 'Completed',
+            isCustomList: false,
+            status: 'COMPLETED',
+            entries: [
+              {
+                id: 2,
+                mediaId: 102,
+                status: 'COMPLETED',
+                score: 8,
+                progress: 24,
+                media: {
+                  id: 102,
+                  idMal: 102,
+                  title: { userPreferred: 'Cached With Extras' },
+                  genres: ['Action'],
+                  relations: { edges: [] }
+                }
+              }
+            ]
+          }
+        ]
+      })
+    );
+
+    bus.CoreHooks.registerCacheBridge({
+      getGqlStore: () => gqlStore,
+      getRpcCache: () => new Map(),
+      getRpcInflight: () => undefined,
+      getUserMap: () => undefined,
+      getIdMap: () => undefined,
+      clear: () => {},
+      clearAuth: () => {}
+    });
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonRes({
+        data: {
+          MediaListCollection: {
+            user: { id: 500, name: 'Alice' },
+            lists: [
+              {
+                name: 'Completed',
+                isCustomList: false,
+                status: 'COMPLETED',
+                entries: [
+                  {
+                    id: 1,
+                    mediaId: 101,
+                    status: 'COMPLETED',
+                    score: 9,
+                    progress: 12,
+                    media: {
+                      id: 101,
+                      idMal: 101,
+                      title: { userPreferred: 'Network Extras' },
+                      genres: ['Drama'],
+                      relations: null
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      })
+    );
+    window.fetch = fetchMock as any;
+
+    // 501 FastLoad entry already contains genres + relations.edges -> cache HIT, no fetch
+    const hit501 = await anilist.AniList.getMediaList(501, 'ANIME', {
+      mediaFields: 'genres relations { edges }'
+    });
+    expect(hit501.allEntries[0].media?.genres).toEqual(['Action']);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // 500 FastLoad entry lacks genres -> bypasses stale cache and fetches from /graphql
+    const miss500 = await anilist.AniList.getMediaList(500, 'ANIME', {
+      mediaFields: 'genres relations { edges }'
+    });
+    expect(miss500.allEntries[0].media?.genres).toEqual(['Drama']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects invalid mediaFields selections before issuing network requests', async () => {
+    const { anilist } = await loadFreshAniList();
+    const fetchMock = vi.fn();
+    window.fetch = fetchMock as any;
+
+    await expect(anilist.AniList.getMediaList(500, 'ANIME', { mediaFields: 'coverImage {' })).rejects.toThrow(
+      /Invalid mediaFields/
+    );
+    await expect(anilist.AniList.getMediaList(500, 'ANIME', { mediaFields: 'coverImage {}' })).rejects.toThrow(
+      /Invalid mediaFields/
+    );
+    await expect(anilist.AniList.getMediaList(500, 'ANIME', { mediaFields: '$injectedVar' })).rejects.toThrow(
+      /Invalid mediaFields/
+    );
+    await expect(anilist.AniList.getMediaList(500, 'ANIME', { mediaFields: '...Frag' })).rejects.toThrow(
+      /Invalid mediaFields/
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

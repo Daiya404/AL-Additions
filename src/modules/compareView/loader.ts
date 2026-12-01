@@ -13,6 +13,8 @@ import {
   applyFilter,
   disableNativeScrollers,
   setLoadIndicator,
+  setMainLoadingState,
+  setNativeEmptySuppressed,
   triggerSort,
   updateSortArrows,
   updateStatusCounts
@@ -110,12 +112,29 @@ async function resolveCompareUsers(
   return { viewerId, viewerName, otherId, otherName, type };
 }
 
+function safeCoverUrl(url: string | undefined): string {
+  const trimmed = String(url || '').trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
+}
+
+function resolveCompareCoverUrl(otherEntry: MediaListEntryItem, myEntry: MediaListEntryItem): string {
+  return (
+    safeCoverUrl(otherEntry.media?.coverImage?.medium) ||
+    safeCoverUrl(otherEntry.media?.coverImage?.large) ||
+    safeCoverUrl(otherEntry.media?.coverImage?.extraLarge) ||
+    safeCoverUrl(myEntry.media?.coverImage?.medium) ||
+    safeCoverUrl(myEntry.media?.coverImage?.large) ||
+    safeCoverUrl(myEntry.media?.coverImage?.extraLarge)
+  );
+}
+
 function buildCompareRow(
   otherEntry: MediaListEntryItem,
   myEntry: MediaListEntryItem,
   type: 'ANIME' | 'MANGA',
   safeOtherName: string,
-  scopeAttr: string | undefined
+  scopeAttr: string | undefined,
+  showCovers = true
 ): HTMLElement {
   const mediaId = otherEntry.mediaId;
   const title =
@@ -144,8 +163,31 @@ function buildCompareRow(
     <div class="status" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
   `;
 
-  const link = row.querySelector<HTMLAnchorElement>('.title a');
+  const titleCell = row.querySelector<HTMLElement>('.title');
+  const link = titleCell?.querySelector<HTMLAnchorElement>('a') ?? null;
   if (link) link.textContent = title;
+
+  const coverUrl = showCovers ? resolveCompareCoverUrl(otherEntry, myEntry) : '';
+  if (titleCell && link && coverUrl) {
+    titleCell.classList.add('ala-has-cover');
+    const img = document.createElement('img');
+    img.className = 'ala-compare-cover';
+    img.src = coverUrl;
+    img.alt = '';
+    img.setAttribute('loading', 'lazy');
+    img.setAttribute('decoding', 'async');
+    img.width = 24;
+    img.height = 34;
+    img.addEventListener(
+      'error',
+      () => {
+        img.remove();
+        titleCell.classList.remove('ala-has-cover');
+      },
+      { once: true }
+    );
+    titleCell.insertBefore(img, link);
+  }
 
   const data: EntryData = { el: row, title, yourScore, otherScore, yourStatus, otherStatus };
   (row as any)._alaCompareData = data;
@@ -246,12 +288,15 @@ export async function loadAllEntriesViaMediaList(
   rc: RouteContext,
   state: CompareState,
   compareRoot: HTMLElement,
-  sidebar: HTMLElement
+  sidebar: HTMLElement,
+  showCovers = true
 ): Promise<void> {
   if (state.isLoadingAll || state.isCompareLoaded || state.loadFailed || rc.signal.aborted) return;
   state.isLoadingAll = true;
   const abortState = { abort: false };
   state.loadAbortState = abortState;
+  setNativeEmptySuppressed(true);
+  setMainLoadingState(compareRoot, true);
   state.prefetchRelease?.();
   const releasePrefetch = ctx.hooks.setPrefetchPaused(true);
   state.prefetchRelease = releasePrefetch;
@@ -313,7 +358,7 @@ export async function loadAllEntriesViaMediaList(
       const myEntry = myMap.get(mediaId);
       if (!myEntry) continue;
       seenMediaIds.add(mediaId);
-      matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr));
+      matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
     }
 
     ctx.log.debug('Matched entries via MediaListCollection:', matchedNodes.length);
@@ -321,6 +366,8 @@ export async function loadAllEntriesViaMediaList(
     const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes);
     if (!customTable) return;
 
+    setMainLoadingState(compareRoot, false);
+    setNativeEmptySuppressed(false);
     compareRoot.style.display = 'none';
     disableNativeScrollers(compareRoot);
 
@@ -332,6 +379,7 @@ export async function loadAllEntriesViaMediaList(
   } catch (err) {
     if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
       state.loadFailed = true;
+      setNativeEmptySuppressed(false);
       ctx.log.error('CompareView getMediaList error:', err);
     }
   } finally {
@@ -342,6 +390,10 @@ export async function loadAllEntriesViaMediaList(
     if (state.loadAbortState === abortState && !abortState.abort) {
       state.isLoadingAll = false;
       state.loadAbortState = null;
+      setMainLoadingState(compareRoot, false);
+      if (!state.isCompareLoaded) {
+        setNativeEmptySuppressed(false);
+      }
       if (state.prefetchRelease) {
         state.prefetchRelease();
         state.prefetchRelease = null;

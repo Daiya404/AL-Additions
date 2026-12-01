@@ -282,12 +282,15 @@ export function cachedFetch(
       fastLoadLog?.debug('Cache HIT (24h storage):', getTaxonomyKind(parsed));
       const HeadersCtor = win.Headers || Headers;
       const ResponseCtor = win.Response || Response;
-      return Promise.resolve(
+      emitRequestPhase(job);
+      return finalizeGraphqlResponse(
         new ResponseCtor(storedTax.text, {
           status: storedTax.status || 200,
           statusText: storedTax.statusText || 'OK',
           headers: new HeadersCtor(storedTax.headers)
-        })
+        }),
+        job,
+        init?.signal
       );
     }
   }
@@ -299,7 +302,8 @@ export function cachedFetch(
       isMediaListQuery(parsed) ? 'MediaListCollection' : 'GraphQL query',
       `${Math.round((now - cached.time) / 1000)}s old`
     );
-    return Promise.resolve(toResponse(cached.snap));
+    emitRequestPhase(job);
+    return finalizeGraphqlResponse(toResponse(cached.snap), job, init?.signal);
   }
 
   type SnapshotResult = { snap: any; cacheable: boolean };
@@ -310,17 +314,20 @@ export function cachedFetch(
       'Attached to in-flight request:',
       isMediaListQuery(parsed) ? 'MediaListCollection' : 'GraphQL query'
     );
+    emitRequestPhase(job);
     return abortable(
       flying.then(
         (result) => {
-          if (result) return toResponse(result.snap);
+          if (result) return finalizeGraphqlResponse(toResponse(result.snap), job, init?.signal);
           if (init?.signal?.aborted) {
             throw (init.signal as any).reason ?? new DOMException('The operation was aborted.', 'AbortError');
           }
           if (Date.now() < pausedUntil) {
             throw new Error('FastLoad paused due to rate limit');
           }
-          return nativeFetch(input, init);
+          return trackedNativeFetch(nativeFetch, job, input, init, false).then((res) =>
+            finalizeGraphqlResponse(res, job, init?.signal)
+          );
         },
         (err: any) => {
           if (init?.signal?.aborted) {
@@ -329,7 +336,9 @@ export function cachedFetch(
           if (Date.now() < pausedUntil) {
             throw err;
           }
-          return nativeFetch(input, init);
+          return trackedNativeFetch(nativeFetch, job, input, init, false).then((res) =>
+            finalizeGraphqlResponse(res, job, init?.signal)
+          );
         }
       ),
       init?.signal
@@ -345,7 +354,7 @@ export function cachedFetch(
     'key:',
     key
   );
-  const original = trackedNativeFetch(nativeFetch, job, input, init);
+  const original = trackedNativeFetch(nativeFetch, job, input, init, false);
 
   const snapshot: Promise<SnapshotResult | null> = original.then(async (res: Response) => {
     note429(res);
@@ -399,25 +408,129 @@ export function cachedFetch(
     }
   );
 
-  if (!stale) return original;
+  const finalPromise = !stale
+    ? original
+    : original.then(
+        (res: Response) => {
+          if (res.status === 429 || res.status >= 500) {
+            stats.staleServed++;
+            return toResponse(stale, res);
+          }
+          return res;
+        },
+        (err: any) => {
+          if (init?.signal?.aborted || err?.name === 'AbortError') throw err;
+          stats.staleServed++;
+          return toResponse(stale);
+        }
+      );
 
-  return original.then(
-    (res: Response) => {
-      if (res.status === 429 || res.status >= 500) {
-        stats.staleServed++;
-        return toResponse(stale, res);
-      }
-      return res;
-    },
-    (err: any) => {
-      if (init?.signal?.aborted || err?.name === 'AbortError') throw err;
-      stats.staleServed++;
-      return toResponse(stale);
-    }
-  );
+  return finalPromise.then((res: Response) => finalizeGraphqlResponse(res, job, init?.signal));
 }
 
-function trackedNativeFetch(nativeFetch: any, job: any, input: any, init?: RequestInit): Promise<Response> {
+function emitRequestPhase(job: { desc: { url: string }; parsed: any }): void {
+  if (!coreHooks?.hasGqlFetchSubscribers()) return;
+  const { desc, parsed } = job;
+  const query = String(parsed?.query || '');
+  if (!query) return;
+  const variables = parsed?.variables && typeof parsed.variables === 'object' ? parsed.variables : {};
+  const operationName = typeof parsed?.operationName === 'string' ? parsed.operationName : undefined;
+  coreHooks.emitGqlFetch({
+    phase: 'request',
+    url: String(desc?.url || ''),
+    query,
+    variables,
+    operationName
+  });
+}
+
+async function finalizeGraphqlResponse(
+  res: Response,
+  job: { desc: { url: string }; parsed: any },
+  signal?: AbortSignal | null
+): Promise<Response> {
+  const hasInterceptors = Boolean(coreHooks?.hasGqlInterceptors());
+  const hasSubscribers = Boolean(coreHooks?.hasGqlFetchSubscribers());
+  if (!hasInterceptors && !hasSubscribers) return res;
+  if (!res || res.bodyUsed || typeof res.clone !== 'function') return res;
+
+  const { desc, parsed } = job;
+  const query = String(parsed?.query || '');
+  if (!query) return res;
+  const variables = parsed?.variables && typeof parsed.variables === 'object' ? parsed.variables : {};
+  const operationName = typeof parsed?.operationName === 'string' ? parsed.operationName : undefined;
+  const url = String(desc?.url || '');
+
+  let json: any = null;
+  let parsedOk = false;
+  try {
+    json = await res.clone().json();
+    parsedOk = json !== null && typeof json === 'object';
+  } catch {}
+
+  let finalRes = res;
+  let finalData = parsedOk ? json?.data : undefined;
+  let finalErrors: readonly { message?: string; [key: string]: any }[] | undefined =
+    parsedOk && Array.isArray(json?.errors) ? json.errors : undefined;
+
+  if (hasInterceptors && parsedOk && coreHooks) {
+    const patched = await coreHooks.applyGqlInterceptors({
+      url,
+      query,
+      variables,
+      operationName,
+      status: res.status,
+      ok: res.ok,
+      data: finalData,
+      errors: finalErrors,
+      signal: signal ?? undefined
+    });
+    if (patched) {
+      if (patched.data !== undefined) finalData = patched.data;
+      if (patched.errors !== undefined) finalErrors = patched.errors;
+      const HeadersCtor = win.Headers || Headers;
+      const ResponseCtor = win.Response || Response;
+      const headers = new HeadersCtor();
+      try {
+        for (const [k, v] of (res.headers as any).entries()) {
+          if (!SKIP_HEADERS.test(k)) headers.set(k, v);
+        }
+      } catch {}
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+      const bodyObj: Record<string, any> = { data: finalData };
+      if (finalErrors !== undefined) bodyObj.errors = finalErrors;
+      finalRes = new ResponseCtor(JSON.stringify(bodyObj), {
+        status: res.status || 200,
+        statusText: res.statusText || 'OK',
+        headers
+      });
+    }
+  }
+
+  if (hasSubscribers && coreHooks) {
+    coreHooks.emitGqlFetch({
+      phase: 'response',
+      url,
+      query,
+      variables,
+      operationName,
+      status: finalRes.status,
+      ok: finalRes.ok,
+      data: finalData,
+      errors: finalErrors
+    });
+  }
+
+  return finalRes;
+}
+
+function trackedNativeFetch(
+  nativeFetch: any,
+  job: any,
+  input: any,
+  init?: RequestInit,
+  emitResponseAsync = true
+): Promise<Response> {
   const subscribeActive = coreHooks?.hasGqlFetchSubscribers();
   const { desc, parsed } = job;
   const query = String(parsed?.query || '');
@@ -437,7 +550,7 @@ function trackedNativeFetch(nativeFetch: any, job: any, input: any, init?: Reque
 
   const p: Promise<Response> = nativeFetch(input, init);
 
-  if (subscribeActive && query) {
+  if (emitResponseAsync && subscribeActive && query) {
     p.then(
       async (res: Response) => {
         let data: any = undefined;
@@ -484,7 +597,7 @@ export function installGraphQLLayer(yielded: () => boolean): () => void {
 
     if (job.mutation) {
       clearGlobalCache();
-      const p = trackedNativeFetch(nativeFetch, job, input, init);
+      const p = trackedNativeFetch(nativeFetch, job, input, init, true);
       p.then(
         (res: Response) => {
           note429(res);
@@ -495,9 +608,10 @@ export function installGraphQLLayer(yielded: () => boolean): () => void {
       return p;
     }
     if (job.bypass) {
-      const p = trackedNativeFetch(nativeFetch, job, input, init);
-      p.then(note429, () => {});
-      return p;
+      return trackedNativeFetch(nativeFetch, job, input, init, false).then((res: Response) => {
+        note429(res);
+        return finalizeGraphqlResponse(res, job, init?.signal);
+      });
     }
     return cachedFetch(nativeFetch, job, input, init, (init as any)?.__alfl);
   };

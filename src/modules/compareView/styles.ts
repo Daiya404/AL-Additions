@@ -141,6 +141,28 @@ export const COMPARE_CSS = `
       @keyframes ala-compare-spin {
         to { transform: rotate(360deg); }
       }
+      html.ala-compare-suppress-native-empty .compare:not(#ala-compare-table) .no-results,
+      .ala-compare-main.ala-is-loading .compare:not(#ala-compare-table) .no-results {
+        display: none !important;
+      }
+      .ala-compare-loading-box {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 40px 20px;
+        text-align: center;
+        color: rgb(var(--color-text-lighter));
+        font-size: 1.4rem;
+        background: rgb(var(--color-foreground));
+        border-radius: 4px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+      }
+      .ala-compare-loading-box .ala-compare-spinner {
+        width: 16px;
+        height: 16px;
+      }
       .ala-compare-empty {
         padding: 40px 20px;
         text-align: center;
@@ -174,10 +196,41 @@ export const COMPARE_CSS = `
       .entry.header > div.title {
         justify-content: flex-start;
       }
+      #ala-compare-table .entry:not(.header) > div.title.ala-has-cover {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+      }
+      #ala-compare-table .ala-compare-cover {
+        width: 24px;
+        height: 34px;
+        flex: 0 0 24px;
+        object-fit: cover;
+        border-radius: 3px;
+        display: block;
+        background: rgba(var(--color-text-lighter), 0.12);
+      }
+      #ala-compare-table .entry:not(.header) > div.title.ala-has-cover > a {
+        min-width: 0;
+        flex: 1 1 auto;
+        overflow-wrap: anywhere;
+      }
       @media (max-width: 760px) {
         .entry.header > div.status,
         .entry .status {
           display: none !important;
+        }
+        #ala-compare-table .entry:not(.header) > div.title.ala-has-cover {
+          gap: 7px;
+          padding-top: 4px;
+          padding-bottom: 4px;
+        }
+        #ala-compare-table .ala-compare-cover {
+          width: 20px;
+          height: 28px;
+          flex-basis: 20px;
         }
       }
       .ala-header-wrap {
@@ -238,6 +291,7 @@ export const COMPARE_CSS = `
         }
         .ala-compare-wrap {
           flex-direction: column;
+          align-items: stretch;
           gap: 16px;
           margin-top: 18px;
         }
@@ -245,6 +299,10 @@ export const COMPARE_CSS = `
           width: 100%;
           flex: none;
           position: static;
+        }
+        .ala-compare-main {
+          width: 100%;
+          flex: none;
         }
         .ala-compare-card {
           padding: 0;

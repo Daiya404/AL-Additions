@@ -1,4 +1,9 @@
-import type { CleanupFn } from '../../types';
+import type { CleanupFn, GqlFetchEvent } from '../../types';
+import {
+  extractRpcPayloadData,
+  isSearchCandidateRpc,
+  patchRpcResultWithGqlData
+} from '../../utils/rpcPayload';
 import {
   win,
   coreHooks,
@@ -51,6 +56,7 @@ export const workerPending = new WeakMap<
   >
 >();
 export const watched = new WeakSet<object>();
+export const bypassWorkerMessages = new WeakSet<object>();
 export let workerUrl: string | null = null;
 export let workerOpts: any;
 export let WorkerCtor: any = null;
@@ -136,10 +142,135 @@ export function extractUsersFromRpcResult(res: any) {
   });
 }
 
+function attachWatchedWorker(w: any): void {
+  if (!w || typeof w !== 'object' || watched.has(w)) return;
+  watched.add(w);
+  try {
+    const prevOnMsg = typeof w.onmessage === 'function' ? w.onmessage : null;
+    if (prevOnMsg) {
+      w.onmessage = null;
+      w.addEventListener('message', onIn);
+      w.onmessage = prevOnMsg;
+    } else {
+      w.addEventListener('message', onIn);
+    }
+  } catch {
+    try {
+      w.addEventListener?.('message', onIn);
+    } catch {}
+  }
+}
+
+function dispatchWorkerMessage(worker: any, msg: any): void {
+  if (msg && typeof msg === 'object') {
+    bypassWorkerMessages.add(msg);
+  }
+  const MessageEventCtor = win.MessageEvent || MessageEvent;
+  try {
+    worker.dispatchEvent(new MessageEventCtor('message', { data: msg }));
+  } catch {
+    const ev: any = (win.document || document).createEvent('Event');
+    ev.initEvent('message', false, false);
+    ev.data = msg;
+    worker.dispatchEvent(ev);
+  }
+}
+
+function deliverWorkerReplyWithHooks(
+  worker: any,
+  replyMsg: any,
+  meta: { url: string; query: string; variables: Record<string, any>; operationName?: string },
+  evToStop?: MessageEvent
+): boolean {
+  const hasInterceptors = Boolean(coreHooks?.hasGqlInterceptors());
+  const hasListeners = Boolean(coreHooks?.hasGqlFetchSubscribers());
+  if ((!hasInterceptors && !hasListeners) || !meta.query) {
+    return false;
+  }
+
+  const errors: GqlFetchEvent['errors'] =
+    replyMsg.error != null
+      ? [{ message: String(replyMsg.error) }]
+      : Array.isArray(replyMsg.result?.errors)
+      ? replyMsg.result.errors
+      : undefined;
+  const extracted =
+    replyMsg.error == null
+      ? extractRpcPayloadData(replyMsg.result, meta.query)
+      : { gqlData: undefined, isNormalized: false };
+  const shouldIntercept =
+    hasInterceptors &&
+    replyMsg.error == null &&
+    extracted.gqlData !== undefined &&
+    isSearchCandidateRpc(meta.query, meta.variables);
+
+  if (shouldIntercept) {
+    evToStop?.stopImmediatePropagation();
+    void (async () => {
+      let finalData = extracted.gqlData;
+      let finalErrors = errors;
+      let outMsg: any = replyMsg;
+      try {
+        const patched = await coreHooks!.applyGqlInterceptors({
+          url: meta.url,
+          query: meta.query,
+          variables: meta.variables,
+          operationName: meta.operationName,
+          status: 200,
+          ok: true,
+          data: extracted.gqlData,
+          errors
+        });
+        if (patched) {
+          if (patched.data !== undefined) finalData = patched.data;
+          if (patched.errors !== undefined) finalErrors = patched.errors;
+          const patchedResult = patchRpcResultWithGqlData(replyMsg.result, finalData, extracted);
+          outMsg = { ...replyMsg, result: patchedResult };
+        }
+      } catch (e) {
+        fastLoadRpcLog?.debug('Worker RPC interceptor failed:', e);
+      }
+
+      if (hasListeners) {
+        coreHooks!.emitGqlFetch({
+          phase: 'response',
+          url: meta.url,
+          query: meta.query,
+          variables: meta.variables,
+          operationName: meta.operationName,
+          status: replyMsg.error == null ? 200 : 500,
+          ok: replyMsg.error == null,
+          data: finalData,
+          errors: finalErrors
+        });
+      }
+
+      dispatchWorkerMessage(worker, outMsg);
+    })();
+    return true;
+  }
+
+  if (hasListeners) {
+    coreHooks!.emitGqlFetch({
+      phase: 'response',
+      url: meta.url,
+      query: meta.query,
+      variables: meta.variables,
+      operationName: meta.operationName,
+      status: replyMsg.error == null ? 200 : 500,
+      ok: replyMsg.error == null,
+      data: extracted.gqlData,
+      errors
+    });
+  }
+  return false;
+}
+
 export const onIn = function (this: any, ev: MessageEvent) {
   if (isWorkerInactive()) return;
   const d: any = ev.data;
   if (!d || d.type !== 'RPC') return;
+  if (typeof d === 'object' && bypassWorkerMessages.has(d)) return;
   const id = String(d.id);
   const worker = (ev.currentTarget || ev.target || this) as any;
   const pMap = workerPending.get(worker);
@@ -203,6 +334,19 @@ export const onIn = function (this: any, ev: MessageEvent) {
       }
       while (rpcCache.size > RPC_MAX_ENTRIES) rpcCache.delete(rpcCache.keys().next().value as string);
     });
+  }
+  if (p.query) {
+    deliverWorkerReplyWithHooks(
+      worker,
+      d,
+      {
+        url: p.url || '/graphql',
+        query: p.query,
+        variables: p.variables || {},
+        operationName: p.operationName
+      },
+      ev
+    );
   }
 };
 
@@ -431,6 +575,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
   activeYielded = yielded;
   let hookDisposed = false;
   const isInactive = () => hookDisposed || workerDisposed || yielded();
+  const releaseWorkerOwner = coreHooks?.markWorkerOwner(true);
 
   let pageWin: any = null;
   let origCtor: any = null;
@@ -446,7 +591,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
     if (origCtor && !(origCtor as any).__alfl_ctor_hooked) {
       try {
         ProxiedWorker = function (this: any, scriptURL: string | URL, options?: WorkerOptions) {
-          const instance = Reflect.construct(origCtor, [scriptURL, options], new.target || ProxiedWorker);
+          const instance = options !== undefined ? new origCtor(scriptURL, options) : new origCtor(scriptURL);
           if (!isInactive()) {
             const urlStr = String(scriptURL || '');
             if (urlStr.includes('worker.js') && !urlStr.includes('cloudflare')) {
@@ -457,10 +602,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
               workerOpts = options;
               fastLoadRpcLog?.debug('Page worker created:', urlStr);
             }
-            if (!watched.has(instance)) {
-              watched.add(instance);
-              instance.addEventListener('message', onIn);
-            }
+            attachWatchedWorker(instance);
           }
           return instance;
         } as any;
@@ -529,10 +671,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
             }, 0);
             return;
           }
-          if (!watched.has(this)) {
-            watched.add(this);
-            this.addEventListener('message', onIn);
-          }
+          attachWatchedWorker(this);
           const h = data.params[3] || {};
           const a = h.Authorization ?? h.authorization;
           if (a && /^Bearer\s+/i.test(String(a)) && !coreHooks?.isSessionClearing()) {
@@ -540,6 +679,12 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
             coreHooks?.setAuthHeader(lastAuth);
           }
           const q = { query: data.params[1], variables: data.params[2] };
+          const queryStr = String(q.query || '');
+          const varsObj = q.variables && typeof q.variables === 'object' ? q.variables : {};
+          const opMatch = queryStr.match(/^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/);
+          const operationName = opMatch ? opMatch[1] : undefined;
+          const url = String(data.params[0] || '/graphql');
+          const rpcMeta = { url, query: queryStr, variables: varsObj, operationName };
           const mlcInfo = resolveMediaListQuery(q);
           const unfilteredMediaList = mlcInfo.canonical;
           if (unfilteredMediaList && !mlcInfo.hasInlineLiterals) {
@@ -559,11 +704,6 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
           }
           if (isMutation(q)) {
             clearGlobalCache();
-            const queryStr = String(q.query || '');
-            const varsObj = q.variables && typeof q.variables === 'object' ? q.variables : {};
-            const opMatch = queryStr.match(/^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/);
-            const operationName = opMatch ? opMatch[1] : undefined;
-            const url = String(data.params[0] || '/graphql');
             if (coreHooks?.hasGqlFetchSubscribers() && queryStr) {
               coreHooks.emitGqlFetch({
                 phase: 'request',
@@ -579,114 +719,143 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
               workerPending.set(this, pMap);
             }
             pMap.set(id, { key: null, mutation: true, url, query: queryStr, variables: varsObj, operationName });
-          } else if (!isVolatile(q)) {
-            const key = rpcKey(data.params);
-            const label = String(q.query).replace(/\s+/g, ' ').slice(0, 50);
-            let hit: any = null;
-            let flying: any = null;
-            let extraKeys: string[] | undefined;
+          } else {
+            if (coreHooks?.hasGqlFetchSubscribers() && queryStr) {
+              coreHooks.emitGqlFetch({
+                phase: 'request',
+                url,
+                query: queryStr,
+                variables: varsObj,
+                operationName
+              });
+            }
+            if (!isVolatile(q)) {
+              const key = rpcKey(data.params);
+              const label = String(q.query).replace(/\s+/g, ' ').slice(0, 50);
+              let hit: any = null;
+              let flying: any = null;
+              let extraKeys: string[] | undefined;
 
-            if (unfilteredMediaList) {
-              let { type = 'ANIME', userId, userName } = mlcInfo.vars;
+              if (unfilteredMediaList) {
+                let { type = 'ANIME', userId, userName } = mlcInfo.vars;
 
-              if (!userName && userId) {
-                userName = idToUserMap.get(userId);
-              }
-              if (!userId && userName) {
-                userId = userMap.get(userName.toLowerCase());
-              }
+                if (!userName && userId) {
+                  userName = idToUserMap.get(userId);
+                }
+                if (!userId && userName) {
+                  userId = userMap.get(userName.toLowerCase());
+                }
 
-              extraKeys = [...new Set([key, ...getMediaListKeys(type || 'ANIME', userId, userName)])];
-              for (const k of extraKeys) {
-                if (!hit) {
-                  const h = rpcCache.get(k);
-                  if (h && h.time >= freshFloor && Date.now() - h.time < 5 * 60_000) {
-                    hit = h;
+                extraKeys = [...new Set([key, ...getMediaListKeys(type || 'ANIME', userId, userName)])];
+                for (const k of extraKeys) {
+                  if (!hit) {
+                    const h = rpcCache.get(k);
+                    if (h && h.time >= freshFloor && Date.now() - h.time < 5 * 60_000) {
+                      hit = h;
+                    }
+                  }
+                  if (!flying) {
+                    const f = rpcInflight.get(k);
+                    if (f) flying = f;
                   }
                 }
-                if (!flying) {
-                  const f = rpcInflight.get(k);
-                  if (f) flying = f;
+              } else {
+                const rpcTtl =
+                  isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q)
+                    ? 5 * 60_000
+                    : isUserQuery(q)
+                    ? 60_000
+                    : 15_000;
+                const h = rpcCache.get(key);
+                if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) {
+                  hit = h;
                 }
+                flying = rpcInflight.get(key);
               }
-            } else {
-              const rpcTtl =
-                isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q)
-                  ? 5 * 60_000
-                  : isUserQuery(q)
-                  ? 60_000
-                  : 15_000;
-              const h = rpcCache.get(key);
-              if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) {
-                hit = h;
-              }
-              flying = rpcInflight.get(key);
-            }
 
-            if (hit) {
-              stats.cacheHits++;
-              fastLoadRpcLog?.debug('HIT', label, `${Math.round((Date.now() - hit.time) / 1000)}s old`);
-              const worker = this;
-              const reply = { ...clone(hit.msg), id: data.id };
-              const MessageEventCtor = win.MessageEvent || MessageEvent;
-              let dispatched = false;
-              setTimeout(() => {
-                if (dispatched) return;
-                dispatched = true;
-                if (isInactive()) {
-                  origPost.apply(worker, [data, ...rest] as any);
-                  return;
-                }
-                worker.dispatchEvent(new MessageEventCtor('message', { data: reply }));
-              }, 0);
-              return;
-            }
-
-            if (flying) {
-              stats.deduped++;
-              fastLoadRpcLog?.debug('Attached to in-flight prefetch:', label);
-              const worker = this;
-              const replyId = data.id;
-              let dispatched = false;
-              const forwardOriginal = () => {
-                if (dispatched) return;
-                dispatched = true;
-                origPost.apply(worker, [data, ...rest] as any);
-              };
-              flying.promise.then(
-                (msg: any) => {
+              if (hit) {
+                stats.cacheHits++;
+                fastLoadRpcLog?.debug('HIT', label, `${Math.round((Date.now() - hit.time) / 1000)}s old`);
+                const worker = this;
+                const reply = { ...clone(hit.msg), id: data.id };
+                let dispatched = false;
+                setTimeout(() => {
                   if (dispatched) return;
+                  dispatched = true;
                   if (isInactive()) {
-                    forwardOriginal();
+                    origPost.apply(worker, [data, ...rest] as any);
                     return;
                   }
-                  fastLoadRpcLog?.debug('In-flight prefetch delivered to page:', label);
-                  const reply = { ...clone(msg), id: replyId };
-                  const MessageEventCtor = win.MessageEvent || MessageEvent;
-                  setTimeout(() => {
+                  if (!deliverWorkerReplyWithHooks(worker, reply, rpcMeta)) {
+                    dispatchWorkerMessage(worker, reply);
+                  }
+                }, 0);
+                return;
+              }
+
+              if (flying) {
+                stats.deduped++;
+                fastLoadRpcLog?.debug('Attached to in-flight prefetch:', label);
+                const worker = this;
+                const replyId = data.id;
+                let dispatched = false;
+                const forwardOriginal = () => {
+                  if (dispatched) return;
+                  dispatched = true;
+                  origPost.apply(worker, [data, ...rest] as any);
+                };
+                flying.promise.then(
+                  (msg: any) => {
                     if (dispatched) return;
                     if (isInactive()) {
                       forwardOriginal();
                       return;
                     }
-                    dispatched = true;
-                    worker.dispatchEvent(new MessageEventCtor('message', { data: reply }));
-                  }, 0);
-                },
-                () => {
-                  forwardOriginal();
-                }
-              );
-              return;
-            }
+                    fastLoadRpcLog?.debug('In-flight prefetch delivered to page:', label);
+                    const reply = { ...clone(msg), id: replyId };
+                    setTimeout(() => {
+                      if (dispatched) return;
+                      if (isInactive()) {
+                        forwardOriginal();
+                        return;
+                      }
+                      dispatched = true;
+                      if (!deliverWorkerReplyWithHooks(worker, reply, rpcMeta)) {
+                        dispatchWorkerMessage(worker, reply);
+                      }
+                    }, 0);
+                  },
+                  () => {
+                    forwardOriginal();
+                  }
+                );
+                return;
+              }
 
-            fastLoadRpcLog?.debug('MISS', label, JSON.stringify(q.variables).slice(0, 80));
-            let pMap = workerPending.get(this);
-            if (!pMap) {
-              pMap = new Map();
-              workerPending.set(this, pMap);
+              fastLoadRpcLog?.debug('MISS', label, JSON.stringify(q.variables).slice(0, 80));
+              let pMap = workerPending.get(this);
+              if (!pMap) {
+                pMap = new Map();
+                workerPending.set(this, pMap);
+              }
+              pMap.set(id, {
+                key,
+                mutation: false,
+                epoch: rpcEpoch,
+                extraKeys,
+                url,
+                query: queryStr,
+                variables: varsObj,
+                operationName
+              });
+            } else if ((coreHooks?.hasGqlFetchSubscribers() || coreHooks?.hasGqlInterceptors()) && queryStr) {
+              let pMap = workerPending.get(this);
+              if (!pMap) {
+                pMap = new Map();
+                workerPending.set(this, pMap);
+              }
+              pMap.set(id, { key: null, mutation: false, url, query: queryStr, variables: varsObj, operationName });
             }
-            pMap.set(id, { key, mutation: false, epoch: rpcEpoch, extraKeys });
           }
         }
       } catch {
@@ -723,5 +892,6 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
     if (WorkerCtor === origCtor) {
       WorkerCtor = null;
     }
+    releaseWorkerOwner?.();
   };
 }

@@ -1021,3 +1021,170 @@ describe('IMP-16: Multi-owner CoreHooks.markFetchOwner leases', () => {
     }
   });
 });
+
+describe('CoreHooks.interceptGql', () => {
+  it('awaits interceptors on fallback fetch, replaces response before emitGqlFetch response, and restores window.fetch cleanly', async () => {
+    const origWinFetch = window.fetch;
+    const { CoreHooks } = await loadFreshBus();
+
+    const baseFetch = vi.fn(async () => {
+      return new Response(JSON.stringify({ data: { Page: { media: [] } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'content-length': '29' }
+      });
+    });
+
+    const events: any[] = [];
+    let unsubListener: (() => void) | null = null;
+    let unsubInterceptor: (() => void) | null = null;
+
+    try {
+      window.fetch = baseFetch as any;
+      unsubListener = CoreHooks.onGqlFetch((ev) => events.push(ev));
+      unsubInterceptor = CoreHooks.interceptGql(async (ctx) => {
+        if (!ctx.variables.search) return;
+        await Promise.resolve();
+        return {
+          data: {
+            Page: {
+              media: [{ id: 154587, title: { userPreferred: 'Sousou no Frieren' } }]
+            }
+          }
+        };
+      });
+
+      const res = await window.fetch('https://anilist.co/graphql', {
+        method: 'POST',
+        body: JSON.stringify({
+          query: 'query ($search: String) { Page { media(search: $search) { id } } }',
+          variables: { search: 'Freiren' }
+        })
+      });
+
+      const body = await res.json();
+      expect(body.data.Page.media).toEqual([{ id: 154587, title: { userPreferred: 'Sousou no Frieren' } }]);
+      expect(events.filter((e) => e.phase === 'response')[0].data.Page.media).toHaveLength(1);
+
+      unsubInterceptor();
+      unsubInterceptor = null;
+      expect(CoreHooks.hasGqlInterceptors()).toBe(false);
+
+      unsubListener();
+      unsubListener = null;
+      expect(window.fetch).toBe(baseFetch);
+    } finally {
+      unsubInterceptor?.();
+      unsubListener?.();
+      window.fetch = origWinFetch;
+    }
+  });
+
+  it('intercepts normalized Worker RPC search queries on fallback Worker and yields cleanly to markWorkerOwner(true)', async () => {
+    const origWorker = (window as any).Worker;
+    const { CoreHooks } = await loadFreshBus();
+
+    class MockWorker extends EventTarget {
+      private _onMsg: ((ev: MessageEvent) => void) | null = null;
+      get onmessage() {
+        return this._onMsg;
+      }
+      set onmessage(fn: ((ev: MessageEvent) => void) | null) {
+        if (this._onMsg) this.removeEventListener('message', this._onMsg as EventListener);
+        this._onMsg = fn;
+        if (fn) this.addEventListener('message', fn as EventListener);
+      }
+      postMessage(data: any) {
+        queueMicrotask(() => {
+          this.dispatchEvent(
+            new MessageEvent('message', {
+              data: {
+                type: 'RPC',
+                id: data.id,
+                result: {
+                  entities: {
+                    page: {
+                      'search-anime': {
+                        pageInfo: { total: 0, hasNextPage: true },
+                        pageData: []
+                      }
+                    }
+                  },
+                  result: 'search-anime'
+                }
+              }
+            })
+          );
+        });
+      }
+      terminate() {}
+    }
+
+    let unsubListener: (() => void) | null = null;
+    let unsubInterceptor: (() => void) | null = null;
+    let releaseOwner: (() => void) | null = null;
+
+    try {
+      (window as any).Worker = MockWorker;
+      const events: any[] = [];
+      unsubListener = CoreHooks.onGqlFetch((ev) => events.push(ev));
+      unsubInterceptor = CoreHooks.interceptGql(async (ctx) => {
+        if (!ctx.variables.search) return;
+        await Promise.resolve();
+        return {
+          data: {
+            Page: {
+              pageInfo: { total: 1, hasNextPage: false },
+              media: [{ id: 154587, title: { userPreferred: 'Sousou no Frieren' } }]
+            }
+          }
+        };
+      });
+
+      const worker = new (window as any).Worker('/app.worker.js');
+      const seenByPage: any[] = [];
+      worker.onmessage = (ev: MessageEvent) => seenByPage.push(ev.data);
+
+      worker.postMessage({
+        type: 'RPC',
+        id: 'search-1',
+        method: 'fetch',
+        params: [
+          '/graphql',
+          'query ($page: Int, $search: String) { Page(page: $page) { pageInfo { total hasNextPage } media(type: ANIME, search: $search) { id title { userPreferred } } } }',
+          { page: 1, search: 'Freiren' },
+          {}
+        ]
+      });
+
+      await vi.waitFor(() => {
+        expect(seenByPage).toHaveLength(1);
+      });
+
+      expect(seenByPage[0].result.entities.page['search-anime'].pageData).toEqual([154587]);
+      expect(seenByPage[0].result.entities.media['154587'].title.userPreferred).toBe('Sousou no Frieren');
+      expect(seenByPage[0].result.entities.page['search-anime'].pageInfo.hasNextPage).toBe(false);
+      expect(events.filter((e) => e.phase === 'response')[0].data.Page.media).toHaveLength(1);
+
+      // Claiming Worker ownership uninstalls fallback Worker
+      releaseOwner = CoreHooks.markWorkerOwner(true);
+      expect((window as any).__alaCoreMirror?.workerOwner).toBe(true);
+      expect((window as any).Worker).toBe(MockWorker);
+
+      releaseOwner();
+      releaseOwner = null;
+      expect((window as any).__alaCoreMirror?.workerOwner).toBe(false);
+      expect((window as any).Worker).not.toBe(MockWorker);
+
+      unsubInterceptor();
+      unsubInterceptor = null;
+      unsubListener();
+      unsubListener = null;
+      expect((window as any).Worker).toBe(MockWorker);
+    } finally {
+      releaseOwner?.();
+      unsubInterceptor?.();
+      unsubListener?.();
+      (window as any).Worker = origWorker;
+    }
+  });
+});
