@@ -25,557 +25,452 @@ on:
 permissions:
   issues: write
 
+# One run at a time per issue. GitHub keeps only the newest *pending* run, so
+# intermediate events can be dropped. That is fine: every run reconciles the
+# full current state (issue + all comments) instead of trusting its own event.
 concurrency:
   group: issue-monitor-${{ github.repository }}-${{ github.event.issue.number }}
   cancel-in-progress: false
 
 jobs:
-  sync:
-    name: Synchronize GitHub issue with Discord
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  monitor:
+    name: Synchronize issue with Discord
 
+    # Skip PRs and anything written by bots (including our own bookkeeping
+    # comment). Identity is checked by account type, not by comment text, so
+    # nobody can silence their comment by pasting a magic string.
     if: >-
-      ${{
-        github.event.issue.pull_request == null &&
-        (
-          github.event_name != 'issue_comment' ||
-          github.event.comment.user.type != 'Bot'
-        )
-      }}
+      github.event.issue.pull_request == null &&
+      (
+        github.event_name != 'issue_comment' ||
+        github.event.comment.user.type != 'Bot'
+      )
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-      - name: Validate configuration
-        shell: bash
+      - name: Synchronize with Discord
+        uses: actions/github-script@v7
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: |
-          set -euo pipefail
+          # Optional. A bot token (Manage Threads in the forum) enables thread
+          # rename + archive-on-close, which webhooks cannot do.
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          # 'true' = Components V2 layout, 'false' = classic embed.
+          # Pick once; a message cannot be switched back from V2 to embed.
+          USE_COMPONENTS_V2: "true"
+          # Optional comma list (OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR,...).
+          # Empty = mirror everyone.
+          ALLOWED_ASSOCIATIONS: ""
+        with:
+          script: |
+            const WEBHOOK_RE = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[\w-]+$/;
+            const WEBHOOK = (process.env.WEBHOOK_URL || '').trim();
+            const BOT_TOKEN = (process.env.DISCORD_BOT_TOKEN || '').trim();
+            const USE_V2 = process.env.USE_COMPONENTS_V2 === 'true';
+            const ALLOWED = (process.env.ALLOWED_ASSOCIATIONS || '')
+              .split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
 
-          if [[ -z "${WEBHOOK_URL:-}" ]]; then
-            echo "::error::Missing DISCORD_WEBHOOK_URL secret."
-            exit 1
-          fi
+            const BOT_LOGIN = 'github-actions[bot]';
+            const STATE_TAG = 'issue-monitor:v2';
+            const {owner, repo} = context.repo;
+            const repoFull = `${owner}/${repo}`;
+            const issue_number = context.payload.issue.number;
+            const V2_FLAG = 1 << 15;
 
-          if [[ ! "$WEBHOOK_URL" =~ ^https://discord\.com/api/webhooks/([0-9]+)/([^/?#]+)$ ]]; then
-            echo "::error::Invalid Discord webhook URL."
-            exit 1
-          fi
+            if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is missing.');
+            if (!WEBHOOK_RE.test(WEBHOOK)) throw new Error('DISCORD_WEBHOOK_URL is not a valid Discord webhook URL.');
 
-      - name: Find existing Discord mappings
-        id: mapping
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          COMMENT_ID: ${{ github.event.comment.id || '' }}
+            // ---------------------------------------------------------------
+            // Text helpers
+            // ---------------------------------------------------------------
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const oneLine = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 
-        run: |
-          set -euo pipefail
+            const clip = (s, max) => {
+              s = String(s ?? '');
+              if (s.length <= max) return s;
+              let out = s.slice(0, max - 1);
+              if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+              return out + '…';
+            };
 
-          # Retrieve all issue comments, including older mapping comments.
-          COMMENTS=$(gh api --paginate \
-            "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
-            | jq -s 'add')
+            // Truncate markdown without leaving a code fence open.
+            const truncateMarkdown = (text, max) => {
+              if (text.length <= max) return text;
+              let cut = text.slice(0, max - 8);
+              if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+              if ((cut.match(/```/g) || []).length % 2 === 1) cut += '\n```';
+              return cut + '…';
+            };
 
-          # Find the Discord forum thread and original issue message.
-          ISSUE_MARKER=$(printf '%s' "$COMMENTS" | jq -r '
-            [
-              .[]
-              | select(
-                  (.body // "")
-                  | contains("<!-- issue-monitor:v1 ")
-                )
-            ]
-            | last
-            | .body // empty
-          ')
+            // Drop issue-template HTML comments, turn images into links.
+            const clean = t => String(t ?? '')
+              .replace(/\r\n/g, '\n')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, alt, url) => `[${alt || 'image'}](${url})`)
+              .replace(/\n{3,}/g, '\n\n')
+              .trim();
 
-          THREAD_ID=""
-          ISSUE_MESSAGE_ID=""
+            const permitted = assoc => ALLOWED.length === 0 || ALLOWED.includes(String(assoc || '').toUpperCase());
 
-          if [[ "$ISSUE_MARKER" =~ thread_id=([0-9]+)\ message_id=([0-9]+) ]]; then
-            THREAD_ID="${BASH_REMATCH[1]}"
-            ISSUE_MESSAGE_ID="${BASH_REMATCH[2]}"
-          fi
-
-          # Find the Discord message associated with this GitHub comment.
-          COMMENT_MESSAGE_ID=""
-
-          if [[ -n "${COMMENT_ID:-}" ]]; then
-            COMMENT_MARKER=$(printf '%s' "$COMMENTS" | jq -r \
-              --arg id "$COMMENT_ID" '
-              [
-                .[]
-                | select(
-                    (.body // "")
-                    | contains(
-                        "<!-- issue-monitor-comment:v1 github_comment_id=" + $id + " "
-                      )
-                  )
-              ]
-              | last
-              | .body // empty
-            ')
-
-            if [[ "$COMMENT_MARKER" =~ discord_message_id=([0-9]+) ]]; then
-              COMMENT_MESSAGE_ID="${BASH_REMATCH[1]}"
-            fi
-          fi
-
-          echo "thread_id=$THREAD_ID" >> "$GITHUB_OUTPUT"
-          echo "issue_message_id=$ISSUE_MESSAGE_ID" >> "$GITHUB_OUTPUT"
-          echo "comment_message_id=$COMMENT_MESSAGE_ID" >> "$GITHUB_OUTPUT"
-
-      # ------------------------------------------------------
-      # Issue creation and updates
-      # ------------------------------------------------------
-
-      - name: Create or update issue post
-        if: github.event_name == 'issues'
-        shell: bash
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-
-          REPOSITORY: ${{ github.repository }}
-          REPOSITORY_NAME: ${{ github.event.repository.name }}
-          REPOSITORY_URL: ${{ github.event.repository.html_url }}
-
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          ISSUE_URL: ${{ github.event.issue.html_url }}
-          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
-          ISSUE_STATE: ${{ github.event.issue.state }}
-          ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ', ') }}
-          ISSUE_ASSIGNEES: ${{ join(github.event.issue.assignees.*.login, ', ') }}
-          ISSUE_LOCKED: ${{ github.event.issue.locked }}
-
-          EVENT_ACTION: ${{ github.event.action }}
-
-          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
-          MESSAGE_ID: ${{ steps.mapping.outputs.issue_message_id }}
-
-        run: |
-          set -euo pipefail
-
-          WEBHOOK_ID=$(sed -E 's#https://discord\.com/api/webhooks/([0-9]+)/.*#\1#' <<< "$WEBHOOK_URL")
-          WEBHOOK_TOKEN=$(sed -E 's#https://discord\.com/api/webhooks/[0-9]+/([^/?#]+).*#\1#' <<< "$WEBHOOK_URL")
-
-          # Determine issue status.
-          if [[ "$ISSUE_STATE" == "closed" ]]; then
-            STATUS="CLOSED"
-            COLOR=5763719
-          else
-            STATUS="OPEN"
-            COLOR=3066993
-          fi
-
-          if [[ "$ISSUE_LOCKED" == "true" ]]; then
-            LOCK_STATUS="Locked"
-          else
-            LOCK_STATUS="Unlocked"
-          fi
-
-          LABELS="${ISSUE_LABELS:-None}"
-          ASSIGNEES="${ISSUE_ASSIGNEES:-Unassigned}"
-
-          THREAD_NAME="[${REPOSITORY}] #${ISSUE_NUMBER} · ${ISSUE_TITLE}"
-          THREAD_NAME="${THREAD_NAME:0:100}"
-
-          EMBED=$(jq -n \
-            --arg repository "$REPOSITORY" \
-            --arg repository_url "$REPOSITORY_URL" \
-            --arg number "$ISSUE_NUMBER" \
-            --arg title "$ISSUE_TITLE" \
-            --arg body "${ISSUE_BODY:-}" \
-            --arg issue_url "$ISSUE_URL" \
-            --arg author "${ISSUE_AUTHOR:-Unknown}" \
-            --arg labels "$LABELS" \
-            --arg assignees "$ASSIGNEES" \
-            --arg status "$STATUS" \
-            --arg lock_status "$LOCK_STATUS" \
-            --argjson color "$COLOR" \
-            '
-            def clip($limit):
-              if length > $limit then
-                .[0:($limit - 1)] + "…"
-              else
-                .
-              end;
-
-            {
-              title: (
-                ("#" + $number + " · " + $title)
-                | clip(256)
-              ),
-
-              url: $issue_url,
-
-              description: (
-                if $body == "" then
-                  "No description provided."
-                else
-                  $body
-                end
-                | clip(3500)
-              ),
-
-              color: $color,
-
-              fields: [
-                {
-                  name: "Repository",
-                  value: ("[" + $repository + "](" + $repository_url + ")"),
-                  inline: true
-                },
-                {
-                  name: "Author",
-                  value: ($author | clip(100)),
-                  inline: true
-                },
-                {
-                  name: "Status",
-                  value: $status,
-                  inline: true
-                },
-                {
-                  name: "Labels",
-                  value: ($labels | clip(500)),
-                  inline: false
-                },
-                {
-                  name: "Assignees",
-                  value: ($assignees | clip(500)),
-                  inline: true
-                },
-                {
-                  name: "Conversation",
-                  value: $lock_status,
-                  inline: true
+            // ---------------------------------------------------------------
+            // HTTP with rate-limit handling
+            // ---------------------------------------------------------------
+            // POSTs are never retried on 5xx/network errors (could duplicate a
+            // message). 429 is always safe to retry: the request was not processed.
+            async function request(method, url, headers, body, retryUnsafe) {
+              for (let attempt = 1; ; attempt++) {
+                let res;
+                try {
+                  res = await fetch(url, {
+                    method,
+                    headers,
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                    signal: AbortSignal.timeout(30000),
+                  });
+                } catch (err) {
+                  if (!retryUnsafe || attempt >= 5) throw new Error(`Network error on ${method}: ${err.name}`);
+                  await sleep(2000 * attempt);
+                  continue;
                 }
-              ],
-
-              footer: {
-                text: "Issue Monitor · GitHub"
+                if (res.status === 429 && attempt < 8) {
+                  const data = await res.json().catch(() => ({}));
+                  await sleep((Number(data.retry_after) || 1) * 1000 + 250);
+                  continue;
+                }
+                if (res.status >= 500 && retryUnsafe && attempt < 5) {
+                  await sleep(2000 * attempt);
+                  continue;
+                }
+                const text = await res.text();
+                let data = null;
+                try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+                return {status: res.status, ok: res.ok, data, text};
               }
             }
-            ')
 
-          PAYLOAD=$(jq -n --argjson embed "$EMBED" \
-            '{
-              embeds: [$embed],
-              allowed_mentions: {parse: []}
-            }')
+            function dw(method, path, {query = {}, body} = {}) {
+              const url = new URL(WEBHOOK + path);
+              for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+              if (body && body.components) url.searchParams.set('with_components', 'true');
+              return request(method, url, {'Content-Type': 'application/json'}, body, method !== 'POST');
+            }
 
-          RESPONSE=$(mktemp)
-          trap 'rm -f "$RESPONSE"' EXIT
+            function must(res, what, allow = []) {
+              if (res.ok || allow.includes(res.status)) return res;
+              throw new Error(`${what} failed: HTTP ${res.status} ${clip(res.text, 500)}`);
+            }
 
-          if [[ -n "$THREAD_ID" && -n "$MESSAGE_ID" ]]; then
+            async function botThread(patch) {
+              if (!BOT_TOKEN || !state.threadId) return;
+              const res = await request(
+                'PATCH',
+                new URL(`https://discord.com/api/v10/channels/${state.threadId}`),
+                {'Content-Type': 'application/json', Authorization: `Bot ${BOT_TOKEN}`},
+                patch,
+                true,
+              );
+              if (!res.ok) core.warning(`Thread update failed: HTTP ${res.status} ${clip(res.text, 300)}`);
+            }
 
-            echo "Updating existing issue post."
+            // ---------------------------------------------------------------
+            // Message builders
+            // ---------------------------------------------------------------
+            function statusOf(issue) {
+              if (issue.state === 'open') return {label: 'Open', emoji: '🟢', color: 0x3FB950};
+              if (issue.state_reason === 'not_planned') return {label: 'Closed as not planned', emoji: '⚪', color: 0x8B949E};
+              if (issue.state_reason === 'duplicate') return {label: 'Closed as duplicate', emoji: '⚪', color: 0x8B949E};
+              return {label: 'Closed as completed', emoji: '🟣', color: 0xA371F7};
+            }
 
-            ENDPOINT="https://discord.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}/messages/${MESSAGE_ID}?thread_id=${THREAD_ID}"
+            const textDisplay = content => ({type: 10, content});
+            const divider = () => ({type: 14, divider: true, spacing: 1});
+            const header = (texts, avatarUrl) => avatarUrl
+              ? [{
+                  type: 9,
+                  components: texts.map(textDisplay),
+                  accessory: {type: 11, media: {url: avatarUrl}},
+                }]
+              : texts.map(textDisplay);
 
-            HTTP_STATUS=$(curl \
-              --silent --show-error \
-              --output "$RESPONSE" \
-              --write-out "%{http_code}" \
-              --request PATCH \
-              --url "$ENDPOINT" \
-              --header "Content-Type: application/json" \
-              --data-binary "$PAYLOAD" \
-              --connect-timeout 10 \
-              --max-time 30)
+            function issueMessage(issue) {
+              const st = statusOf(issue);
+              const title = clip(oneLine(issue.title), 200);
+              const labels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name)).filter(Boolean);
+              const assignees = (issue.assignees || []).map(a => `[${a.login}](${a.html_url})`);
+              const milestone = issue.milestone ? clip(issue.milestone.title, 150) : null;
+              const body = clean(issue.body) || '_No description provided._';
+              const byline = `${repoFull} · #${issue.number} · opened by [${issue.user.login}](${issue.user.html_url})`;
 
-            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
-              echo "::error::Discord returned HTTP $HTTP_STATUS."
-              cat "$RESPONSE"
-              exit 1
-            fi
+              if (USE_V2) {
+                const meta = clip([
+                  `**Status** ${st.emoji} ${st.label}${issue.locked ? ' · 🔒 Locked' : ''}`,
+                  `**Labels** ${labels.length ? labels.map(l => `\`${l}\``).join(' ') : '_None_'}`,
+                  `**Assignees** ${assignees.length ? assignees.join(', ') : '_None_'}`,
+                  `**Milestone** ${milestone ?? '_None_'}`,
+                ].join('\n'), 800);
+                const head = `## ${title}`;
+                const sub = `-# ${byline}`;
+                // Components V2 allows 4000 characters of text per message.
+                const bodyMax = Math.max(500, 3900 - head.length - sub.length - meta.length);
+                return {
+                  flags: V2_FLAG,
+                  allowed_mentions: {parse: []},
+                  components: [{
+                    type: 17,
+                    accent_color: st.color,
+                    components: [
+                      ...header([head, sub], issue.user.avatar_url),
+                      divider(),
+                      textDisplay(truncateMarkdown(body, bodyMax)),
+                      divider(),
+                      textDisplay(meta),
+                      {
+                        type: 1,
+                        components: [{type: 2, style: 5, label: 'View on GitHub', url: issue.html_url}],
+                      },
+                    ],
+                  }],
+                };
+              }
 
-          else
+              // Classic embed. Field caps keep the 6000-char embed total safe.
+              return {
+                allowed_mentions: {parse: []},
+                embeds: [{
+                  title: clip(`[${repoFull}] #${issue.number}: ${oneLine(issue.title)}`, 256),
+                  url: issue.html_url,
+                  description: truncateMarkdown(body, 3300),
+                  color: st.color,
+                  author: {name: issue.user.login, icon_url: issue.user.avatar_url},
+                  fields: [
+                    {name: 'Status', value: `${st.label}${issue.locked ? ' (locked)' : ''}`, inline: true},
+                    {name: 'Milestone', value: milestone ?? 'None', inline: true},
+                    {name: 'Labels', value: clip(labels.join(', ') || 'None', 600), inline: false},
+                    {name: 'Assignees', value: clip((issue.assignees || []).map(a => a.login).join(', ') || 'None', 400), inline: false},
+                  ],
+                  footer: {text: 'GitHub Issue Monitor'},
+                }],
+              };
+            }
 
-            if [[ "$EVENT_ACTION" != "opened" ]]; then
-              echo "::error::No existing Discord post mapping found."
-              exit 1
-            fi
+            function commentMessage(c) {
+              const edited = c.updated_at !== c.created_at;
+              const body = clean(c.body) || '_(empty comment)_';
+              if (USE_V2) {
+                return {
+                  flags: V2_FLAG,
+                  allowed_mentions: {parse: []},
+                  components: [{
+                    type: 17,
+                    accent_color: 0x30363D,
+                    components: [
+                      ...header([`**${c.user.login}** commented${edited ? ' *(edited)*' : ''}`], c.user.avatar_url),
+                      textDisplay(truncateMarkdown(body, 3000)),
+                      textDisplay(`-# [View comment on GitHub](${c.html_url})`),
+                    ],
+                  }],
+                };
+              }
+              return {
+                allowed_mentions: {parse: []},
+                content: `**${c.user.login} commented${edited ? ' (edited)' : ''}:**\n${truncateMarkdown(body, 1600)}\n\n[View comment on GitHub](${c.html_url})`,
+              };
+            }
 
-            echo "Creating a new Discord forum post."
+            // ---------------------------------------------------------------
+            // State: one bookkeeping comment per issue, written only by the bot
+            // ---------------------------------------------------------------
+            let state = {v: 2, threadId: '', messageId: '', threadName: '', comments: {}};
+            let stateCommentId = null;
+            let dirty = false;
 
-            PAYLOAD=$(jq -n \
-              --arg thread_name "$THREAD_NAME" \
-              --argjson embed "$EMBED" \
-              '{
-                thread_name: $thread_name,
-                embeds: [$embed],
-                allowed_mentions: {parse: []}
-              }')
+            async function saveState() {
+              const body =
+                'Mirrored to Discord by Issue Monitor. Do not edit or delete this comment.\n' +
+                `<!-- ${STATE_TAG} ${JSON.stringify(state)} -->`;
+              if (stateCommentId) {
+                await github.rest.issues.updateComment({owner, repo, comment_id: stateCommentId, body});
+              } else {
+                const {data} = await github.rest.issues.createComment({owner, repo, issue_number, body});
+                stateCommentId = data.id;
+              }
+              dirty = false;
+            }
 
-            HTTP_STATUS=$(curl \
-              --silent --show-error \
-              --output "$RESPONSE" \
-              --write-out "%{http_code}" \
-              --request POST \
-              --url "${WEBHOOK_URL}?wait=true" \
-              --header "Content-Type: application/json" \
-              --data-binary "$PAYLOAD" \
-              --connect-timeout 10 \
-              --max-time 30)
+            function loadState(allComments) {
+              // Only trust comments authored by the Actions bot (anyone can type a marker).
+              const botComments = allComments.filter(c => c.user && c.user.login === BOT_LOGIN);
+              const legacyComments = [];
 
-            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
-              echo "::error::Discord returned HTTP $HTTP_STATUS."
-              cat "$RESPONSE"
-              exit 1
-            fi
+              for (const c of botComments) {
+                const body = c.body || '';
+                const v2 = body.match(new RegExp(`<!-- ${STATE_TAG} (.*?) -->`, 's'));
+                if (v2) {
+                  try {
+                    const parsed = JSON.parse(v2[1]);
+                    if (parsed && parsed.v === 2) { state = {...state, ...parsed}; stateCommentId = c.id; }
+                  } catch { core.warning('Ignoring unparsable state comment.'); }
+                } else if (/<!-- issue-monitor(?:-comment)?:v1 /.test(body)) {
+                  legacyComments.push(c);
+                }
+              }
 
-            MESSAGE_ID=$(jq -r '.id // empty' "$RESPONSE")
-            THREAD_ID=$(jq -r '.channel_id // empty' "$RESPONSE")
+              // Migrate v1 markers (one hidden comment per message) into v2 state.
+              if (!stateCommentId && legacyComments.length) {
+                const byId = new Map(allComments.map(c => [String(c.id), c]));
+                for (const c of legacyComments) {
+                  const issueM = c.body.match(/<!-- issue-monitor:v1 thread_id=(\d+) message_id=(\d+) -->/);
+                  if (issueM) { state.threadId = issueM[1]; state.messageId = issueM[2]; }
+                  const cm = c.body.match(/<!-- issue-monitor-comment:v1 github_comment_id=(\d+) discord_message_id=(\d+) thread_id=(\d+) -->/);
+                  if (cm) {
+                    state.threadId ||= cm[3];
+                    const gh = byId.get(cm[1]);
+                    state.comments[cm[1]] = {m: cm[2], u: gh ? gh.updated_at : ''};
+                  }
+                }
+                dirty = true;
+              }
+              return legacyComments;
+            }
 
-            if [[ -z "$MESSAGE_ID" || -z "$THREAD_ID" ]]; then
-              echo "::error::Discord did not return valid IDs."
-              exit 1
-            fi
+            // ---------------------------------------------------------------
+            // Sync operations
+            // ---------------------------------------------------------------
+            async function createThread(issue) {
+              const threadName = clip(oneLine(`${repoFull} #${issue.number} - ${issue.title}`), 100);
+              const res = must(
+                await dw('POST', '', {
+                  query: {wait: 'true'},
+                  body: {...issueMessage(issue), thread_name: threadName},
+                }),
+                'Create forum post',
+              );
+              if (!res.data || !res.data.channel_id || !res.data.id) {
+                throw new Error('Discord did not return the forum thread and message IDs.');
+              }
+              state.threadId = res.data.channel_id;
+              state.messageId = res.data.id;
+              state.threadName = threadName;
+              state.comments = {};
+              await saveState();
+              core.info(`Created Discord thread ${state.threadId}.`);
+            }
 
-            # Store the issue-to-thread mapping in a hidden comment.
-            MARKER="<!-- issue-monitor:v1 thread_id=${THREAD_ID} message_id=${MESSAGE_ID} -->"
+            async function syncIssuePost(issue) {
+              if (state.threadId && state.messageId) {
+                const res = await dw('PATCH', `/messages/${state.messageId}`, {
+                  query: {thread_id: state.threadId},
+                  body: issueMessage(issue),
+                });
+                if (res.ok) { core.info('Updated Discord issue post.'); return; }
+                if (res.status !== 404) must(res, 'Update issue post');
+                core.warning('Discord issue post is gone; creating a new thread.');
+              }
+              await createThread(issue);
+            }
 
-            gh api \
-              --method POST \
-              "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="$MARKER" \
-              > /dev/null
+            async function postComment(c) {
+              const res = must(
+                await dw('POST', '', {
+                  query: {wait: 'true', thread_id: state.threadId},
+                  body: commentMessage(c),
+                }),
+                `Post comment ${c.id}`,
+              );
+              state.comments[String(c.id)] = {m: res.data.id, u: c.updated_at};
+              await saveState();
+            }
 
-            echo "Created issue post and stored its mapping."
+            async function reconcileComments(allComments) {
+              const desired = allComments.filter(
+                c => c.user && c.user.type !== 'Bot' && permitted(c.author_association),
+              );
+              const desiredIds = new Set(desired.map(c => String(c.id)));
 
-          fi
+              // Deleted on GitHub -> delete on Discord.
+              for (const [ghId, entry] of Object.entries(state.comments)) {
+                if (desiredIds.has(ghId)) continue;
+                must(
+                  await dw('DELETE', `/messages/${entry.m}`, {query: {thread_id: state.threadId}}),
+                  `Delete comment ${ghId}`,
+                  [404],
+                );
+                delete state.comments[ghId];
+                dirty = true;
+                core.info(`Deleted Discord message for comment ${ghId}.`);
+              }
 
-          echo "Issue synchronization completed."
-
-      # ------------------------------------------------------
-      # GitHub comment creation, editing and deletion
-      # ------------------------------------------------------
-
-      - name: Synchronize GitHub comment
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-
-          REPOSITORY: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-
-          COMMENT_ID: ${{ github.event.comment.id }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
-          COMMENT_URL: ${{ github.event.comment.html_url }}
-          COMMENT_ACTION: ${{ github.event.action }}
-
-          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
-          COMMENT_MESSAGE_ID: ${{ steps.mapping.outputs.comment_message_id }}
-
-        run: |
-          set -euo pipefail
-
-          if [[ -z "$THREAD_ID" ]]; then
-            echo "::error::No Discord thread mapping found for this issue."
-            exit 1
-          fi
-
-          WEBHOOK_ID=$(sed -E 's#https://discord\.com/api/webhooks/([0-9]+)/.*#\1#' <<< "$WEBHOOK_URL")
-          WEBHOOK_TOKEN=$(sed -E 's#https://discord\.com/api/webhooks/[0-9]+/([^/?#]+).*#\1#' <<< "$WEBHOOK_URL")
-
-          BASE_ENDPOINT="https://discord.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}"
-
-          RESPONSE=$(mktemp)
-          trap 'rm -f "$RESPONSE"' EXIT
-
-          # ------------------------------------------------
-          # Delete an existing Discord comment message.
-          # ------------------------------------------------
-
-          if [[ "$COMMENT_ACTION" == "deleted" ]]; then
-
-            if [[ -z "$COMMENT_MESSAGE_ID" ]]; then
-              echo "No Discord copy exists for this deleted comment."
-              exit 0
-            fi
-
-            ENDPOINT="${BASE_ENDPOINT}/messages/${COMMENT_MESSAGE_ID}?thread_id=${THREAD_ID}"
-
-            HTTP_STATUS=$(curl \
-              --silent --show-error \
-              --output "$RESPONSE" \
-              --write-out "%{http_code}" \
-              --request DELETE \
-              --url "$ENDPOINT" \
-              --connect-timeout 10 \
-              --max-time 30)
-
-            if [[ "$HTTP_STATUS" == "404" ]]; then
-              echo "Discord message was already deleted."
-              exit 0
-            fi
-
-            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
-              echo "::error::Discord returned HTTP $HTTP_STATUS."
-              cat "$RESPONSE"
-              exit 1
-            fi
-
-            echo "Deleted the Discord copy of the GitHub comment."
-            exit 0
-          fi
-
-          # ------------------------------------------------
-          # Prepare the comment embed.
-          # ------------------------------------------------
-
-          EMBED=$(jq -n \
-            --arg author "$COMMENT_AUTHOR" \
-            --arg body "${COMMENT_BODY:-}" \
-            --arg url "$COMMENT_URL" \
-            --arg number "$ISSUE_NUMBER" \
-            '
-            def clip($limit):
-              if length > $limit then
-                .[0:($limit - 1)] + "…"
-              else
-                .
-              end;
-
-            {
-              title: ("GitHub comment · #" + $number + " by " + $author)
-                | clip(256),
-
-              url: $url,
-
-              description: (
-                if $body == "" then
-                  "No comment content."
-                else
-                  $body
-                end
-                | clip(3800)
-              ),
-
-              color: 7506394,
-
-              footer: {
-                text: "Issue Monitor · GitHub Comment"
+              // Missing -> post, changed -> edit (also repairs dropped events).
+              for (const c of desired) {
+                const entry = state.comments[String(c.id)];
+                if (!entry) {
+                  await postComment(c);
+                  core.info(`Posted comment ${c.id}.`);
+                } else if (entry.u !== c.updated_at) {
+                  const res = await dw('PATCH', `/messages/${entry.m}`, {
+                    query: {thread_id: state.threadId},
+                    body: commentMessage(c),
+                  });
+                  if (res.status === 404) {
+                    await postComment(c);
+                  } else {
+                    must(res, `Edit comment ${c.id}`);
+                    entry.u = c.updated_at;
+                    dirty = true;
+                  }
+                  core.info(`Updated comment ${c.id}.`);
+                }
               }
             }
-            ')
 
-          PAYLOAD=$(jq -n --argjson embed "$EMBED" \
-            '{
-              embeds: [$embed],
-              allowed_mentions: {parse: []}
-            }')
+            // ---------------------------------------------------------------
+            // Main
+            // ---------------------------------------------------------------
+            try {
+              const {data: issue} = await github.rest.issues.get({owner, repo, issue_number});
+              if (issue.pull_request) return;
+              if (!permitted(issue.author_association)) {
+                core.info('Issue author is not in ALLOWED_ASSOCIATIONS; skipping.');
+                return;
+              }
 
-          # ------------------------------------------------
-          # Update an existing Discord comment copy.
-          # ------------------------------------------------
+              const allComments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number, per_page: 100,
+              });
+              const legacyComments = loadState(allComments);
 
-          if [[ "$COMMENT_ACTION" == "edited" ]]; then
+              // An archived thread rejects edits, so open it first (needs bot token).
+              await botThread({archived: false});
 
-            if [[ -z "$COMMENT_MESSAGE_ID" ]]; then
-              echo "No previous Discord copy exists for this comment. Skipping edit."
-              exit 0
-            fi
+              // Issue post: on any issue event, or to backfill if no thread exists yet.
+              if (context.eventName === 'issues' || !state.threadId) {
+                await syncIssuePost(issue);
+              }
 
-            ENDPOINT="${BASE_ENDPOINT}/messages/${COMMENT_MESSAGE_ID}?thread_id=${THREAD_ID}"
+              // Rename the thread if the title changed (needs bot token).
+              const wantedName = clip(oneLine(`${repoFull} #${issue.number} - ${issue.title}`), 100);
+              if (BOT_TOKEN && state.threadName !== wantedName) {
+                await botThread({name: wantedName});
+                state.threadName = wantedName;
+                dirty = true;
+              }
 
-            HTTP_STATUS=$(curl \
-              --silent --show-error \
-              --output "$RESPONSE" \
-              --write-out "%{http_code}" \
-              --request PATCH \
-              --url "$ENDPOINT" \
-              --header "Content-Type: application/json" \
-              --data-binary "$PAYLOAD" \
-              --connect-timeout 10 \
-              --max-time 30)
+              await reconcileComments(allComments);
 
-            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
-              echo "::error::Discord returned HTTP $HTTP_STATUS."
-              cat "$RESPONSE"
-              exit 1
-            fi
+              if (dirty) await saveState();
 
-            echo "Updated the Discord copy of the GitHub comment."
-            exit 0
-          fi
+              // Remove the old per-message marker comments now that v2 state is saved.
+              for (const c of legacyComments) {
+                await github.rest.issues.deleteComment({owner, repo, comment_id: c.id}).catch(() => {});
+              }
 
-          # ------------------------------------------------
-          # Forward a newly created GitHub comment.
-          # ------------------------------------------------
-
-          if [[ -n "$COMMENT_MESSAGE_ID" ]]; then
-            echo "This comment already has a Discord copy. Skipping duplicate."
-            exit 0
-          fi
-
-          ENDPOINT="${WEBHOOK_URL}?thread_id=${THREAD_ID}&wait=true"
-
-          HTTP_STATUS=$(curl \
-            --silent --show-error \
-            --output "$RESPONSE" \
-            --write-out "%{http_code}" \
-            --request POST \
-            --url "$ENDPOINT" \
-            --header "Content-Type: application/json" \
-            --data-binary "$PAYLOAD" \
-            --connect-timeout 10 \
-            --max-time 30)
-
-          if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
-            echo "::error::Discord returned HTTP $HTTP_STATUS."
-            cat "$RESPONSE"
-            exit 1
-          fi
-
-          DISCORD_MESSAGE_ID=$(jq -r '.id // empty' "$RESPONSE")
-
-          if [[ -z "$DISCORD_MESSAGE_ID" ]]; then
-            echo "::error::Discord did not return a message ID."
-            exit 1
-          fi
-
-          # Store the comment-to-message mapping.
-          MARKER="<!-- issue-monitor-comment:v1 github_comment_id=${COMMENT_ID} discord_message_id=${DISCORD_MESSAGE_ID} thread_id=${THREAD_ID} -->"
-
-          gh api \
-            --method POST \
-            "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments" \
-            -f body="$MARKER" \
-            > /dev/null
-
-          echo "Forwarded GitHub comment and stored its mapping."
-
-      - name: Workflow summary
-        if: always()
-        shell: bash
-        env:
-          JOB_STATUS: ${{ job.status }}
-          REPOSITORY: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_URL: ${{ github.event.issue.html_url }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
-        run: |
-          {
-            echo "## Issue Monitor"
-            echo
-            echo "- **Repository:** \`$REPOSITORY\`"
-            echo "- **Issue:** [#$ISSUE_NUMBER]($ISSUE_URL)"
-            echo "- **Event:** \`${EVENT_NAME}.${EVENT_ACTION}\`"
-            echo "- **Result:** $JOB_STATUS"
-
-            if [[ -n "${THREAD_ID:-}" ]]; then
-              echo "- **Discord thread:** \`$THREAD_ID\`"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+              if (issue.state === 'closed') await botThread({archived: true});
+              core.info('Synchronization completed.');
+            } finally {
+              if (dirty) {
+                try { await saveState(); } catch (e) { core.warning(`Could not save state: ${e.message}`); }
+              }
+            }
