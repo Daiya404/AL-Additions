@@ -1,0 +1,332 @@
+name: Actions Notifier
+
+on:
+  workflow_run:
+    # Required filter; '*' = every workflow. Excluded ones are listed in the
+    # job-level `if` below (this notifier and Issue Monitor by default).
+    workflows: ["*"]
+    types:
+      - in_progress
+      - completed
+
+permissions:
+  actions: read
+
+# Serialize the "started" and "completed" events of the same run attempt, so
+# the completion update always runs after the start message (and its cache
+# entry) exists. This replaces the old sleep-and-retry workaround.
+concurrency:
+  group: actions-notifier-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    name: Notify Discord
+
+    # Never notify about ourselves or about the listed workflows.
+    if: >-
+      github.event.workflow_run.name != github.workflow &&
+      !contains(fromJSON('["Issue Monitor"]'), github.event.workflow_run.name)
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # The Discord message ID is stored in the Actions cache. Cache entries
+      # are immutable, so every notifier run saves under its own unique key
+      # and restore picks the newest entry for this run attempt via the prefix.
+      - name: Restore Discord message ID
+        uses: actions/cache/restore@v4
+        with:
+          path: .discord-actions-state
+          key: discord-actions-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-none
+          restore-keys: |
+            discord-actions-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-
+
+      - name: Create or update Discord notification
+        id: notify
+        uses: actions/github-script@v7
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_ACTIONS_WEBHOOK_URL }}
+          # 'true' = Components V2 layout, 'false' = classic embed.
+          # Pick once; a message cannot be switched back from V2 to embed.
+          USE_COMPONENTS_V2: "true"
+        with:
+          script: |
+            const fs = require('fs');
+
+            const WEBHOOK_RE = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[\w-]+$/;
+            const WEBHOOK = (process.env.WEBHOOK_URL || '').trim();
+            const USE_V2 = process.env.USE_COMPONENTS_V2 === 'true';
+            const V2_FLAG = 1 << 15;
+
+            const {owner, repo} = context.repo;
+            const repoFull = `${owner}/${repo}`;
+            const eventRun = context.payload.workflow_run;
+            const STATE_DIR = '.discord-actions-state';
+            const STATE_FILE = `${STATE_DIR}/message_id.txt`;
+
+            if (!WEBHOOK) throw new Error('DISCORD_ACTIONS_WEBHOOK_URL secret is missing.');
+            if (!WEBHOOK_RE.test(WEBHOOK)) throw new Error('DISCORD_ACTIONS_WEBHOOK_URL is not a valid Discord webhook URL.');
+
+            // ---------------------------------------------------------------
+            // Helpers
+            // ---------------------------------------------------------------
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const oneLine = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+            const clip = (s, max) => {
+              s = String(s ?? '');
+              if (s.length <= max) return s;
+              let out = s.slice(0, max - 1);
+              if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+              return out + '…';
+            };
+            const clean = t => String(t ?? '')
+              .replace(/\r\n/g, '\n')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim();
+            const code = s => `\`${String(s).replace(/`/g, "'")}\``;
+            const ts = iso => Math.floor(Date.parse(iso) / 1000);
+
+            function fmtDuration(ms) {
+              if (!Number.isFinite(ms) || ms < 0) return '';
+              const s = Math.round(ms / 1000);
+              if (s < 60) return `${s}s`;
+              const m = Math.floor(s / 60);
+              if (m < 60) return `${m}m ${s % 60}s`;
+              return `${Math.floor(m / 60)}h ${m % 60}m`;
+            }
+
+            // POSTs are never retried on 5xx/network errors (could duplicate a
+            // message). 429 is always safe to retry: the request was not processed.
+            async function request(method, url, body, retryUnsafe) {
+              for (let attempt = 1; ; attempt++) {
+                let res;
+                try {
+                  res = await fetch(url, {
+                    method,
+                    headers: {'Content-Type': 'application/json'},
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                    signal: AbortSignal.timeout(30000),
+                  });
+                } catch (err) {
+                  if (!retryUnsafe || attempt >= 5) throw new Error(`Network error on ${method}: ${err.name}`);
+                  await sleep(2000 * attempt);
+                  continue;
+                }
+                if (res.status === 429 && attempt < 8) {
+                  const data = await res.json().catch(() => ({}));
+                  await sleep((Number(data.retry_after) || 1) * 1000 + 250);
+                  continue;
+                }
+                if (res.status >= 500 && retryUnsafe && attempt < 5) {
+                  await sleep(2000 * attempt);
+                  continue;
+                }
+                const text = await res.text();
+                let data = null;
+                try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+                return {status: res.status, ok: res.ok, data, text};
+              }
+            }
+
+            function dw(method, path, {query = {}, body} = {}) {
+              const url = new URL(WEBHOOK + path);
+              for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+              if (body && body.components) url.searchParams.set('with_components', 'true');
+              return request(method, url, body, method !== 'POST');
+            }
+
+            function must(res, what) {
+              if (res.ok) return res;
+              throw new Error(`${what} failed: HTTP ${res.status} ${clip(res.text, 500)}`);
+            }
+
+            // ---------------------------------------------------------------
+            // Fresh data. Rendering from the API (not from the event) means a
+            // late or duplicated event can never show a stale status.
+            // ---------------------------------------------------------------
+            const attempt = eventRun.run_attempt || 1;
+            const {data: run} = await github.rest.actions.getWorkflowRunAttempt({
+              owner, repo, run_id: eventRun.id, attempt_number: attempt,
+            });
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              owner, repo, run_id: eventRun.id, attempt_number: attempt, per_page: 100,
+            });
+
+            // ---------------------------------------------------------------
+            // Status
+            // ---------------------------------------------------------------
+            function statusOf(r) {
+              if (r.status !== 'completed') {
+                return r.status === 'in_progress'
+                  ? {label: 'Running', emoji: '🔄', color: 0x5865F2}
+                  : {label: 'Queued', emoji: '⏳', color: 0x5865F2};
+              }
+              switch (r.conclusion) {
+                case 'success': return {label: 'Success', emoji: '✅', color: 0x57F287};
+                case 'failure': return {label: 'Failed', emoji: '❌', color: 0xED4245};
+                case 'timed_out': return {label: 'Timed out', emoji: '⌛', color: 0xED4245};
+                case 'cancelled': return {label: 'Cancelled', emoji: '⏹️', color: 0x95A5A6};
+                case 'skipped': return {label: 'Skipped', emoji: '⏭️', color: 0x99AAB5};
+                case 'action_required': return {label: 'Action required', emoji: '⚠️', color: 0xFEE75C};
+                case 'neutral': return {label: 'Neutral', emoji: '➖', color: 0x99AAB5};
+                default: return {label: oneLine(r.conclusion) || 'Completed', emoji: '➖', color: 0x99AAB5};
+              }
+            }
+
+            const JOB_EMOJI = {
+              success: '✅', failure: '❌', cancelled: '⏹️', skipped: '⏭️',
+              timed_out: '⌛', action_required: '⚠️', neutral: '➖',
+            };
+            const jobEmoji = j =>
+              j.status === 'completed' ? (JOB_EMOJI[j.conclusion] ?? '➖')
+              : j.status === 'in_progress' ? '🔄' : '⏳';
+            const isBad = j => j.conclusion === 'failure' || j.conclusion === 'timed_out';
+
+            function jobLines(maxJobs) {
+              const sorted = [...jobs].sort((a, b) => Number(isBad(b)) - Number(isBad(a)));
+              const lines = sorted.slice(0, maxJobs).map(j => {
+                const dur = j.started_at && j.completed_at
+                  ? fmtDuration(Date.parse(j.completed_at) - Date.parse(j.started_at)) : '';
+                const failedStep = isBad(j) ? (j.steps || []).find(s => s.conclusion === 'failure') : null;
+                return `${jobEmoji(j)} [${clip(oneLine(j.name), 60)}](${j.html_url})` +
+                  (dur ? ` · ${dur}` : '') +
+                  (failedStep ? ` — failed at **${clip(oneLine(failedStep.name), 60)}**` : '');
+              });
+              if (jobs.length > maxJobs) lines.push(`-# …and ${jobs.length - maxJobs} more jobs`);
+              return lines;
+            }
+
+            // ---------------------------------------------------------------
+            // Message
+            // ---------------------------------------------------------------
+            function buildMessage() {
+              const st = statusOf(run);
+              const title = clip(oneLine(run.display_title || run.name), 180);
+              const actor = run.triggering_actor || run.actor;
+              const sha = String(run.head_sha || '');
+              const short = sha.slice(0, 7);
+              const commitUrl = `https://github.com/${repoFull}/commit/${sha}`;
+              const branch = run.head_branch
+                ? `[${code(clip(run.head_branch, 60))}](https://github.com/${repoFull}/tree/${run.head_branch.split('/').map(encodeURIComponent).join('/')})`
+                : '_unknown_';
+              const prs = (run.pull_requests || [])
+                .map(p => `[#${p.number}](https://github.com/${repoFull}/pull/${p.number})`).join(' ');
+              const dur = run.status === 'completed' && run.run_started_at
+                ? fmtDuration(Date.parse(run.updated_at) - Date.parse(run.run_started_at)) : '';
+
+              // Commit message minus the first line when it is already the title.
+              const lines = clean(run.head_commit && run.head_commit.message).split('\n');
+              if (oneLine(lines[0]) === oneLine(run.display_title)) lines.shift();
+              const rest = clip(lines.join('\n').trim(), 400);
+              const quote = rest ? rest.split('\n').map(l => `> ${l}`).join('\n') : '';
+
+              const failedJob = jobs.find(isBad);
+              const links = [{type: 2, style: 5, label: 'View run', url: run.html_url}];
+              if (failedJob) links.push({type: 2, style: 5, label: 'Failed job', url: failedJob.html_url});
+              if (sha) links.push({type: 2, style: 5, label: `Commit ${short}`, url: commitUrl});
+
+              if (!USE_V2) {
+                const jl = jobLines(12).join('\n');
+                return {
+                  allowed_mentions: {parse: []},
+                  embeds: [{
+                    title: clip(`${st.emoji} ${oneLine(run.display_title || run.name)}`, 256),
+                    url: run.html_url,
+                    description: quote || undefined,
+                    color: st.color,
+                    author: actor ? {name: actor.login, icon_url: actor.avatar_url} : undefined,
+                    fields: [
+                      {name: 'Status', value: dur ? `${st.label} · ${dur}` : st.label, inline: true},
+                      {name: 'Workflow', value: clip(`${run.name} #${run.run_number}`, 200), inline: true},
+                      {name: 'Branch', value: clip(run.head_branch || 'Unknown', 200), inline: true},
+                      {name: 'Commit', value: short ? `[${code(short)}](${commitUrl})` : 'Unknown', inline: true},
+                      {name: 'Event', value: clip(run.event, 100), inline: true},
+                      ...(jl ? [{name: 'Jobs', value: clip(jl, 1000), inline: false}] : []),
+                    ],
+                    footer: {text: `GitHub Actions • ${repoFull}`},
+                  }],
+                };
+              }
+
+              const head = `## ${st.emoji} ${title}`;
+              const sub = `-# ${repoFull} · ${clip(oneLine(run.name), 80)} #${run.run_number}`;
+              const info = [
+                `**${st.label}**${dur ? ` · ${dur}` : ''}`,
+                `**Branch** ${branch}  ·  **Commit** ${short ? `[${code(short)}](${commitUrl})` : '_unknown_'}`,
+                `**By** ${actor ? `[${actor.login}](${actor.html_url})` : '_unknown_'}  ·  **Event** ${code(run.event)}${prs ? `  ·  ${prs}` : ''}`,
+              ].join('\n');
+              const foot = `-# ${attempt > 1 ? `Attempt ${attempt} · ` : ''}Started <t:${ts(run.run_started_at || run.created_at)}:R>`;
+
+              // Components V2 allows 4000 characters of text per message.
+              const fixed = head.length + sub.length + info.length + quote.length + foot.length;
+              let jl = jobLines(15).join('\n');
+              jl = clip(jl, Math.max(300, 3900 - fixed));
+
+              const textDisplay = content => ({type: 10, content});
+              const divider = () => ({type: 14, divider: true, spacing: 1});
+              const headerTexts = [head, sub].map(textDisplay);
+              const header = actor && actor.avatar_url
+                ? [{type: 9, components: headerTexts, accessory: {type: 11, media: {url: actor.avatar_url}}}]
+                : headerTexts;
+
+              return {
+                flags: V2_FLAG,
+                allowed_mentions: {parse: []},
+                components: [{
+                  type: 17,
+                  accent_color: st.color,
+                  components: [
+                    ...header,
+                    divider(),
+                    textDisplay(info),
+                    ...(quote ? [textDisplay(quote)] : []),
+                    ...(jl ? [divider(), textDisplay(jl)] : []),
+                    textDisplay(foot),
+                    {type: 1, components: links},
+                  ],
+                }],
+              };
+            }
+
+            // ---------------------------------------------------------------
+            // Create or update
+            // ---------------------------------------------------------------
+            let messageId = fs.existsSync(STATE_FILE) ? fs.readFileSync(STATE_FILE, 'utf8').trim() : '';
+            if (!/^\d+$/.test(messageId)) messageId = '';
+
+            const message = buildMessage();
+
+            if (messageId) {
+              const res = await dw('PATCH', `/messages/${messageId}`, {body: message});
+              if (res.ok) {
+                core.info(`Updated Discord message ${messageId}.`);
+              } else if (res.status === 404) {
+                core.warning('Discord message is gone; posting a new one.');
+                messageId = '';
+              } else {
+                must(res, 'Update message');
+              }
+            }
+
+            if (!messageId) {
+              // No mapping (cache expired, missed start event, or message deleted).
+              const res = must(await dw('POST', '', {query: {wait: 'true'}, body: message}), 'Create message');
+              messageId = res.data && res.data.id;
+              if (!messageId) throw new Error('Discord did not return a message ID.');
+              fs.mkdirSync(STATE_DIR, {recursive: true});
+              fs.writeFileSync(STATE_FILE, `${messageId}\n`);
+              core.setOutput('save', 'true');
+              core.info(`Created Discord message ${messageId}.`);
+            }
+
+      # Persist a newly created message ID. The key is unique per notifier run,
+      # so it never collides with an earlier (immutable) entry.
+      - name: Save Discord message ID
+        if: always() && steps.notify.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .discord-actions-state
+          key: discord-actions-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-${{ github.run_id }}
