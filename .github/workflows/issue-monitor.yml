@@ -1,0 +1,581 @@
+name: Issue Monitor
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+      - closed
+      - reopened
+      - labeled
+      - unlabeled
+      - assigned
+      - unassigned
+      - locked
+      - unlocked
+      - milestoned
+      - demilestoned
+
+  issue_comment:
+    types:
+      - created
+      - edited
+      - deleted
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-monitor-${{ github.repository }}-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Synchronize GitHub issue with Discord
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    if: >-
+      ${{
+        github.event.issue.pull_request == null &&
+        (
+          github.event_name != 'issue_comment' ||
+          github.event.comment.user.type != 'Bot'
+        )
+      }}
+
+    steps:
+      - name: Validate configuration
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${WEBHOOK_URL:-}" ]]; then
+            echo "::error::Missing DISCORD_WEBHOOK_URL secret."
+            exit 1
+          fi
+
+          if [[ ! "$WEBHOOK_URL" =~ ^https://discord\.com/api/webhooks/([0-9]+)/([^/?#]+)$ ]]; then
+            echo "::error::Invalid Discord webhook URL."
+            exit 1
+          fi
+
+      - name: Find existing Discord mappings
+        id: mapping
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id || '' }}
+
+        run: |
+          set -euo pipefail
+
+          # Retrieve all issue comments, including older mapping comments.
+          COMMENTS=$(gh api --paginate \
+            "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+            | jq -s 'add')
+
+          # Find the Discord forum thread and original issue message.
+          ISSUE_MARKER=$(printf '%s' "$COMMENTS" | jq -r '
+            [
+              .[]
+              | select(
+                  (.body // "")
+                  | contains("<!-- issue-monitor:v1 ")
+                )
+            ]
+            | last
+            | .body // empty
+          ')
+
+          THREAD_ID=""
+          ISSUE_MESSAGE_ID=""
+
+          if [[ "$ISSUE_MARKER" =~ thread_id=([0-9]+)\ message_id=([0-9]+) ]]; then
+            THREAD_ID="${BASH_REMATCH[1]}"
+            ISSUE_MESSAGE_ID="${BASH_REMATCH[2]}"
+          fi
+
+          # Find the Discord message associated with this GitHub comment.
+          COMMENT_MESSAGE_ID=""
+
+          if [[ -n "${COMMENT_ID:-}" ]]; then
+            COMMENT_MARKER=$(printf '%s' "$COMMENTS" | jq -r \
+              --arg id "$COMMENT_ID" '
+              [
+                .[]
+                | select(
+                    (.body // "")
+                    | contains(
+                        "<!-- issue-monitor-comment:v1 github_comment_id=" + $id + " "
+                      )
+                  )
+              ]
+              | last
+              | .body // empty
+            ')
+
+            if [[ "$COMMENT_MARKER" =~ discord_message_id=([0-9]+) ]]; then
+              COMMENT_MESSAGE_ID="${BASH_REMATCH[1]}"
+            fi
+          fi
+
+          echo "thread_id=$THREAD_ID" >> "$GITHUB_OUTPUT"
+          echo "issue_message_id=$ISSUE_MESSAGE_ID" >> "$GITHUB_OUTPUT"
+          echo "comment_message_id=$COMMENT_MESSAGE_ID" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------
+      # Issue creation and updates
+      # ------------------------------------------------------
+
+      - name: Create or update issue post
+        if: github.event_name == 'issues'
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+          REPOSITORY_URL: ${{ github.event.repository.html_url }}
+
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          ISSUE_STATE: ${{ github.event.issue.state }}
+          ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ', ') }}
+          ISSUE_ASSIGNEES: ${{ join(github.event.issue.assignees.*.login, ', ') }}
+          ISSUE_LOCKED: ${{ github.event.issue.locked }}
+
+          EVENT_ACTION: ${{ github.event.action }}
+
+          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
+          MESSAGE_ID: ${{ steps.mapping.outputs.issue_message_id }}
+
+        run: |
+          set -euo pipefail
+
+          WEBHOOK_ID=$(sed -E 's#https://discord\.com/api/webhooks/([0-9]+)/.*#\1#' <<< "$WEBHOOK_URL")
+          WEBHOOK_TOKEN=$(sed -E 's#https://discord\.com/api/webhooks/[0-9]+/([^/?#]+).*#\1#' <<< "$WEBHOOK_URL")
+
+          # Determine issue status.
+          if [[ "$ISSUE_STATE" == "closed" ]]; then
+            STATUS="CLOSED"
+            COLOR=5763719
+          else
+            STATUS="OPEN"
+            COLOR=3066993
+          fi
+
+          if [[ "$ISSUE_LOCKED" == "true" ]]; then
+            LOCK_STATUS="Locked"
+          else
+            LOCK_STATUS="Unlocked"
+          fi
+
+          LABELS="${ISSUE_LABELS:-None}"
+          ASSIGNEES="${ISSUE_ASSIGNEES:-Unassigned}"
+
+          THREAD_NAME="[${REPOSITORY}] #${ISSUE_NUMBER} · ${ISSUE_TITLE}"
+          THREAD_NAME="${THREAD_NAME:0:100}"
+
+          EMBED=$(jq -n \
+            --arg repository "$REPOSITORY" \
+            --arg repository_url "$REPOSITORY_URL" \
+            --arg number "$ISSUE_NUMBER" \
+            --arg title "$ISSUE_TITLE" \
+            --arg body "${ISSUE_BODY:-}" \
+            --arg issue_url "$ISSUE_URL" \
+            --arg author "${ISSUE_AUTHOR:-Unknown}" \
+            --arg labels "$LABELS" \
+            --arg assignees "$ASSIGNEES" \
+            --arg status "$STATUS" \
+            --arg lock_status "$LOCK_STATUS" \
+            --argjson color "$COLOR" \
+            '
+            def clip($limit):
+              if length > $limit then
+                .[0:($limit - 1)] + "…"
+              else
+                .
+              end;
+
+            {
+              title: (
+                ("#" + $number + " · " + $title)
+                | clip(256)
+              ),
+
+              url: $issue_url,
+
+              description: (
+                if $body == "" then
+                  "No description provided."
+                else
+                  $body
+                end
+                | clip(3500)
+              ),
+
+              color: $color,
+
+              fields: [
+                {
+                  name: "Repository",
+                  value: ("[" + $repository + "](" + $repository_url + ")"),
+                  inline: true
+                },
+                {
+                  name: "Author",
+                  value: ($author | clip(100)),
+                  inline: true
+                },
+                {
+                  name: "Status",
+                  value: $status,
+                  inline: true
+                },
+                {
+                  name: "Labels",
+                  value: ($labels | clip(500)),
+                  inline: false
+                },
+                {
+                  name: "Assignees",
+                  value: ($assignees | clip(500)),
+                  inline: true
+                },
+                {
+                  name: "Conversation",
+                  value: $lock_status,
+                  inline: true
+                }
+              ],
+
+              footer: {
+                text: "Issue Monitor · GitHub"
+              }
+            }
+            ')
+
+          PAYLOAD=$(jq -n --argjson embed "$EMBED" \
+            '{
+              embeds: [$embed],
+              allowed_mentions: {parse: []}
+            }')
+
+          RESPONSE=$(mktemp)
+          trap 'rm -f "$RESPONSE"' EXIT
+
+          if [[ -n "$THREAD_ID" && -n "$MESSAGE_ID" ]]; then
+
+            echo "Updating existing issue post."
+
+            ENDPOINT="https://discord.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}/messages/${MESSAGE_ID}?thread_id=${THREAD_ID}"
+
+            HTTP_STATUS=$(curl \
+              --silent --show-error \
+              --output "$RESPONSE" \
+              --write-out "%{http_code}" \
+              --request PATCH \
+              --url "$ENDPOINT" \
+              --header "Content-Type: application/json" \
+              --data-binary "$PAYLOAD" \
+              --connect-timeout 10 \
+              --max-time 30)
+
+            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "::error::Discord returned HTTP $HTTP_STATUS."
+              cat "$RESPONSE"
+              exit 1
+            fi
+
+          else
+
+            if [[ "$EVENT_ACTION" != "opened" ]]; then
+              echo "::error::No existing Discord post mapping found."
+              exit 1
+            fi
+
+            echo "Creating a new Discord forum post."
+
+            PAYLOAD=$(jq -n \
+              --arg thread_name "$THREAD_NAME" \
+              --argjson embed "$EMBED" \
+              '{
+                thread_name: $thread_name,
+                embeds: [$embed],
+                allowed_mentions: {parse: []}
+              }')
+
+            HTTP_STATUS=$(curl \
+              --silent --show-error \
+              --output "$RESPONSE" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --url "${WEBHOOK_URL}?wait=true" \
+              --header "Content-Type: application/json" \
+              --data-binary "$PAYLOAD" \
+              --connect-timeout 10 \
+              --max-time 30)
+
+            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "::error::Discord returned HTTP $HTTP_STATUS."
+              cat "$RESPONSE"
+              exit 1
+            fi
+
+            MESSAGE_ID=$(jq -r '.id // empty' "$RESPONSE")
+            THREAD_ID=$(jq -r '.channel_id // empty' "$RESPONSE")
+
+            if [[ -z "$MESSAGE_ID" || -z "$THREAD_ID" ]]; then
+              echo "::error::Discord did not return valid IDs."
+              exit 1
+            fi
+
+            # Store the issue-to-thread mapping in a hidden comment.
+            MARKER="<!-- issue-monitor:v1 thread_id=${THREAD_ID} message_id=${MESSAGE_ID} -->"
+
+            gh api \
+              --method POST \
+              "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments" \
+              -f body="$MARKER" \
+              > /dev/null
+
+            echo "Created issue post and stored its mapping."
+
+          fi
+
+          echo "Issue synchronization completed."
+
+      # ------------------------------------------------------
+      # GitHub comment creation, editing and deletion
+      # ------------------------------------------------------
+
+      - name: Synchronize GitHub comment
+        if: github.event_name == 'issue_comment'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+          COMMENT_ACTION: ${{ github.event.action }}
+
+          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
+          COMMENT_MESSAGE_ID: ${{ steps.mapping.outputs.comment_message_id }}
+
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$THREAD_ID" ]]; then
+            echo "::error::No Discord thread mapping found for this issue."
+            exit 1
+          fi
+
+          WEBHOOK_ID=$(sed -E 's#https://discord\.com/api/webhooks/([0-9]+)/.*#\1#' <<< "$WEBHOOK_URL")
+          WEBHOOK_TOKEN=$(sed -E 's#https://discord\.com/api/webhooks/[0-9]+/([^/?#]+).*#\1#' <<< "$WEBHOOK_URL")
+
+          BASE_ENDPOINT="https://discord.com/api/webhooks/${WEBHOOK_ID}/${WEBHOOK_TOKEN}"
+
+          RESPONSE=$(mktemp)
+          trap 'rm -f "$RESPONSE"' EXIT
+
+          # ------------------------------------------------
+          # Delete an existing Discord comment message.
+          # ------------------------------------------------
+
+          if [[ "$COMMENT_ACTION" == "deleted" ]]; then
+
+            if [[ -z "$COMMENT_MESSAGE_ID" ]]; then
+              echo "No Discord copy exists for this deleted comment."
+              exit 0
+            fi
+
+            ENDPOINT="${BASE_ENDPOINT}/messages/${COMMENT_MESSAGE_ID}?thread_id=${THREAD_ID}"
+
+            HTTP_STATUS=$(curl \
+              --silent --show-error \
+              --output "$RESPONSE" \
+              --write-out "%{http_code}" \
+              --request DELETE \
+              --url "$ENDPOINT" \
+              --connect-timeout 10 \
+              --max-time 30)
+
+            if [[ "$HTTP_STATUS" == "404" ]]; then
+              echo "Discord message was already deleted."
+              exit 0
+            fi
+
+            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "::error::Discord returned HTTP $HTTP_STATUS."
+              cat "$RESPONSE"
+              exit 1
+            fi
+
+            echo "Deleted the Discord copy of the GitHub comment."
+            exit 0
+          fi
+
+          # ------------------------------------------------
+          # Prepare the comment embed.
+          # ------------------------------------------------
+
+          EMBED=$(jq -n \
+            --arg author "$COMMENT_AUTHOR" \
+            --arg body "${COMMENT_BODY:-}" \
+            --arg url "$COMMENT_URL" \
+            --arg number "$ISSUE_NUMBER" \
+            '
+            def clip($limit):
+              if length > $limit then
+                .[0:($limit - 1)] + "…"
+              else
+                .
+              end;
+
+            {
+              title: ("GitHub comment · #" + $number + " by " + $author)
+                | clip(256),
+
+              url: $url,
+
+              description: (
+                if $body == "" then
+                  "No comment content."
+                else
+                  $body
+                end
+                | clip(3800)
+              ),
+
+              color: 7506394,
+
+              footer: {
+                text: "Issue Monitor · GitHub Comment"
+              }
+            }
+            ')
+
+          PAYLOAD=$(jq -n --argjson embed "$EMBED" \
+            '{
+              embeds: [$embed],
+              allowed_mentions: {parse: []}
+            }')
+
+          # ------------------------------------------------
+          # Update an existing Discord comment copy.
+          # ------------------------------------------------
+
+          if [[ "$COMMENT_ACTION" == "edited" ]]; then
+
+            if [[ -z "$COMMENT_MESSAGE_ID" ]]; then
+              echo "No previous Discord copy exists for this comment. Skipping edit."
+              exit 0
+            fi
+
+            ENDPOINT="${BASE_ENDPOINT}/messages/${COMMENT_MESSAGE_ID}?thread_id=${THREAD_ID}"
+
+            HTTP_STATUS=$(curl \
+              --silent --show-error \
+              --output "$RESPONSE" \
+              --write-out "%{http_code}" \
+              --request PATCH \
+              --url "$ENDPOINT" \
+              --header "Content-Type: application/json" \
+              --data-binary "$PAYLOAD" \
+              --connect-timeout 10 \
+              --max-time 30)
+
+            if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "::error::Discord returned HTTP $HTTP_STATUS."
+              cat "$RESPONSE"
+              exit 1
+            fi
+
+            echo "Updated the Discord copy of the GitHub comment."
+            exit 0
+          fi
+
+          # ------------------------------------------------
+          # Forward a newly created GitHub comment.
+          # ------------------------------------------------
+
+          if [[ -n "$COMMENT_MESSAGE_ID" ]]; then
+            echo "This comment already has a Discord copy. Skipping duplicate."
+            exit 0
+          fi
+
+          ENDPOINT="${WEBHOOK_URL}?thread_id=${THREAD_ID}&wait=true"
+
+          HTTP_STATUS=$(curl \
+            --silent --show-error \
+            --output "$RESPONSE" \
+            --write-out "%{http_code}" \
+            --request POST \
+            --url "$ENDPOINT" \
+            --header "Content-Type: application/json" \
+            --data-binary "$PAYLOAD" \
+            --connect-timeout 10 \
+            --max-time 30)
+
+          if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+            echo "::error::Discord returned HTTP $HTTP_STATUS."
+            cat "$RESPONSE"
+            exit 1
+          fi
+
+          DISCORD_MESSAGE_ID=$(jq -r '.id // empty' "$RESPONSE")
+
+          if [[ -z "$DISCORD_MESSAGE_ID" ]]; then
+            echo "::error::Discord did not return a message ID."
+            exit 1
+          fi
+
+          # Store the comment-to-message mapping.
+          MARKER="<!-- issue-monitor-comment:v1 github_comment_id=${COMMENT_ID} discord_message_id=${DISCORD_MESSAGE_ID} thread_id=${THREAD_ID} -->"
+
+          gh api \
+            --method POST \
+            "repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments" \
+            -f body="$MARKER" \
+            > /dev/null
+
+          echo "Forwarded GitHub comment and stored its mapping."
+
+      - name: Workflow summary
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          THREAD_ID: ${{ steps.mapping.outputs.thread_id }}
+        run: |
+          {
+            echo "## Issue Monitor"
+            echo
+            echo "- **Repository:** \`$REPOSITORY\`"
+            echo "- **Issue:** [#$ISSUE_NUMBER]($ISSUE_URL)"
+            echo "- **Event:** \`${EVENT_NAME}.${EVENT_ACTION}\`"
+            echo "- **Result:** $JOB_STATUS"
+
+            if [[ -n "${THREAD_ID:-}" ]]; then
+              echo "- **Discord thread:** \`$THREAD_ID\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
