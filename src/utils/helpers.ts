@@ -326,9 +326,18 @@ export function downloadFile(
     openTab(url);
     opts.onComplete?.('tab');
   };
+  const handleFailure = (err: unknown): void => {
+    if (settled) return;
+    if (shouldOpenTabOnError()) {
+      triggerTabFallback();
+    } else {
+      settled = true;
+      opts.onError?.(err);
+    }
+  };
 
   const gmDownload = resolveGm('GM_download', GM_download) as
-    | ((details: Record<string, any>) => { abort?: () => void } | undefined)
+    | ((details: Record<string, any>) => ({ abort?: () => void } & Partial<PromiseLike<unknown>>) | undefined)
     | null;
   if (gmDownload) {
     try {
@@ -348,21 +357,10 @@ export function downloadFile(
             opts.onAbort?.();
             return;
           }
-          if (shouldOpenTabOnError()) {
-            triggerTabFallback();
-          } else {
-            settled = true;
-            opts.onError?.(err);
-          }
+          handleFailure(err);
         },
         ontimeout: () => {
-          if (settled) return;
-          if (shouldOpenTabOnError()) {
-            triggerTabFallback();
-          } else {
-            settled = true;
-            opts.onError?.(new Error('Download timed out'));
-          }
+          handleFailure(new Error('Download timed out'));
         },
         onabort: () => {
           if (settled) return;
@@ -370,27 +368,35 @@ export function downloadFile(
           opts.onAbort?.();
         }
       });
+      if (handle && typeof handle.then === 'function') {
+        handle.then(
+          (res: unknown) => {
+            if (res === false) {
+              handleFailure(new Error('Download failed'));
+            }
+          },
+          (err: any) => {
+            if (settled) return;
+            if (err?.error === 'aborted' || isAbortError(err)) {
+              settled = true;
+              opts.onAbort?.();
+              return;
+            }
+            handleFailure(err);
+          }
+        );
+      }
       if (handle && typeof handle.abort === 'function') {
         return { abort: () => handle.abort?.() };
       }
       return null;
     } catch (err) {
-      if (shouldOpenTabOnError()) {
-        triggerTabFallback();
-      } else if (!settled) {
-        settled = true;
-        opts.onError?.(err);
-      }
+      handleFailure(err);
       return null;
     }
   }
 
-  if (shouldOpenTabOnError()) {
-    triggerTabFallback();
-  } else {
-    settled = true;
-    opts.onError?.(new Error('GM_download unavailable'));
-  }
+  handleFailure(new Error('GM_download unavailable'));
   return null;
 }
 

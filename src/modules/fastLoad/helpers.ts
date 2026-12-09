@@ -411,6 +411,74 @@ export function hashGqlQuery(q: string): string {
   return hashString(normalizeGqlQuery(q));
 }
 
+export function hashMediaListSelection(q: string): string {
+  if (typeof q !== 'string' || !q) return hashString('');
+  const rawTokens = q.match(GQL_TOKEN_RE);
+  const tokens = rawTokens ? rawTokens.filter((t) => t[0] !== '#') : null;
+  if (!tokens || tokens.length === 0) return hashString(normalizeGqlQuery(q));
+
+  const out: string[] = [];
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let blockKind: 'none' | 'query' | 'other' = 'none';
+  let nextHeader: 'query' | 'other' | null = null;
+  let skipHeaderParens = false;
+  let skipMlcParens = false;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '{') {
+      if (braceDepth === 0 && parenDepth === 0) {
+        blockKind = nextHeader === 'other' ? 'other' : 'query';
+        nextHeader = null;
+      }
+      braceDepth++;
+      out.push(tok);
+      continue;
+    }
+    if (tok === '}') {
+      if (braceDepth > 0) braceDepth--;
+      if (braceDepth === 0) blockKind = 'none';
+      out.push(tok);
+      continue;
+    }
+    if (tok === '(') {
+      if (braceDepth === 0 && parenDepth === 0 && nextHeader !== 'other') {
+        skipHeaderParens = true;
+      } else if (blockKind === 'query' && braceDepth === 1 && parenDepth === 0 && tokens[i - 1] === 'MediaListCollection') {
+        skipMlcParens = true;
+      }
+      parenDepth++;
+      if (!skipHeaderParens && !skipMlcParens) out.push(tok);
+      continue;
+    }
+    if (tok === ')') {
+      const skipping = skipHeaderParens || skipMlcParens;
+      if (parenDepth > 0) parenDepth--;
+      if (parenDepth === 0) {
+        skipHeaderParens = false;
+        skipMlcParens = false;
+      }
+      if (!skipping) out.push(tok);
+      continue;
+    }
+    if (skipHeaderParens || skipMlcParens) continue;
+    if (braceDepth === 0 && parenDepth === 0) {
+      if (tok === 'fragment' || tok === 'mutation' || tok === 'subscription') {
+        nextHeader = 'other';
+        out.push(tok);
+      } else if (tok === 'query') {
+        nextHeader = 'query';
+      } else if (nextHeader === 'other') {
+        out.push(tok);
+      }
+      continue;
+    }
+    out.push(tok);
+  }
+  return hashString(out.join(' '));
+}
+
 export function stableStringify(obj: any): string {
   if (obj === null || typeof obj !== 'object') {
     return JSON.stringify(obj);
@@ -474,9 +542,8 @@ export function buildQueryCacheKey(
       resolvedId = userMap.get(String(userName).toLowerCase());
     }
     const who = resolvedId || (userName ? String(userName).toLowerCase() : getViewerFromWindow().id || 'me');
-    const suffix = canonical
-      ? stableStringify(rest)
-      : `${stableStringify(rest)}:${hashGqlQuery(queryStr)}`;
+    const selHash = canonical ? hashMediaListSelection(queryStr) : hashGqlQuery(queryStr);
+    const suffix = `${stableStringify(rest)}:${selHash}`;
     return `${prefix}:MediaListCollection:${String(type).toUpperCase()}:${who}:${suffix}`;
   }
   const taxKind = getTaxonomyKind(q);

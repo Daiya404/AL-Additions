@@ -19,6 +19,7 @@ import {
   isViewerQuery,
   isUnfilteredMediaListVars,
   isUnfilteredMediaListQuery,
+  hashMediaListSelection,
   buildQueryCacheKey,
   isRpcBlocked
 } from '../src/modules/fastLoad/helpers';
@@ -878,6 +879,99 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         await _boot('fastLoad');
       }
     });
+
+    it('isolates MediaListCollection queries with identical variables but distinct selection sets (base vs extras vs tags)', async () => {
+      const baseQuery =
+        'query($userId:Int,$userName:String,$type:MediaType){MediaListCollection(userId:$userId,userName:$userName,type:$type){lists{name entries{id media{id title{userPreferred}}}}user{id name}}}';
+      const extrasQuery =
+        'query($userId:Int,$userName:String,$type:MediaType){MediaListCollection(userId:$userId,userName:$userName,type:$type){lists{name entries{id media{id countryOfOrigin genres}}}user{id}}}';
+      const tagsQuery =
+        'query($userId:Int,$userName:String,$type:MediaType){MediaListCollection(userId:$userId,userName:$userName,type:$type){lists{name entries{id media{id tags{id name}}}}user{id}}}';
+
+      const baseRes = { data: { MediaListCollection: { user: { id: 5328561, name: 'MatiX' }, lists: [{ name: 'Watching', entries: [{ id: 1, media: { id: 10, title: { userPreferred: 'Frieren' } } }] }] } } };
+      const extrasRes = { data: { MediaListCollection: { user: { id: 5328561 }, lists: [{ name: 'Watching', entries: [{ id: 1, media: { id: 10, countryOfOrigin: 'JP', genres: ['Adventure', 'Drama'] } }] }] } } };
+      const tagsRes = { data: { MediaListCollection: { user: { id: 5328561 }, lists: [{ name: 'Watching', entries: [{ id: 1, media: { id: 10, tags: [{ id: 99, name: 'Magic' }] } }] }] } } };
+
+      mockNativeFetch
+        .mockResolvedValueOnce(createJsonResponse(baseRes))
+        .mockResolvedValueOnce(createJsonResponse(extrasRes))
+        .mockResolvedValueOnce(createJsonResponse(tagsRes));
+
+      const vars = { userId: 5328561, type: 'ANIME' };
+      const rBase = await window.fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: baseQuery, variables: vars })
+      });
+      await flushAsync();
+
+      const rExtras = await window.fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: extrasQuery, variables: vars })
+      });
+      await flushAsync();
+
+      const rTags = await window.fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: tagsQuery, variables: vars })
+      });
+      await flushAsync();
+
+      expect(mockNativeFetch).toHaveBeenCalledTimes(3);
+      expect(await rBase.json()).toEqual(baseRes);
+      expect(await rExtras.json()).toEqual(extrasRes);
+      expect(await rTags.json()).toEqual(tagsRes);
+
+      expect(rpcKey(['/graphql', baseQuery, vars, {}])).not.toBe(rpcKey(['/graphql', extrasQuery, vars, {}]));
+      expect(rpcKey(['/graphql', extrasQuery, vars, {}])).not.toBe(rpcKey(['/graphql', tagsQuery, vars, {}]));
+
+      const origWorker = window.Worker;
+      class TplWorker extends EventTarget {
+        postMessage(data: any) {
+          setTimeout(() => {
+            this.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'RPC', id: data.id, result: { MediaListCollection: { user: { id: 5328562, name: 'TplUser' }, lists: [] } } }
+              })
+            );
+          }, 0);
+        }
+        terminate() {}
+      }
+
+      try {
+        (window as any).Worker = TplWorker;
+        const unhook = hookWorker(() => false);
+        try {
+          const w = new window.Worker('/app.worker.js');
+          w.postMessage({
+            type: 'RPC',
+            id: 'base-1',
+            method: 'fetch',
+            params: ['/graphql', baseQuery, { userId: 5328562, type: 'ANIME' }, {}]
+          });
+          await flushAsync();
+          const savedBase = gmStore.get('ala_mod_fastLoad_rpc:listTpl:v2', null);
+          expect(savedBase).toContain('title');
+
+          w.postMessage({
+            type: 'RPC',
+            id: 'extras-1',
+            method: 'fetch',
+            params: ['/graphql', extrasQuery, { userId: 5328562, type: 'ANIME' }, {}]
+          });
+          await flushAsync();
+          expect(gmStore.get('ala_mod_fastLoad_rpc:listTpl:v2', null)).toBe(savedBase);
+        } finally {
+          unhook();
+        }
+      } finally {
+        (window as any).Worker = origWorker;
+        await _boot('fastLoad');
+      }
+    });
   });
 
   describe('BUG-47: Full-Payload GraphQL Error Detection', () => {
@@ -1092,7 +1186,12 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
 
         prefetchWorkerList('ANIME', 55501, 'OldUser');
         const rpcInflight = (window as any).__ALFL_RPC_INFLIGHT__ as Map<string, any>;
-        const key = 'rpc:MediaListCollection:ANIME:55501:{}';
+        const key = rpcKey([
+          '/graphql',
+          'query($userId:Int,$type:MediaType){MediaListCollection(userId:$userId,type:$type){lists{name}}}',
+          { userId: 55501, type: 'ANIME' },
+          {}
+        ]);
         const firstFlight = rpcInflight.get(key);
         expect(firstFlight).toBeDefined();
 
@@ -1336,7 +1435,13 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         let unhook = hookWorker(() => false);
         const w1 = new window.Worker('/app.worker.js');
         const rpcCache = (window as any).__ALFL_RPC_CACHE__ as Map<string, any>;
-        rpcCache.set('rpc:MediaListCollection:ANIME:55511:{}', {
+        const hitDisposedParams = [
+          '/graphql',
+          'query($userId:Int,$type:MediaType){MediaListCollection(userId:$userId,type:$type){lists{name}}}',
+          { userId: 55511, type: 'ANIME' },
+          {}
+        ];
+        rpcCache.set(rpcKey(hitDisposedParams), {
           time: Date.now(),
           msg: { type: 'RPC', id: 'cached', result: { MediaListCollection: { lists: [{ name: 'Cached' }] } } }
         });
@@ -1371,11 +1476,19 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
           rejectFlight = rej;
         });
         flightPromise.catch(() => {});
-        rpcInflight.set('rpc:MediaListCollection:ANIME:55512:{}', {
-          promise: flightPromise,
-          resolve: () => {},
-          reject: rejectFlight
-        });
+        rpcInflight.set(
+          rpcKey([
+            '/graphql',
+            'query($userId:Int,$type:MediaType){MediaListCollection(userId:$userId,type:$type){lists{name}}}',
+            { userId: 55512, type: 'ANIME' },
+            {}
+          ]),
+          {
+            promise: flightPromise,
+            resolve: () => {},
+            reject: rejectFlight
+          }
+        );
 
         const w2Msgs: any[] = [];
         w2.addEventListener('message', (ev: MessageEvent) => w2Msgs.push(ev.data));
@@ -1405,11 +1518,19 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         const flightPromise3 = new Promise((res) => {
           resolveFlight = res;
         });
-        rpcInflight.set('rpc:MediaListCollection:ANIME:55513:{}', {
-          promise: flightPromise3,
-          resolve: resolveFlight,
-          reject: () => {}
-        });
+        rpcInflight.set(
+          rpcKey([
+            '/graphql',
+            'query($userId:Int,$type:MediaType){MediaListCollection(userId:$userId,type:$type){lists{name}}}',
+            { userId: 55513, type: 'ANIME' },
+            {}
+          ]),
+          {
+            promise: flightPromise3,
+            resolve: resolveFlight,
+            reject: () => {}
+          }
+        );
 
         const w3Msgs: any[] = [];
         w3.addEventListener('message', (ev: MessageEvent) => w3Msgs.push(ev.data));
@@ -1569,21 +1690,22 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       }
     });
 
-    it('BUG-25: isolates inline literal MediaListCollection queries, conflicts, and multi-root queries from canonical :{} keys', () => {
+    it('BUG-25: isolates inline literal MediaListCollection queries, conflicts, and multi-root queries from canonical :{}:<selHash> keys', () => {
       // 1. Inline literal args for another user without variables
       const inlineOther = {
         query: 'query { MediaListCollection(userName: "OtherUser", type: MANGA) { lists { name } } }',
         variables: {}
       };
+      const inlineSelHash = hashMediaListSelection(inlineOther.query);
       expect(isUnfilteredMediaListQuery(inlineOther)).toBe(true);
       expect(makeKey({ url: '/graphql', headers: new Headers() }, inlineOther)).toBe(
-        'gql:MediaListCollection:MANGA:otheruser:{}'
+        `gql:MediaListCollection:MANGA:otheruser:{}:${inlineSelHash}`
       );
       expect(rpcKey(['/graphql', inlineOther.query, inlineOther.variables, {}])).toBe(
-        'rpc:MediaListCollection:MANGA:otheruser:{}'
+        `rpc:MediaListCollection:MANGA:otheruser:{}:${inlineSelHash}`
       );
 
-      // 2. Conflicting inline literal vs variables must NOT emit canonical :{}
+      // 2. Conflicting inline literal vs variables must NOT emit canonical :{}:<selHash>
       const conflicting = {
         query: 'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: 999, type: ANIME) { lists { name } } }',
         variables: { userId: 123, type: 'MANGA' }
@@ -1591,26 +1713,34 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       expect(isUnfilteredMediaListQuery(conflicting)).toBe(false);
       const conflictGqlKey = makeKey({ url: '/graphql', headers: new Headers() }, conflicting);
       const conflictRpcKey = rpcKey(['/graphql', conflicting.query, conflicting.variables, {}]);
-      expect(conflictGqlKey.endsWith(':{}')).toBe(false);
-      expect(conflictRpcKey.endsWith(':{}')).toBe(false);
+      expect(conflictGqlKey).not.toBe(`gql:MediaListCollection:MANGA:123:{}:${inlineSelHash}`);
+      expect(conflictRpcKey).not.toBe(`rpc:MediaListCollection:MANGA:123:{}:${inlineSelHash}`);
 
-      // 3. Unrecognized inline argument (status: COMPLETED) must NOT emit canonical :{}
+      // 3. Unrecognized inline argument (status: COMPLETED) must NOT share canonical :{}:<selHash>
       const inlineFiltered = {
         query: 'query { MediaListCollection(userId: 123, type: ANIME, status: COMPLETED) { lists { name } } }',
         variables: {}
       };
       expect(isUnfilteredMediaListQuery(inlineFiltered)).toBe(false);
-      expect(makeKey({ url: '/graphql', headers: new Headers() }, inlineFiltered).endsWith(':{}')).toBe(false);
-      expect(rpcKey(['/graphql', inlineFiltered.query, {}, {}]).endsWith(':{}')).toBe(false);
+      expect(makeKey({ url: '/graphql', headers: new Headers() }, inlineFiltered)).not.toBe(
+        `gql:MediaListCollection:ANIME:123:{}:${inlineSelHash}`
+      );
+      expect(rpcKey(['/graphql', inlineFiltered.query, {}, {}])).not.toBe(
+        `rpc:MediaListCollection:ANIME:123:{}:${inlineSelHash}`
+      );
 
-      // 4. Multi-root query (fields.size > 1) must NOT emit canonical :{}
+      // 4. Multi-root query (fields.size > 1) must NOT share canonical :{}:<selHash>
       const multiRoot = {
         query: 'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: $userId, type: $type) { lists { name } } Viewer { id } }',
         variables: { userId: 123, type: 'ANIME' }
       };
       expect(isUnfilteredMediaListQuery(multiRoot)).toBe(false);
-      expect(makeKey({ url: '/graphql', headers: new Headers() }, multiRoot).endsWith(':{}')).toBe(false);
-      expect(rpcKey(['/graphql', multiRoot.query, multiRoot.variables, {}]).endsWith(':{}')).toBe(false);
+      expect(makeKey({ url: '/graphql', headers: new Headers() }, multiRoot)).not.toBe(
+        `gql:MediaListCollection:ANIME:123:{}:${inlineSelHash}`
+      );
+      expect(rpcKey(['/graphql', multiRoot.query, multiRoot.variables, {}])).not.toBe(
+        `rpc:MediaListCollection:ANIME:123:{}:${inlineSelHash}`
+      );
     });
 
     it('BUG-26: clears RAM caches, userMap, idToUserMap, learned, and auth/pause state on disposeFeature("fastLoad") while preserving coreStorage', async () => {
@@ -1790,17 +1920,18 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
           query: 'query ($type: MediaType) { MediaListCollection(type: $type) { lists { name } } }',
           variables: { type: 'ANIME' }
         };
+        const viewerSelHash = hashMediaListSelection(viewerMlc.query);
         const gqlViewerKey = makeKey({ url: 'https://graphql.anilist.co', headers: new Headers() }, viewerMlc);
         const rpcViewerKey = rpcKey(['https://graphql.anilist.co', viewerMlc.query, viewerMlc.variables, {}]);
-        expect(gqlViewerKey).toBe('gql:MediaListCollection:ANIME:55123:{}');
-        expect(rpcViewerKey).toBe('rpc:MediaListCollection:ANIME:55123:{}');
+        expect(gqlViewerKey).toBe(`gql:MediaListCollection:ANIME:55123:{}:${viewerSelHash}`);
+        expect(rpcViewerKey).toBe(`rpc:MediaListCollection:ANIME:55123:{}:${viewerSelHash}`);
         expect(buildQueryCacheKey('gql', 'https://graphql.anilist.co', viewerMlc.query, viewerMlc.variables)).toBe(gqlViewerKey);
 
         delete (window as any).__NUXT__;
         const anonGqlKey = makeKey({ url: '/graphql', headers: new Headers() }, viewerMlc);
         const anonRpcKey = rpcKey(['/graphql', viewerMlc.query, viewerMlc.variables, {}]);
-        expect(anonGqlKey).toBe('gql:MediaListCollection:ANIME:me:{}');
-        expect(anonRpcKey).toBe('rpc:MediaListCollection:ANIME:me:{}');
+        expect(anonGqlKey).toBe(`gql:MediaListCollection:ANIME:me:{}:${viewerSelHash}`);
+        expect(anonRpcKey).toBe(`rpc:MediaListCollection:ANIME:me:{}:${viewerSelHash}`);
       } finally {
         if (origNuxt === undefined) delete (window as any).__NUXT__;
         else (window as any).__NUXT__ = origNuxt;

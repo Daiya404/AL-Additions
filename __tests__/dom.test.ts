@@ -105,4 +105,32 @@ describe('downloadFile (src/utils/helpers.ts)', () => {
       dlSpy.mockRestore();
     }
   });
+
+  it('handles Promise-returning GM_download rejections and false outcomes cleanly', async () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const dlSpy = vi.spyOn(globalThis, 'GM_download');
+
+    try {
+      const outcomes: string[] = [];
+      const errors: unknown[] = [];
+
+      dlSpy.mockImplementationOnce(() => Object.assign(Promise.reject(new Error('denied')), { abort: vi.fn() }) as any);
+      downloadFile('https://example.com/p1.png', 'p1.png', { onComplete: (m) => outcomes.push(m) });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(outcomes).toEqual(['tab']);
+
+      dlSpy.mockImplementationOnce(() => Object.assign(Promise.resolve(false), { abort: vi.fn() }) as any);
+      downloadFile('https://example.com/p2.png', 'p2.png', {
+        openTabOnError: false,
+        onError: (e) => errors.push(e)
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(errors).toHaveLength(1);
+    } finally {
+      clickSpy.mockRestore();
+      dlSpy.mockRestore();
+    }
+  });
 });
