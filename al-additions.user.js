@@ -8199,6 +8199,62 @@
 		}
 		return null;
 	}
+	var GM_DOWNLOAD_STALL_MS = 4e3;
+	async function downloadBannerBlob(rc, url, filename) {
+		const res = await rc.http.request(url, {
+			responseType: "blob",
+			timeout: 15e3
+		});
+		if (rc.signal.aborted) throw new Error("Download aborted");
+		if (typeof res?.status === "number" && res.status !== 0 && (res.status < 200 || res.status >= 300)) throw new Error(`HTTP ${res.status}`);
+		const blob = res?.response;
+		if (!(blob && typeof blob === "object" && typeof blob.size === "number" && typeof blob.slice === "function" && blob.size > 0) || typeof URL.createObjectURL !== "function") throw new Error("Invalid banner image blob");
+		const blobUrl = URL.createObjectURL(blob);
+		try {
+			const parent = document.body || document.documentElement;
+			if (!parent) throw new Error("No document root");
+			const a = document.createElement("a");
+			a.href = blobUrl;
+			a.download = filename;
+			a.style.display = "none";
+			parent.appendChild(a);
+			a.click();
+			a.remove();
+			return "download";
+		} finally {
+			rc.timeout(() => {
+				try {
+					URL.revokeObjectURL(blobUrl);
+				} catch {}
+			}, 6e4);
+		}
+	}
+	async function downloadBannerWithFallback(rc, url, filename) {
+		const gmAc = new AbortController();
+		let timedOut = false;
+		const cancelStallTimer = rc.timeout(() => {
+			timedOut = true;
+			gmAc.abort();
+		}, GM_DOWNLOAD_STALL_MS);
+		try {
+			return await rc.http.download(url, filename, {
+				openTabOnError: false,
+				signal: gmAc.signal
+			});
+		} catch (err) {
+			if (rc.signal.aborted || isAbortError(err) && !timedOut) throw err;
+		} finally {
+			cancelStallTimer();
+		}
+		try {
+			return await downloadBannerBlob(rc, url, filename);
+		} catch (blobErr) {
+			if (rc.signal.aborted || isAbortError(blobErr)) throw blobErr;
+		}
+		if (rc.signal.aborted) throw new Error("Download aborted");
+		openTab(url);
+		return "tab";
+	}
 	function safeDecodeURIComponent$1(raw) {
 		try {
 			return decodeURIComponent(raw);
@@ -8276,7 +8332,7 @@
 						if (!url) return;
 						const ext = (url.match(/\.(jpg|jpeg|png|webp)(?:\?|$)/i)?.[1] || "jpg").toLowerCase();
 						downloading = true;
-						rc.http.download(url, `anilist-banner-${slug}.${ext}`).then((outcome) => {
+						downloadBannerWithFallback(rc, url, `anilist-banner-${slug}.${ext}`).then((outcome) => {
 							downloading = false;
 							if (rc.signal.aborted || !btn.isConnected || !outcome) return;
 							btn.classList.add("is-done");
