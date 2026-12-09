@@ -1,7 +1,81 @@
 import { defineModule } from '../../core/registry';
 import { icon } from '../../utils/dom';
-import { isAbortError } from '../../utils/helpers';
-import type { CleanupFn, MountHandle } from '../../types';
+import { isAbortError, openTab } from '../../utils/helpers';
+import type { CleanupFn, MountHandle, RouteContext } from '../../types';
+
+const GM_DOWNLOAD_STALL_MS = 4000;
+
+async function downloadBannerBlob(
+  rc: Pick<RouteContext, 'http' | 'timeout' | 'signal'>,
+  url: string,
+  filename: string
+): Promise<'download'> {
+  const res = await rc.http.request(url, { responseType: 'blob', timeout: 15000 });
+  if (rc.signal.aborted) throw new Error('Download aborted');
+  if (typeof res?.status === 'number' && res.status !== 0 && (res.status < 200 || res.status >= 300)) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const blob = res?.response;
+  const isBlobLike =
+    blob && typeof blob === 'object' && typeof blob.size === 'number' && typeof blob.slice === 'function' && blob.size > 0;
+  if (!isBlobLike || typeof URL.createObjectURL !== 'function') {
+    throw new Error('Invalid banner image blob');
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const parent = document.body || document.documentElement;
+    if (!parent) throw new Error('No document root');
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    a.style.display = 'none';
+    parent.appendChild(a);
+    a.click();
+    a.remove();
+    return 'download';
+  } finally {
+    rc.timeout(() => {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {}
+    }, 60_000);
+  }
+}
+
+async function downloadBannerWithFallback(
+  rc: Pick<RouteContext, 'http' | 'timeout' | 'signal'>,
+  url: string,
+  filename: string
+): Promise<'download' | 'tab'> {
+  const gmAc = new AbortController();
+  let timedOut = false;
+  const cancelStallTimer = rc.timeout(() => {
+    timedOut = true;
+    gmAc.abort();
+  }, GM_DOWNLOAD_STALL_MS);
+
+  try {
+    return await rc.http.download(url, filename, { openTabOnError: false, signal: gmAc.signal });
+  } catch (err) {
+    if (rc.signal.aborted || (isAbortError(err) && !timedOut)) {
+      throw err;
+    }
+  } finally {
+    cancelStallTimer();
+  }
+
+  try {
+    return await downloadBannerBlob(rc, url, filename);
+  } catch (blobErr) {
+    if (rc.signal.aborted || isAbortError(blobErr)) {
+      throw blobErr;
+    }
+  }
+
+  if (rc.signal.aborted) throw new Error('Download aborted');
+  openTab(url);
+  return 'tab';
+}
 
 export function safeDecodeURIComponent(raw: string): string {
   try {
@@ -94,8 +168,7 @@ defineModule({
           const ext = (url.match(/\.(jpg|jpeg|png|webp)(?:\?|$)/i)?.[1] || 'jpg').toLowerCase();
           downloading = true;
 
-          void rc.http
-            .download(url, `anilist-banner-${slug}.${ext}`)
+          void downloadBannerWithFallback(rc, url, `anilist-banner-${slug}.${ext}`)
             .then((outcome) => {
               downloading = false;
               if (rc.signal.aborted || !btn.isConnected || !outcome) return;

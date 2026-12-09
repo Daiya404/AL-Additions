@@ -34,8 +34,15 @@ import {
   isMutation,
   isVolatile,
   buildQueryCacheKey,
+  hashMediaListSelection,
+  stripGqlCommentsAndStrings,
   isRpcBlocked
 } from './helpers';
+
+function isSupplementalMediaListQuery(queryStr: string): boolean {
+  const stripped = stripGqlCommentsAndStrings(queryStr);
+  return !/\btitle\b/.test(stripped) && /\b(?:genres|countryOfOrigin|tags|startedAt|completedAt)\b/.test(stripped);
+}
 
 export { lastAuth, clearLastAuth };
 
@@ -306,7 +313,7 @@ export const onIn = function (this: any, ev: MessageEvent) {
   if (p.key && d.error == null && p.epoch === rpcEpoch) {
     attempt(() => {
       const hasNextChunk = hasMediaListNextChunk(d.result);
-      const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}$/i);
+      const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
       if (unfilteredMlcMatch && hasNextChunk) {
         return;
       }
@@ -322,10 +329,11 @@ export const onIn = function (this: any, ev: MessageEvent) {
       if (unfilteredMlcMatch && !hasNextChunk) {
         const type = unfilteredMlcMatch[1];
         const target = unfilteredMlcMatch[2];
+        const selHash = unfilteredMlcMatch[3];
         const isNumeric = /^\d+$/.test(target);
         const resolvedUserId = isNumeric ? Number(target) : uid || userMap.get(target.toLowerCase());
         const resolvedUserName = !isNumeric ? target : uname || (resolvedUserId ? idToUserMap.get(resolvedUserId) : undefined);
-        moreKeys = getMediaListKeys(type, resolvedUserId, resolvedUserName);
+        moreKeys = getMediaListKeys(type, resolvedUserId, resolvedUserName, selHash);
       }
       const keysToSet = [...new Set([p.key!, ...(p.extraKeys || []), ...moreKeys])];
       for (const k of keysToSet) {
@@ -350,19 +358,25 @@ export const onIn = function (this: any, ev: MessageEvent) {
   }
 };
 
-export const getMediaListKeys = (type: string, userId?: number, userName?: string): string[] => {
+export const getMediaListKeys = (
+  type: string,
+  userId?: number,
+  userName?: string,
+  selHash?: string
+): string[] => {
   const keys = new Set<string>();
   const t = String(type).toUpperCase();
+  const suffix = selHash ? `{}:${selHash}` : '{}';
   if (userId) {
-    keys.add(`rpc:MediaListCollection:${t}:${userId}:{}`);
+    keys.add(`rpc:MediaListCollection:${t}:${userId}:${suffix}`);
     const mappedName = idToUserMap.get(userId);
-    if (mappedName) keys.add(`rpc:MediaListCollection:${t}:${mappedName}:{}`);
+    if (mappedName) keys.add(`rpc:MediaListCollection:${t}:${mappedName}:${suffix}`);
   }
   if (userName) {
     const norm = String(userName).trim().toLowerCase();
-    keys.add(`rpc:MediaListCollection:${t}:${norm}:{}`);
+    keys.add(`rpc:MediaListCollection:${t}:${norm}:${suffix}`);
     const mappedId = userMap.get(norm);
-    if (mappedId) keys.add(`rpc:MediaListCollection:${t}:${mappedId}:{}`);
+    if (mappedId) keys.add(`rpc:MediaListCollection:${t}:${mappedId}:${suffix}`);
   }
   return [...keys];
 };
@@ -444,7 +458,7 @@ export function prefetchWorkerList(
   const key = rpcKey(params);
   const now = Date.now();
 
-  const possibleKeys = getMediaListKeys(type, userId, userName);
+  const possibleKeys = getMediaListKeys(type, userId, userName, hashMediaListSelection(tpl.query));
   if (rpcInflight.has(key)) return;
   for (const k of possibleKeys) {
     const hit = rpcCache.get(k);
@@ -687,7 +701,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
           const rpcMeta = { url, query: queryStr, variables: varsObj, operationName };
           const mlcInfo = resolveMediaListQuery(q);
           const unfilteredMediaList = mlcInfo.canonical;
-          if (unfilteredMediaList && !mlcInfo.hasInlineLiterals) {
+          if (unfilteredMediaList && !mlcInfo.hasInlineLiterals && !isSupplementalMediaListQuery(queryStr)) {
             attempt(() => {
               const headers = { ...h };
               delete headers.Authorization;
@@ -746,7 +760,9 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
                   userId = userMap.get(userName.toLowerCase());
                 }
 
-                extraKeys = [...new Set([key, ...getMediaListKeys(type || 'ANIME', userId, userName)])];
+                extraKeys = [
+                  ...new Set([key, ...getMediaListKeys(type || 'ANIME', userId, userName, hashMediaListSelection(queryStr))])
+                ];
                 for (const k of extraKeys) {
                   if (!hit) {
                     const h = rpcCache.get(k);

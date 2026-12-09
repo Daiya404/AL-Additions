@@ -1278,7 +1278,7 @@ export const AniList = (() => {
     if (sep <= 0) return false;
     const who = rest.slice(0, sep);
     const varsSuffix = rest.slice(sep + 1);
-    if (varsSuffix !== '{}') return false;
+    if (varsSuffix !== '{}' && !varsSuffix.startsWith('{}:')) return false;
     if (resolvedId && who === String(resolvedId)) return true;
     if (resolvedName && who.toLowerCase() === resolvedName.toLowerCase()) return true;
     return false;

@@ -258,6 +258,14 @@
 			openTab(url);
 			opts.onComplete?.("tab");
 		};
+		const handleFailure = (err) => {
+			if (settled) return;
+			if (shouldOpenTabOnError()) triggerTabFallback();
+			else {
+				settled = true;
+				opts.onError?.(err);
+			}
+		};
 		const gmDownload = resolveGm("GM_download", _GM_download);
 		if (gmDownload) try {
 			const handle = gmDownload({
@@ -276,19 +284,10 @@
 						opts.onAbort?.();
 						return;
 					}
-					if (shouldOpenTabOnError()) triggerTabFallback();
-					else {
-						settled = true;
-						opts.onError?.(err);
-					}
+					handleFailure(err);
 				},
 				ontimeout: () => {
-					if (settled) return;
-					if (shouldOpenTabOnError()) triggerTabFallback();
-					else {
-						settled = true;
-						opts.onError?.(new Error("Download timed out"));
-					}
+					handleFailure(new Error("Download timed out"));
 				},
 				onabort: () => {
 					if (settled) return;
@@ -296,21 +295,24 @@
 					opts.onAbort?.();
 				}
 			});
+			if (handle && typeof handle.then === "function") handle.then((res) => {
+				if (res === false) handleFailure(new Error("Download failed"));
+			}, (err) => {
+				if (settled) return;
+				if (err?.error === "aborted" || isAbortError(err)) {
+					settled = true;
+					opts.onAbort?.();
+					return;
+				}
+				handleFailure(err);
+			});
 			if (handle && typeof handle.abort === "function") return { abort: () => handle.abort?.() };
 			return null;
 		} catch (err) {
-			if (shouldOpenTabOnError()) triggerTabFallback();
-			else if (!settled) {
-				settled = true;
-				opts.onError?.(err);
-			}
+			handleFailure(err);
 			return null;
 		}
-		if (shouldOpenTabOnError()) triggerTabFallback();
-		else {
-			settled = true;
-			opts.onError?.(new Error("GM_download unavailable"));
-		}
+		handleFailure(new Error("GM_download unavailable"));
 		return null;
 	}
 	var store$1 = {
@@ -8197,6 +8199,62 @@
 		}
 		return null;
 	}
+	var GM_DOWNLOAD_STALL_MS = 4e3;
+	async function downloadBannerBlob(rc, url, filename) {
+		const res = await rc.http.request(url, {
+			responseType: "blob",
+			timeout: 15e3
+		});
+		if (rc.signal.aborted) throw new Error("Download aborted");
+		if (typeof res?.status === "number" && res.status !== 0 && (res.status < 200 || res.status >= 300)) throw new Error(`HTTP ${res.status}`);
+		const blob = res?.response;
+		if (!(blob && typeof blob === "object" && typeof blob.size === "number" && typeof blob.slice === "function" && blob.size > 0) || typeof URL.createObjectURL !== "function") throw new Error("Invalid banner image blob");
+		const blobUrl = URL.createObjectURL(blob);
+		try {
+			const parent = document.body || document.documentElement;
+			if (!parent) throw new Error("No document root");
+			const a = document.createElement("a");
+			a.href = blobUrl;
+			a.download = filename;
+			a.style.display = "none";
+			parent.appendChild(a);
+			a.click();
+			a.remove();
+			return "download";
+		} finally {
+			rc.timeout(() => {
+				try {
+					URL.revokeObjectURL(blobUrl);
+				} catch {}
+			}, 6e4);
+		}
+	}
+	async function downloadBannerWithFallback(rc, url, filename) {
+		const gmAc = new AbortController();
+		let timedOut = false;
+		const cancelStallTimer = rc.timeout(() => {
+			timedOut = true;
+			gmAc.abort();
+		}, GM_DOWNLOAD_STALL_MS);
+		try {
+			return await rc.http.download(url, filename, {
+				openTabOnError: false,
+				signal: gmAc.signal
+			});
+		} catch (err) {
+			if (rc.signal.aborted || isAbortError(err) && !timedOut) throw err;
+		} finally {
+			cancelStallTimer();
+		}
+		try {
+			return await downloadBannerBlob(rc, url, filename);
+		} catch (blobErr) {
+			if (rc.signal.aborted || isAbortError(blobErr)) throw blobErr;
+		}
+		if (rc.signal.aborted) throw new Error("Download aborted");
+		openTab(url);
+		return "tab";
+	}
 	function safeDecodeURIComponent$1(raw) {
 		try {
 			return decodeURIComponent(raw);
@@ -8274,7 +8332,7 @@
 						if (!url) return;
 						const ext = (url.match(/\.(jpg|jpeg|png|webp)(?:\?|$)/i)?.[1] || "jpg").toLowerCase();
 						downloading = true;
-						rc.http.download(url, `anilist-banner-${slug}.${ext}`).then((outcome) => {
+						downloadBannerWithFallback(rc, url, `anilist-banner-${slug}.${ext}`).then((outcome) => {
 							downloading = false;
 							if (rc.signal.aborted || !btn.isConnected || !outcome) return;
 							btn.classList.add("is-done");
@@ -11452,6 +11510,65 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	function hashGqlQuery(q) {
 		return hashString(normalizeGqlQuery(q));
 	}
+	function hashMediaListSelection(q) {
+		if (typeof q !== "string" || !q) return hashString("");
+		const rawTokens = q.match(GQL_TOKEN_RE);
+		const tokens = rawTokens ? rawTokens.filter((t) => t[0] !== "#") : null;
+		if (!tokens || tokens.length === 0) return hashString(normalizeGqlQuery(q));
+		const out = [];
+		let braceDepth = 0;
+		let parenDepth = 0;
+		let blockKind = "none";
+		let nextHeader = null;
+		let skipHeaderParens = false;
+		let skipMlcParens = false;
+		for (let i = 0; i < tokens.length; i++) {
+			const tok = tokens[i];
+			if (tok === "{") {
+				if (braceDepth === 0 && parenDepth === 0) {
+					blockKind = nextHeader === "other" ? "other" : "query";
+					nextHeader = null;
+				}
+				braceDepth++;
+				out.push(tok);
+				continue;
+			}
+			if (tok === "}") {
+				if (braceDepth > 0) braceDepth--;
+				if (braceDepth === 0) blockKind = "none";
+				out.push(tok);
+				continue;
+			}
+			if (tok === "(") {
+				if (braceDepth === 0 && parenDepth === 0 && nextHeader !== "other") skipHeaderParens = true;
+				else if (blockKind === "query" && braceDepth === 1 && parenDepth === 0 && tokens[i - 1] === "MediaListCollection") skipMlcParens = true;
+				parenDepth++;
+				if (!skipHeaderParens && !skipMlcParens) out.push(tok);
+				continue;
+			}
+			if (tok === ")") {
+				const skipping = skipHeaderParens || skipMlcParens;
+				if (parenDepth > 0) parenDepth--;
+				if (parenDepth === 0) {
+					skipHeaderParens = false;
+					skipMlcParens = false;
+				}
+				if (!skipping) out.push(tok);
+				continue;
+			}
+			if (skipHeaderParens || skipMlcParens) continue;
+			if (braceDepth === 0 && parenDepth === 0) {
+				if (tok === "fragment" || tok === "mutation" || tok === "subscription") {
+					nextHeader = "other";
+					out.push(tok);
+				} else if (tok === "query") nextHeader = "query";
+				else if (nextHeader === "other") out.push(tok);
+				continue;
+			}
+			out.push(tok);
+		}
+		return hashString(out.join(" "));
+	}
 	function stableStringify(obj) {
 		if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
 		if (Array.isArray(obj)) return "[" + obj.map(stableStringify).join(",") + "]";
@@ -11494,7 +11611,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			let resolvedId = userId;
 			if (!resolvedId && userName) resolvedId = userMap.get(String(userName).toLowerCase());
 			const who = resolvedId || (userName ? String(userName).toLowerCase() : getViewerFromWindow().id || "me");
-			const suffix = canonical ? stableStringify(rest) : `${stableStringify(rest)}:${hashGqlQuery(queryStr)}`;
+			const selHash = canonical ? hashMediaListSelection(queryStr) : hashGqlQuery(queryStr);
+			const suffix = `${stableStringify(rest)}:${selHash}`;
 			return `${prefix}:MediaListCollection:${String(type).toUpperCase()}:${who}:${suffix}`;
 		}
 		const taxKind = getTaxonomyKind(q);
@@ -11522,6 +11640,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			return false;
 		}
 		return false;
+	}
+	function isSupplementalMediaListQuery(queryStr) {
+		const stripped = stripGqlCommentsAndStrings(queryStr);
+		return !/\btitle\b/.test(stripped) && /\b(?:genres|countryOfOrigin|tags|startedAt|completedAt)\b/.test(stripped);
 	}
 	var workerPending = new WeakMap();
 	var watched = new WeakSet();
@@ -11698,7 +11820,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 		if (p.key && d.error == null && p.epoch === rpcEpoch) attempt(() => {
 			const hasNextChunk = hasMediaListNextChunk(d.result);
-			const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}$/i);
+			const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
 			if (unfilteredMlcMatch && hasNextChunk) return;
 			const cached = {
 				time: Date.now(),
@@ -11712,9 +11834,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (unfilteredMlcMatch && !hasNextChunk) {
 				const type = unfilteredMlcMatch[1];
 				const target = unfilteredMlcMatch[2];
+				const selHash = unfilteredMlcMatch[3];
 				const isNumeric = /^\d+$/.test(target);
 				const resolvedUserId = isNumeric ? Number(target) : uid || userMap.get(target.toLowerCase());
-				moreKeys = getMediaListKeys(type, resolvedUserId, !isNumeric ? target : uname || (resolvedUserId ? idToUserMap.get(resolvedUserId) : void 0));
+				moreKeys = getMediaListKeys(type, resolvedUserId, !isNumeric ? target : uname || (resolvedUserId ? idToUserMap.get(resolvedUserId) : void 0), selHash);
 			}
 			const keysToSet = [...new Set([
 				p.key,
@@ -11734,19 +11857,20 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			operationName: p.operationName
 		}, ev);
 	};
-	var getMediaListKeys = (type, userId, userName) => {
+	var getMediaListKeys = (type, userId, userName, selHash) => {
 		const keys = new Set();
 		const t = String(type).toUpperCase();
+		const suffix = selHash ? `{}:${selHash}` : "{}";
 		if (userId) {
-			keys.add(`rpc:MediaListCollection:${t}:${userId}:{}`);
+			keys.add(`rpc:MediaListCollection:${t}:${userId}:${suffix}`);
 			const mappedName = idToUserMap.get(userId);
-			if (mappedName) keys.add(`rpc:MediaListCollection:${t}:${mappedName}:{}`);
+			if (mappedName) keys.add(`rpc:MediaListCollection:${t}:${mappedName}:${suffix}`);
 		}
 		if (userName) {
 			const norm = String(userName).trim().toLowerCase();
-			keys.add(`rpc:MediaListCollection:${t}:${norm}:{}`);
+			keys.add(`rpc:MediaListCollection:${t}:${norm}:${suffix}`);
 			const mappedId = userMap.get(norm);
-			if (mappedId) keys.add(`rpc:MediaListCollection:${t}:${mappedId}:{}`);
+			if (mappedId) keys.add(`rpc:MediaListCollection:${t}:${mappedId}:${suffix}`);
 		}
 		return [...keys];
 	};
@@ -11822,7 +11946,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		];
 		const key = rpcKey(params);
 		const now = Date.now();
-		const possibleKeys = getMediaListKeys(type, userId, userName);
+		const possibleKeys = getMediaListKeys(type, userId, userName, hashMediaListSelection(tpl.query));
 		if (rpcInflight.has(key)) return;
 		for (const k of possibleKeys) {
 			const hit = rpcCache.get(k);
@@ -12064,7 +12188,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						};
 						const mlcInfo = resolveMediaListQuery(q);
 						const unfilteredMediaList = mlcInfo.canonical;
-						if (unfilteredMediaList && !mlcInfo.hasInlineLiterals) attempt(() => {
+						if (unfilteredMediaList && !mlcInfo.hasInlineLiterals && !isSupplementalMediaListQuery(queryStr)) attempt(() => {
 							const headers = { ...h };
 							delete headers.Authorization;
 							delete headers.authorization;
@@ -12117,7 +12241,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									let { type = "ANIME", userId, userName } = mlcInfo.vars;
 									if (!userName && userId) userName = idToUserMap.get(userId);
 									if (!userId && userName) userId = userMap.get(userName.toLowerCase());
-									extraKeys = [...new Set([key, ...getMediaListKeys(type || "ANIME", userId, userName)])];
+									extraKeys = [...new Set([key, ...getMediaListKeys(type || "ANIME", userId, userName, hashMediaListSelection(queryStr))])];
 									for (const k of extraKeys) {
 										if (!hit) {
 											const h = rpcCache.get(k);
@@ -17382,7 +17506,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const sep = rest.indexOf(":");
 			if (sep <= 0) return false;
 			const who = rest.slice(0, sep);
-			if (rest.slice(sep + 1) !== "{}") return false;
+			const varsSuffix = rest.slice(sep + 1);
+			if (varsSuffix !== "{}" && !varsSuffix.startsWith("{}:")) return false;
 			if (resolvedId && who === String(resolvedId)) return true;
 			if (resolvedName && who.toLowerCase() === resolvedName.toLowerCase()) return true;
 			return false;

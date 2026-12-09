@@ -215,6 +215,10 @@ describe('banner module (BUG-65)', () => {
     vi.mocked(globalThis.GM_download).mockImplementation(() => {
       throw new Error('GM_download failed');
     });
+    vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation((opts: any) => {
+      opts.onerror?.();
+      return { abort: vi.fn() } as any;
+    });
 
     const banner = document.createElement('div');
     banner.className = 'banner';
@@ -227,7 +231,7 @@ describe('banner module (BUG-65)', () => {
 
     const btn = document.getElementById('ala-banner-dl') as HTMLButtonElement;
     btn.click();
-    await flushMicrotasks();
+    await flushMicrotasks(8);
 
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(warnSpy.mock.calls[0][0]).toBe('[Anime/Manga Banner Downloader]');
@@ -336,5 +340,82 @@ describe('banner module (BUG-65)', () => {
     await flushMicrotasks();
     vi.advanceTimersByTime(100);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
+  });
+
+  it('falls back to GM_xmlhttpRequest blob download when GM_download fails or stalls', async () => {
+    vi.useFakeTimers();
+
+    const banner = document.createElement('div');
+    banner.className = 'banner';
+    banner.style.backgroundImage = 'url("https://s4.anilist.co/file/banner/77.jpg")';
+    document.body.appendChild(banner);
+
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    const createObjectUrlMock = vi.fn(() => 'blob:https://anilist.co/fake-banner');
+    const revokeObjectUrlMock = vi.fn();
+    URL.createObjectURL = createObjectUrlMock;
+    URL.revokeObjectURL = revokeObjectUrlMock;
+
+    const clickedAnchors: Array<{ href: string; download: string }> = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedAnchors.push({ href: this.href, download: this.download });
+    });
+
+    try {
+      const gmAbort = vi.fn();
+      // 1. GM_download rejects its Promise (ScriptCat Firefox behavior) -> immediate blob fallback
+      vi.mocked(globalThis.GM_download).mockImplementationOnce(
+        () => Object.assign(Promise.reject(new Error('firefox blob denied')), { abort: gmAbort }) as any
+      );
+      vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation((opts: any) => {
+        expect(opts.responseType).toBe('blob');
+        opts.onload?.({
+          status: 200,
+          response: new Blob(['fake-image-bytes'], { type: 'image/jpeg' })
+        });
+        return { abort: vi.fn() } as any;
+      });
+
+      history.replaceState({}, '', '/anime/77');
+      Settings.set('bannerEnabled', true);
+      await bootModuleForTest('banner');
+
+      const btn = document.getElementById('ala-banner-dl') as HTMLButtonElement;
+      btn.click();
+      await flushMicrotasks(6);
+
+      expect(clickedAnchors).toEqual([
+        { href: 'blob:https://anilist.co/fake-banner', download: 'anilist-banner-77.jpg' }
+      ]);
+      expect(btn.classList.contains('is-done')).toBe(true);
+      expect(btn.querySelector('.ala-banner-lbl')?.textContent).toBe('Saved');
+
+      vi.advanceTimersByTime(1600);
+      expect(btn.classList.contains('is-done')).toBe(false);
+
+      // 2. GM_download stalls without settling -> 4s timeout aborts GM_download and falls back to blob download
+      clickedAnchors.length = 0;
+      const stallAbort = vi.fn();
+      vi.mocked(globalThis.GM_download).mockImplementationOnce(() => ({ abort: stallAbort }) as any);
+
+      btn.click();
+      await vi.advanceTimersByTimeAsync(4000);
+      await flushMicrotasks(6);
+
+      expect(stallAbort).toHaveBeenCalledTimes(1);
+      expect(clickedAnchors).toEqual([
+        { href: 'blob:https://anilist.co/fake-banner', download: 'anilist-banner-77.jpg' }
+      ]);
+      expect(btn.classList.contains('is-done')).toBe(true);
+      expect(btn.querySelector('.ala-banner-lbl')?.textContent).toBe('Saved');
+
+      vi.advanceTimersByTime(60_000);
+      expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:https://anilist.co/fake-banner');
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
   });
 });
