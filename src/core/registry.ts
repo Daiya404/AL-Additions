@@ -44,6 +44,7 @@ import {
   watchAccountProvider
 } from './accounts';
 import { CoreHooks, EventBus, ServiceRegistry } from './bus';
+import { CoreCatalog } from './catalog';
 import { createContextScope, drainCleanupsReverse, scopeAniListClient, type ContextScopeCounters } from './contextScope';
 import { registerMenuCommand } from './menu';
 import { Core } from './observer';
@@ -75,6 +76,7 @@ let configuredServices: CoreServices | null = null;
 
 export function configureCoreServices(services: CoreServices): void {
   configuredServices = services;
+  CoreCatalog.configure({ getApi: () => configuredServices?.api ?? null });
 }
 
 function getCoreApi(): AniListClient {
@@ -961,11 +963,15 @@ function createContextForRecord(
       contextFetchLeases.add(leaseRef);
       return leaseRef;
     },
+    markWorkerOwner: (active) => whenAlive(() => CoreHooks.markWorkerOwner(active)),
     hasGqlFetchSubscribers: () => CoreHooks.hasGqlFetchSubscribers(),
     emitGqlFetch: (event) => {
       if (!isClosed()) CoreHooks.emitGqlFetch(event);
     },
     onGqlFetch: (cb) => whenAlive(() => CoreHooks.onGqlFetch(cb)),
+    hasGqlInterceptors: () => CoreHooks.hasGqlInterceptors(),
+    interceptGql: (fn) => whenAlive(() => CoreHooks.interceptGql(fn)),
+    applyGqlInterceptors: (ctx) => CoreHooks.applyGqlInterceptors(ctx),
     blockRpc: (fn) => whenAlive(() => CoreHooks.blockRpc(fn)),
     isRpcBlocked: (q, v) => CoreHooks.isRpcBlocked(q, v),
     setPrefetchPaused: (paused) => whenAlive(() => CoreHooks.setPrefetchPaused(paused)),
@@ -1223,6 +1229,70 @@ function createContextForRecord(
       onRetained: (event, cb) => whenAlive(() => EventBus.onRetained(event, cb))
     },
     hooks: trackedHooks,
+    catalog: {
+      subscribe: (entity, select, opts) => {
+        if (isClosed()) {
+          const noopHandle: any = {
+            entity,
+            getAll: async () => [],
+            getByIds: async () => [],
+            hydrate: async () => [],
+            getStats: async () => ({
+              entity,
+              count: 0,
+              completeCount: 0,
+              seedTop: 0,
+              seedFloorReached: false,
+              maxSeenId: 0,
+              nextSeedPage: 1,
+              compactionPending: false
+            }),
+            onUpdate: () => noop,
+            clear: async () => {},
+            unsubscribe: noop
+          };
+          return noopHandle;
+        }
+        const handle = CoreCatalog.subscribe(entity, select, opts);
+        const disposeHandle = whenAlive(() => handle.unsubscribe);
+        const withSignal = (callerSignal?: AbortSignal) =>
+          callerSignal ? composeAbortSignals(ac.signal, callerSignal) : { signal: ac.signal, dispose: noop };
+        return {
+          entity: handle.entity,
+          getAll: async (callOpts) => {
+            if (isClosed()) return [];
+            const composed = withSignal(callOpts?.signal);
+            try {
+              return await handle.getAll({ signal: composed.signal });
+            } finally {
+              composed.dispose();
+            }
+          },
+          getByIds: async (ids, callOpts) => {
+            if (isClosed()) return [];
+            const composed = withSignal(callOpts?.signal);
+            try {
+              return await handle.getByIds(ids, { signal: composed.signal });
+            } finally {
+              composed.dispose();
+            }
+          },
+          hydrate: async (ids, callOpts) => {
+            if (isClosed()) return [];
+            const composed = withSignal(callOpts?.signal);
+            try {
+              return await handle.hydrate(ids, { ...callOpts, signal: composed.signal });
+            } finally {
+              composed.dispose();
+            }
+          },
+          getStats: () => handle.getStats(),
+          onUpdate: (cb) => whenAlive(() => handle.onUpdate(cb)),
+          clear: () => (isClosed() ? Promise.resolve() : handle.clear()),
+          unsubscribe: disposeHandle
+        };
+      }
+    },
     log: ctxLog as any,
     setStandalonePaused: (paused: boolean) => {
       if (isClosed()) return;

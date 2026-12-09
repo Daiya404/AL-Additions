@@ -1,7 +1,7 @@
 import { defineModule } from '../../core/registry';
 import { COMPARE_CSS } from './styles';
 import { createCompareState, isComparePage, resetCompareFilters } from './data';
-import { cleanupCompareView, setupCompareView } from './dom';
+import { cleanupCompareView, setNativeEmptySuppressed, setupCompareView } from './dom';
 import { createCompareRpcBlocker, loadAllEntriesViaMediaList } from './loader';
 
 export {
@@ -21,6 +21,15 @@ defineModule({
   requiresReload: true,
   title: 'Compare View Improvements',
   help: 'Sort lists by title or scores, auto-load complete compare list, and filter by status with responsive mobile dropdown.',
+  options: [
+    {
+      key: 'compareViewCovers',
+      type: 'toggle',
+      def: true,
+      title: 'Show Cover Images',
+      help: 'Display small anime/manga cover thumbnails to the left of each title in Compare View.'
+    }
+  ],
   debug: {
     label: 'Compare View',
     title: 'Compare View Debug',
@@ -30,6 +39,7 @@ defineModule({
     ctx.addStyle(COMPARE_CSS);
     ctx.ownUi('#ala-compare-sidebar');
 
+    const showCovers = ctx.get<boolean>('compareViewCovers');
     const state = createCompareState();
     ctx.hooks.blockRpc(createCompareRpcBlocker(state));
 
@@ -40,6 +50,7 @@ defineModule({
         state.currentRoute = rc.pathname;
         resetCompareFilters(state);
         cleanupCompareView(state);
+        setNativeEmptySuppressed(true);
 
         const checkView = rc.debounce(() => {
           if (state.disposed || state.isMutatingDOM || !isComparePage()) return;
@@ -54,7 +65,7 @@ defineModule({
           if (!compareRoot.dataset.alaCompareInit || (!state.isCompareLoaded && entries.length !== state.lastProcessedCount)) {
             state.lastProcessedCount = entries.length;
             setupCompareView(rc, state, compareRoot, header, entries, (root, sidebar) => {
-              void loadAllEntriesViaMediaList(ctx, rc, state, root, sidebar);
+              void loadAllEntriesViaMediaList(ctx, rc, state, root, sidebar, showCovers);
             });
           }
         }, 60);

@@ -10,6 +10,7 @@ import '../src/modules/airingDots';
 import '../src/modules/anisongs';
 import '../src/modules/tierLabels';
 import '../src/modules/compareView';
+import '../src/modules/fuzzySearch';
 import '../src/modules/sync';
 import '../src/settings/devMode';
 import legacyKeys from './fixtures/legacy-keys.json';
@@ -286,8 +287,21 @@ describe('Settings: Legacy Key Parity & Registry Guarantees', () => {
 
     const legacyKeySet = new Set(legacyKeys.map((k) => k.key));
     const addedKeys = INITIAL_REGISTERED_KEYS.filter((k) => !legacyKeySet.has(k));
-    expect(addedKeys).toEqual(['debug', 'manualOverridesEnabled']);
-    expect(INITIAL_REGISTERED_KEYS).toHaveLength(29);
+    expect(addedKeys).toEqual([
+      'compareViewCovers',
+      'debug',
+      'fuzzySearchEnabled',
+      'fuzzySearchMedia',
+      'fuzzySearchPeople',
+      'fuzzySearchUserList',
+      'manualOverridesEnabled'
+    ]);
+    expect(INITIAL_REGISTERED_KEYS).toHaveLength(34);
+    expect(ROWS.compareViewCovers).toMatchObject({ type: 'toggle', def: true });
+    expect(ROWS.fuzzySearchEnabled).toMatchObject({ type: 'toggle', def: false });
+    expect(ROWS.fuzzySearchMedia).toMatchObject({ type: 'toggle', def: false });
+    expect(ROWS.fuzzySearchUserList).toMatchObject({ type: 'toggle', def: false });
+    expect(ROWS.fuzzySearchPeople).toMatchObject({ type: 'toggle', def: false });
   });
 
   it('rolls back atomically when any option key collides during Settings.register', () => {

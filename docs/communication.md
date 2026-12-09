@@ -143,6 +143,10 @@ Events come from one of two places:
 
 Responses to AniList's own Web Worker requests are reported for mutations. `hasGqlFetchSubscribers()` tells an owner whether anyone is listening.
 
+### Intercepting GraphQL responses
+
+`ctx.hooks.interceptGql(handler)` registers a lifecycle-bound `GqlResponseInterceptor` (`(ctx: GqlInterceptContext) => { data?, errors? } | void`). Both Fast Load (`wrappedFetch`) and the kernel fallback `fetch` wrapper await active interceptors on non-mutation JSON responses (including Fast Load cache hits) before returning the `Response` to the caller and before emitting `phase: 'response'` to `onGqlFetch` subscribers. Returning `null`/`undefined`/`void` passes the upstream payload through untouched with zero re-serialization overhead when no interceptors are active.
+
 ### Blocking and pausing
 
 | Member | Description |

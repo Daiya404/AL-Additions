@@ -200,6 +200,43 @@ export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, en
   }
 }
 
+export function setNativeEmptySuppressed(suppressed: boolean): void {
+  document.documentElement?.classList.toggle('ala-compare-suppress-native-empty', suppressed);
+}
+
+export function setMainLoadingState(compareRoot: HTMLElement | null, loading: boolean): void {
+  const main =
+    compareRoot?.closest<HTMLElement>('.ala-compare-main') ||
+    compareRoot?.parentElement ||
+    document.querySelector<HTMLElement>('.ala-compare-main');
+
+  if (!loading) {
+    main?.classList.remove('ala-is-loading');
+    document.getElementById('ala-compare-loading-box')?.remove();
+    return;
+  }
+
+  if (main) {
+    main.classList.add('ala-is-loading');
+    const hasNativeEntries = Boolean(compareRoot?.querySelector('.entry:not(.header)'));
+    const existingBox = main.querySelector<HTMLElement>('#ala-compare-loading-box');
+    if (!hasNativeEntries && !existingBox) {
+      const box = document.createElement('div');
+      box.id = 'ala-compare-loading-box';
+      box.className = 'ala-compare-loading-box';
+      const spinner = document.createElement('span');
+      spinner.className = 'ala-compare-spinner';
+      const text = document.createElement('span');
+      text.textContent = 'Loading compare list...';
+      box.appendChild(spinner);
+      box.appendChild(text);
+      main.appendChild(box);
+    } else if (hasNativeEntries && existingBox) {
+      existingBox.remove();
+    }
+  }
+}
+
 export function setLoadIndicator(sidebar: HTMLElement, text: string | null): void {
   let indicator = sidebar.querySelector<HTMLElement>('#ala-compare-load-indicator');
   if (!text) {
@@ -272,6 +309,8 @@ export function cleanupCompareView(state: CompareState): void {
     state.headerCleanup = null;
   }
 
+  setNativeEmptySuppressed(false);
+  setMainLoadingState(null, false);
   document.getElementById('ala-compare-table')?.remove();
 
   const wrap = document.getElementById('ala-compare-wrap');
@@ -512,6 +551,10 @@ export function setupCompareView(
   if (entries.length > 0) {
     applyFilter(state, compareRoot, entries);
     applySort(state, compareRoot, entries, state.activeSortCol, state.activeSortDir);
+  }
+
+  if (state.isLoadingAll) {
+    setMainLoadingState(compareRoot, true);
   }
 
   if (!state.isLoadingAll && !state.isCompareLoaded && !state.loadFailed && sidebar) {
