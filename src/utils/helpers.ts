@@ -290,18 +290,38 @@ export function openTab(url: string): void {
   a.remove();
 }
 
-function resolveGm<T extends (...args: any[]) => any>(
-  name: 'GM_listValues' | 'GM_addValueChangeListener' | 'GM_removeValueChangeListener' | 'GM_download',
-  imported: T | undefined
-): T | null {
+export type GmApiName =
+  | 'GM_listValues'
+  | 'GM_addValueChangeListener'
+  | 'GM_removeValueChangeListener'
+  | 'GM_download'
+  | 'GM_xmlhttpRequest'
+  | 'GM_registerMenuCommand';
+
+function safeHasOwn(obj: unknown, key: string): boolean {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGm<T extends (...args: any[]) => any>(name: GmApiName, imported: T | undefined): T | null {
   const g = globalThis as any;
-  if (Object.prototype.hasOwnProperty.call(g, name)) {
+  if (safeHasOwn(g, name)) {
     return typeof g[name] === 'function' ? g[name] : null;
   }
-  if (typeof window !== 'undefined' && Object.prototype.hasOwnProperty.call(window, name)) {
-    const w = window as any;
+  const w = typeof window !== 'undefined' ? (window as any) : null;
+  if (w && safeHasOwn(w, name)) {
     return typeof w[name] === 'function' ? w[name] : null;
   }
+  try {
+    if (typeof g?.[name] === 'function') return g[name];
+  } catch {}
+  try {
+    if (w && typeof w[name] === 'function') return w[name];
+  } catch {}
   return typeof imported === 'function' ? imported : null;
 }
 

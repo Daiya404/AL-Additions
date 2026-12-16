@@ -240,13 +240,25 @@
 		a.click();
 		a.remove();
 	}
+	function safeHasOwn(obj, key) {
+		if (!obj || typeof obj !== "object" && typeof obj !== "function") return false;
+		try {
+			return Object.prototype.hasOwnProperty.call(obj, key);
+		} catch {
+			return false;
+		}
+	}
 	function resolveGm(name, imported) {
 		const g = globalThis;
-		if (Object.prototype.hasOwnProperty.call(g, name)) return typeof g[name] === "function" ? g[name] : null;
-		if (typeof window !== "undefined" && Object.prototype.hasOwnProperty.call(window, name)) {
-			const w = window;
-			return typeof w[name] === "function" ? w[name] : null;
-		}
+		if (safeHasOwn(g, name)) return typeof g[name] === "function" ? g[name] : null;
+		const w = typeof window !== "undefined" ? window : null;
+		if (w && safeHasOwn(w, name)) return typeof w[name] === "function" ? w[name] : null;
+		try {
+			if (typeof g?.[name] === "function") return g[name];
+		} catch {}
+		try {
+			if (w && typeof w[name] === "function") return w[name];
+		} catch {}
 		return typeof imported === "function" ? imported : null;
 	}
 	function downloadFile(url, name, opts = {}) {
@@ -4736,11 +4748,6 @@
 	}
 	var coreLog$1 = createCoreLogger("core");
 	var entries = new Map();
-	function resolveRegisterMenuCommand() {
-		const g = globalThis;
-		if (Object.prototype.hasOwnProperty.call(g, "GM_registerMenuCommand")) return typeof g.GM_registerMenuCommand === "function" ? g.GM_registerMenuCommand : null;
-		return typeof _GM_registerMenuCommand === "function" ? _GM_registerMenuCommand : null;
-	}
 	function registerMenuCommand(label, onClick) {
 		let entry = entries.get(label);
 		if (!entry) {
@@ -4752,7 +4759,7 @@
 		}
 		entry.handler = onClick;
 		if (!entry.registered) {
-			const regFn = resolveRegisterMenuCommand();
+			const regFn = resolveGm("GM_registerMenuCommand", _GM_registerMenuCommand);
 			if (regFn) {
 				entry.registered = true;
 				regFn(label, () => {
@@ -5298,8 +5305,11 @@
 						composed.dispose();
 					};
 					effectiveSignal?.addEventListener("abort", onAbort, { once: true });
-					const g = globalThis;
-					const xhr = Object.prototype.hasOwnProperty.call(g, "GM_xmlhttpRequest") && typeof g.GM_xmlhttpRequest === "function" ? g.GM_xmlhttpRequest : _GM_xmlhttpRequest;
+					const xhr = resolveGm("GM_xmlhttpRequest", _GM_xmlhttpRequest);
+					if (!xhr) {
+						settle(() => reject(new Error("GM_xmlhttpRequest unavailable")));
+						return;
+					}
 					try {
 						handle = xhr({
 							method: "GET",

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { findExactText, icon } from '../src/utils/dom';
-import { downloadFile } from '../src/utils/helpers';
+import { downloadFile, resolveGm } from '../src/utils/helpers';
 
 describe('DOM Utilities (src/utils/dom.ts)', () => {
   it('findExactText returns null safely when document.body is null', () => {
@@ -131,6 +131,29 @@ describe('downloadFile (src/utils/helpers.ts)', () => {
     } finally {
       clickSpy.mockRestore();
       dlSpy.mockRestore();
+    }
+  });
+
+  it('resolveGm survives Proxy.hasOwnProperty throwing TypeError (Tampermonkey sandbox)', () => {
+    const fallbackXhr = vi.fn();
+    const origHasOwn = Object.prototype.hasOwnProperty;
+    const spy = vi.spyOn(Object.prototype, 'hasOwnProperty').mockImplementation(function (this: any, prop: PropertyKey) {
+      if ((this === globalThis || this === window) && prop === 'GM_xmlhttpRequest') {
+        throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute');
+      }
+      return origHasOwn.call(this, prop);
+    });
+    try {
+      expect(resolveGm('GM_xmlhttpRequest', fallbackXhr as any)).toBe(globalThis.GM_xmlhttpRequest);
+      const origXhr = globalThis.GM_xmlhttpRequest;
+      (globalThis as any).GM_xmlhttpRequest = undefined;
+      try {
+        expect(resolveGm('GM_xmlhttpRequest', fallbackXhr as any)).toBe(fallbackXhr);
+      } finally {
+        globalThis.GM_xmlhttpRequest = origXhr;
+      }
+    } finally {
+      spy.mockRestore();
     }
   });
 });
