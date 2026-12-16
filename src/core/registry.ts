@@ -35,6 +35,7 @@ import {
   getDebuggableChannels,
   isDebugEnabled,
   persistent,
+  resolveGm,
   store
 } from '../utils/helpers';
 import {
@@ -665,11 +666,11 @@ function createContextForRecord(
           composed.dispose();
         };
         effectiveSignal?.addEventListener('abort', onAbort, { once: true });
-        const g = globalThis as any;
-        const xhr =
-          (Object.prototype.hasOwnProperty.call(g, 'GM_xmlhttpRequest') && typeof g.GM_xmlhttpRequest === 'function'
-            ? g.GM_xmlhttpRequest
-            : GM_xmlhttpRequest) as typeof GM_xmlhttpRequest;
+        const xhr = resolveGm('GM_xmlhttpRequest', GM_xmlhttpRequest);
+        if (!xhr) {
+          settle(() => reject(new Error('GM_xmlhttpRequest unavailable')));
+          return;
+        }
         try {
           handle = xhr({
             method: 'GET',

@@ -1,5 +1,5 @@
 import { GM_registerMenuCommand } from 'vite-plugin-monkey/dist/client';
-import { createCoreLogger } from '../utils/helpers';
+import { createCoreLogger, resolveGm } from '../utils/helpers';
 import type { CleanupFn } from '../types';
 
 const coreLog = createCoreLogger('core');
@@ -11,14 +11,6 @@ interface MenuEntry {
 
 const entries = new Map<string, MenuEntry>();
 
-function resolveRegisterMenuCommand(): typeof GM_registerMenuCommand | null {
-  const g = globalThis as any;
-  if (Object.prototype.hasOwnProperty.call(g, 'GM_registerMenuCommand')) {
-    return typeof g.GM_registerMenuCommand === 'function' ? g.GM_registerMenuCommand : null;
-  }
-  return typeof GM_registerMenuCommand === 'function' ? GM_registerMenuCommand : null;
-}
-
 export function registerMenuCommand(label: string, onClick: () => void): CleanupFn {
   let entry = entries.get(label);
   if (!entry) {
@@ -28,7 +20,7 @@ export function registerMenuCommand(label: string, onClick: () => void): Cleanup
   entry.handler = onClick;
 
   if (!entry.registered) {
-    const regFn = resolveRegisterMenuCommand();
+    const regFn = resolveGm('GM_registerMenuCommand', GM_registerMenuCommand);
     if (regFn) {
       entry.registered = true;
       regFn(label, () => {
