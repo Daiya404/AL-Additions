@@ -6,6 +6,65 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## 0.10.0
+
+### Highlights
+
+- **Fuzzy Search:** Typo-tolerant, prefix, and acronym search across AniList browse & quick search, user anime/manga lists, and character/staff search, powered by a local IndexedDB catalog.
+- **Missing Date Backfill:** A new tool (opened from your userscript manager menu) that scans your AniList activity history to recover missing start and completion dates on anime and manga entries.
+- **Live Settings & Modular Lifecycle:** Features that do not hook page startup now apply immediately when you press **Save** without reloading the page. Browser `alert()` and `confirm()` popups have been replaced with themed in-page dialogs.
+
+### Added
+
+- **Fuzzy Search:**
+  - Added under **AniList Enhancements** with three independent sub-options (all off by default): **Anime & Manga Search**, **User Anime/Manga Lists**, and **Characters & Staff Search**.
+  - Supports typo tolerance, partial/prefix matching, acronyms, synonyms, and CJK titles while respecting active Browse search filters (genres, tags, year, season, format, status, origin, source, streaming site, and adult content).
+  - Maintains a local IndexedDB catalog (`ala_catalog_v1`) that passively learns from AniList traffic, indexes top entries in the background, and falls back to live word-probe queries when needed.
+- **Missing Date Backfill:**
+  - Added under **AniList Enhancements**, with a **Backfill Missing Media Dates** command in your userscript manager menu.
+  - Supports **Fast Scan** (targeted batches of 10 titles missing dates) and **Full Feed Scan** (walks your account activity feed), with Pause/Resume, title filtering, **Select All** / **Unselect All** / **Confirmed Only** selection helpers, and optional assumed start dates derived from finish dates.
+  - Configurable **Media Scope** (Anime only, Manga only, or Both), **Activity Scan Order** (Oldest first or Newest first), **Also fix incomplete dates**, and **Extra pacing delay (ms)**.
+- **Compare View:** added a **Show Cover Images** option (enabled by default) to show small cover thumbnails beside each title, along with a dedicated loading indicator box while the full comparison list is fetched.
+- **Manual Mappings & Sync Audit:** now has its own enable toggle (**Manual Mappings & Sync Audit**), which automatically enables when you save or import mappings.
+- **Settings & Diagnostics:**
+  - Feature cards now display status notes for unmet dependencies, host restrictions, standalone script conflicts, and runtime errors.
+  - **Developer Mode** now uses structured per-module and per-subsystem debug toggles (Core & Observer, Settings & Backup, AniList API, MyAnimeList API, Fast Load + Web Worker RPC, Sync, Compare View, Media Info, Tier Labels, Date Backfill, and Fuzzy Search).
+
+### Changed
+
+- **Settings:** section dropdowns now start collapsed by default; live-reloadable modules apply immediately on **Save** without a page reload, while startup modules prompt **Save and reload**.
+- **Dialogs:** replaced native browser `alert()` and `confirm()` popups across Settings, Sync, Manual Mappings, and Song Search Providers with themed in-page modals.
+- **AniList Fast Load:**
+  - Removed obsolete DOM micro-optimisation experiments (`fastInnerText`, selector probe memoisation, and standalone Tier Labels DOM workarounds).
+  - Moved learned routes, user maps, and worker templates from `localStorage` to userscript storage (cleaning up legacy `alfl:*` `localStorage` entries).
+  - Scoped GraphQL cache keys by field selection and auth context so partial queries and `MediaListCollection` queries with extra fields do not collide, and routed fetch/Web Worker hooks through shared core hooks so other modules coexist cleanly.
+- **Sync:**
+  - Exact Match deletion tracking now hooks AniList's GraphQL layer (covering both `fetch` and Web Worker requests) and only queues a deletion after `DeleteMediaListEntry` succeeds.
+  - When retrying MAL HTTP 400 rejections, capping episode/chapter/volume counts to MAL's total is now attempted before dropping start/finish dates.
+  - Sync state and caches moved to module-scoped storage with automatic migration from older keys.
+- **Banner Downloader:** added a blob-fetch download fallback if `GM_download` stalls or errors before falling back to opening the image in a new tab, and watches banner style/class updates dynamically.
+- **Browse Tag Rank Filter:** ignores excluded tags/genres (`excludeGenres`/`excludeTags`) and updates the search URL without forcing an initial page reload.
+- **Userscript permissions:** added `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener`; removed the unused `api.animethemes.moe` `@connect` entry.
+
+### Fixed
+
+- **List Score & Progress Editor:** no longer overwrites a `REPEATING` status or re-completes an unchanged entry when editing only the score, and allows decreasing progress even if the current count exceeds the media's total.
+- **Tier Labels:** fixed 3-smiley (`POINT_3`) format detection in Compare View, improved CSS color parsing/previews in the tier editor, and ensured tier badges are cleanly removed when the module is disabled.
+- **Sync & Audit:**
+  - Orphaned MAL Entries audit now tracks anime and manga IDs separately and displays API fetch errors instead of falsely reporting no orphans.
+  - Exact Match verifies entry removal on AniList before deleting during incremental syncs, protects AniList-Only (ignored) entries' MAL IDs from orphan auto-deletion, and skips orphan auto-deletion when lookups or updates encountered errors or conflicts.
+- **Backups:** rejects whitespace-only passwords, validates backup payloads more strictly, prevents concurrent imports, and automatically enables **Manual Mappings & Sync Audit** when importing a backup that contains overrides.
+- **MyAnimeList & Nyaa Links:** improved Unicode title tokenization for Nyaa searches and dynamically updates the edit icon and tooltip when Manual Mappings is toggled or edited.
+
+### Upgrade notes
+
+- Your userscript manager may ask you to approve the new `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener` permissions.
+- **Fuzzy Search** and **Missing Date Backfill** start disabled by default — turn them on in **AniList → Settings → AL Additions**.
+- **Manual Mappings & Sync Audit** now has its own feature toggle; existing saved overrides are preserved and will enable it automatically.
+- **Developer Mode** debug options were restructured into per-module channels; check **Advanced → Developer Mode** if you previously used custom debug switches.
+
+---
+
 ## 0.9.1
 
 ### Highlights
