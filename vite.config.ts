@@ -23,6 +23,9 @@ export default defineConfig({
             'GM_setValue',
             'GM_registerMenuCommand',
             'GM_deleteValue',
+            'GM_listValues',
+            'GM_addValueChangeListener',
+            'GM_removeValueChangeListener',
             'GM_xmlhttpRequest',
             'GM_download',
             'unsafeWindow'
@@ -32,7 +35,6 @@ export default defineConfig({
             'myanimelist.net',
             'api.myanimelist.net',
             'rs.animethemes.moe',
-            'api.animethemes.moe',
             'api.mangaupdates.com',
             'www.mangaupdates.com',
             'www.novelupdates.com',

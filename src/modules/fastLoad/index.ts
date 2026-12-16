@@ -1,65 +1,132 @@
-import { defineFeature } from '../../core/registry';
-import { markBuiltIn } from '../../utils/standalone';
+import { defineModule } from '../../core/registry';
+let builtInRunning = false;
+const detectStandaloneFastLoad = (): boolean =>
+  !!(win.__ANILIST_FAST_LOAD__ || win.__ANILIST_FAST_LOAD_V4__) && !builtInRunning;
+
 import { CFG, GQL_ORIGIN, MEDIA_ORIGIN, attempt } from './config';
 import {
   win,
   doc,
+  setCoreHooks,
+  setCoreSession,
+  setCoreStorage,
+  setFastLoadLogs,
   initUserMap,
   registerGlobalBridges,
+  unregisterGlobalBridges,
   getViewerFromWindow,
   rememberUser,
   incEpoch,
   setFreshFloor,
+  store as gqlStore,
+  rpcCache,
+  rpcInflight,
+  userMap,
+  idToUserMap,
   inflight,
-  navListeners
+  navListeners,
+  clearGlobalCache,
+  resetRuntimeState
 } from './state';
+import { installLazyMedia, installRowSkipping, installObserverCoalescing } from './domOptimizers';
+import { hookWorker, clearLastAuth } from './worker';
 import {
-  installLazyMedia,
-  installRowSkipping,
-  installObserverCoalescing,
-  installFastInnerText,
-  installProbeMemo,
-  installTierSupport
-} from './domOptimizers';
-import { hookWorker } from './worker';
-import {
+  initRoutes,
+  cleanupRoutes,
   loadRoutes,
   triggerEarlyStart,
   scheduleAutoPrefetch,
   installPointerPrefetch
 } from './routes';
 import { installGraphQLLayer } from './graphql';
-import { store as gmStore } from '../../utils/helpers';
 
-defineFeature(
-  {
-    id: 'fastLoad',
-    key: 'fastLoadEnabled',
-    section: 'AniList Enhancements',
-    early: true,
-    def: false,
-    title: 'AniList Fast Load',
-    help: 'Performance optimizer: lazy media, off-screen row skipping, observer coalescing, safe GraphQL cache/de-duplication with stale fallback, navigation prefetch and early request start.'
+defineModule({
+  id: 'fastLoad',
+  key: 'fastLoadEnabled',
+  section: 'AniList Enhancements',
+  layer: 'intercept',
+  requiresReload: true,
+  title: 'AniList Fast Load',
+  help: 'Performance optimizer: lazy media, off-screen row skipping, observer coalescing, safe GraphQL cache/de-duplication with stale fallback, navigation prefetch and early request start.',
+  debug: {
+    label: 'Fast Load',
+    title: 'Fast Load Debug',
+    help: 'Log GraphQL caching, prefetching, deduplication, and Web Worker RPC activity.',
+    channels: {
+      rpc: {
+        label: 'RPC',
+        title: 'Web Worker RPC',
+        debug: true,
+        help: 'Log Web Worker RPC requests, cache hits/misses, and prefetches.'
+      }
+    }
   },
-  () => {
+  standalone: {
+    name: 'AniList Fast Load',
+    probe: detectStandaloneFastLoad
+  },
+  migrate(m) {
+    // @migration(from: "v0.9.1", kind: "cleanup", sunset: "2-3 releases")
+    m.legacy.del('alfl:workerUrl');
+    m.legacy.del('alfl:rpc:listTpl:v2');
+    if (!m.storage.get<boolean>('localStorageCleaned', false) && !detectStandaloneFastLoad()) {
+      for (const k of [
+        'alfl:taxonomy:v1',
+        'alfl:routes:v1',
+        'alfl:routes:v2',
+        'alfl:routes:v3',
+        'alfl:routes:v4',
+        'alfl:userMap',
+        'alfl:workerUrl',
+        'alfl:rpc:listTpl:v2'
+      ]) {
+        m.legacy.delLocal(k);
+      }
+      m.storage.set('localStorageCleaned', true);
+    }
+  },
+  setup(ctx) {
     if (win.top !== win.self) return;
     if (win.__ANILIST_FAST_LOAD__ || win.__ANILIST_FAST_LOAD_V4__) {
-      console.warn(
-        '[AL-Additions] Built-in Fast Load skipped: the standalone AniList Fast Load script is already running. Uninstall it to use the built-in version.'
+      ctx.setStandalonePaused(true);
+      ctx.log.warn(
+        'Built-in Fast Load skipped: the standalone AniList Fast Load script is already running. Uninstall it to use the built-in version.'
       );
       return;
     }
 
     win.__ALA_FAST_LOAD__ = '0.4.3';
-    markBuiltIn('fastLoad');
+    builtInRunning = true;
+    setCoreHooks(ctx.hooks);
+    setCoreSession(ctx.session);
+    setCoreStorage(ctx.storage);
+    setFastLoadLogs(ctx.log, ctx.log.channel('rpc'));
+    initRoutes({ timeout: ctx.timeout, debounce: ctx.debounce });
+
+    ctx.hooks.registerCacheBridge({
+      getGqlStore: () => gqlStore,
+      getRpcCache: () => rpcCache,
+      getRpcInflight: () => rpcInflight,
+      getUserMap: () => userMap,
+      getIdMap: () => idToUserMap,
+      clear: () => clearGlobalCache(),
+      clearAuth: () => clearLastAuth()
+    });
 
     let yieldedToStandalone = false;
+    let uninstallFetch: (() => void) | null = null;
+    let releaseFetchOwner: (() => void) | null = null;
     const yielded = (): boolean => {
       if (yieldedToStandalone) return true;
       if (win.__ANILIST_FAST_LOAD__ || win.__ANILIST_FAST_LOAD_V4__) {
         yieldedToStandalone = true;
-        console.warn(
-          '[AL-Additions] Built-in Fast Load paused: the standalone AniList Fast Load script is installed. Uninstall it to use the built-in version.'
+        uninstallFetch?.();
+        uninstallFetch = null;
+        releaseFetchOwner?.();
+        releaseFetchOwner = null;
+        ctx.setStandalonePaused(true);
+        ctx.log.warn(
+          'Built-in Fast Load paused: the standalone AniList Fast Load script is installed. Uninstall it to use the built-in version.'
         );
       }
       return yieldedToStandalone;
@@ -82,18 +149,8 @@ defineFeature(
       }
     });
 
-    attempt(() => {
-      const fire = () => navListeners.forEach(attempt);
-      for (const name of ['pushState', 'replaceState'] as const) {
-        const orig = win.history[name];
-        win.history[name] = function (this: History, ...args: any[]) {
-          const r = orig.apply(this, args);
-          fire();
-          return r;
-        };
-      }
-      win.addEventListener('popstate', fire);
-    });
+    navListeners.length = 0;
+    ctx.onNav(() => navListeners.forEach(attempt));
 
     initUserMap();
     registerGlobalBridges();
@@ -102,15 +159,14 @@ defineFeature(
       const viewer = getViewerFromWindow();
       if (viewer.name && viewer.id) {
         rememberUser(viewer.name, viewer.id);
-        gmStore.set('al_user_id', viewer.id);
-        gmStore.set('al_username', viewer.name);
+        ctx.session.recordHint({ userId: viewer.id, username: viewer.name });
       } else if (viewer.name) {
-        gmStore.set('al_username', viewer.name);
+        ctx.session.recordHint({ username: viewer.name });
       }
     });
 
     let hiddenAt = 0;
-    doc.addEventListener('visibilitychange', () => {
+    ctx.listen(doc, 'visibilitychange', () => {
       if (doc.hidden) {
         hiddenAt = Date.now();
         return;
@@ -123,15 +179,29 @@ defineFeature(
     });
 
     if (CFG.gqlTtl > 0 && typeof win.fetch === 'function') {
-      installGraphQLLayer(yielded);
-      hookWorker(yielded);
+      uninstallFetch = installGraphQLLayer(yielded);
+      releaseFetchOwner = ctx.hooks.markFetchOwner(true);
+      ctx.onCleanup(() => {
+        uninstallFetch?.();
+        uninstallFetch = null;
+        releaseFetchOwner?.();
+        releaseFetchOwner = null;
+      });
+      const unhookWorker = attempt(() => hookWorker(yielded));
+      if (unhookWorker) ctx.onCleanup(unhookWorker);
     }
-    if (CFG.coalesceObservers) attempt(installObserverCoalescing);
-    if (CFG.fastInnerText) attempt(installFastInnerText);
-    if (CFG.memoSelectorProbes) attempt(installProbeMemo);
-    if (CFG.blockTierInData || CFG.tierAssist) attempt(installTierSupport);
-    if (CFG.lazyMedia) attempt(installLazyMedia);
-    if (CFG.rowSkipping) attempt(installRowSkipping);
+    if (CFG.coalesceObservers) {
+      const undoObservers = attempt(installObserverCoalescing);
+      if (undoObservers) ctx.onCleanup(undoObservers);
+    }
+    if (CFG.lazyMedia) {
+      const undoLazyMedia = attempt(installLazyMedia);
+      if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
+    }
+    if (CFG.rowSkipping) {
+      const undoRowSkipping = attempt(() => installRowSkipping({ addStyle: ctx.addStyle, listen: ctx.listen }));
+      if (undoRowSkipping) ctx.onCleanup(undoRowSkipping);
+    }
 
     if (CFG.earlyStart) {
       loadRoutes();
@@ -143,9 +213,23 @@ defineFeature(
 
     if (CFG.prefetch) {
       navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
-      if (doc.readyState !== 'loading') scheduleAutoPrefetch(yielded, 1000);
-      else doc.addEventListener('DOMContentLoaded', () => scheduleAutoPrefetch(yielded, 1000), { once: true });
-      installPointerPrefetch(yielded);
+      ctx.ready(() => scheduleAutoPrefetch(yielded, 1000));
+      installPointerPrefetch(yielded, ctx.listen, ctx.timeout);
     }
+
+    ctx.onCleanup(() => {
+      cleanupRoutes(true);
+      navListeners.length = 0;
+      resetRuntimeState();
+      unregisterGlobalBridges();
+      if (win.__ALA_FAST_LOAD__ === '0.4.3') {
+        delete win.__ALA_FAST_LOAD__;
+      }
+      builtInRunning = false;
+      setFastLoadLogs(null, null);
+      setCoreStorage(null);
+      setCoreSession(null);
+      setCoreHooks(null);
+    });
   }
-);
+});
