@@ -1,6 +1,3 @@
-import { Core } from '../core/observer';
-import type { MediaRoute } from '../types';
-
 export const ICONS = {
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
   check: '<polyline points="20 6 9 17 4 12"/>',
@@ -17,22 +14,8 @@ export const ICONS = {
 export const icon = (name: keyof typeof ICONS, size = 18): string =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
 
-export function addStyle(id: string, css: string): void {
-  Core.ready(() => {
-    if (document.getElementById(id)) return;
-    const s = document.createElement('style');
-    s.id = id;
-    s.textContent = css;
-    (document.head || document.documentElement).appendChild(s);
-  });
-}
-
-export const mediaRoute = (): MediaRoute | null => {
-  const m = location.pathname.match(/^\/(anime|manga)\/(\d+)(?:\/|$)/);
-  return m ? { kind: m[1] as 'anime' | 'manga', type: m[1].toUpperCase() as 'ANIME' | 'MANGA', id: Number(m[2]) } : null;
-};
-
 export function findExactText(text: string): HTMLElement | null {
+  if (!document.body) return null;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let t: Node | null; (t = walker.nextNode()); ) {
     if (t.nodeValue?.trim() !== text || !t.parentElement) continue;

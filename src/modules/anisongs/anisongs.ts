@@ -1,13 +1,13 @@
-import { defineFeature } from '../../core/registry';
-import { Core } from '../../core/observer';
-import { AniList } from '../../api/anilist';
-import { addStyle, mediaRoute } from '../../utils/dom';
-import { persistent, gm, memo, debounce } from '../../utils/helpers';
+import { defineModule } from '../../core/registry';
+import { createSharedFlight, type SharedFlight } from '../../utils/flight';
+import { createAbortError, isAbortError, sleep } from '../../utils/helpers';
+import type { CleanupFn } from '../../types';
 import {
   DEFAULT_ANISONGS_CONFIG,
   validateAniSongsConfig,
   getValidAniSongsConfig,
   buildProviderUrl,
+  openAniSongsModal,
   type SongProviderPreset,
   type SongParams
 } from './anisongModal';
@@ -83,8 +83,9 @@ export function resolveProviderLink(
   groupType: 'OP' | 'ED'
 ): { url: string; isDirect: boolean } {
   const directSite = DIRECT_SITE_MAP[preset.id];
-  const directUrl = directSite && song.resources ? song.resources[directSite] : null;
-  if (directUrl) {
+  const rawDirect = directSite && song.resources ? song.resources[directSite] : null;
+  const directUrl = typeof rawDirect === 'string' ? rawDirect.trim() : '';
+  if (directUrl && /^https?:\/\//i.test(directUrl)) {
     return { url: directUrl, isDirect: true };
   }
   const params = extractSongParams(song, groupType);
@@ -240,8 +241,8 @@ function extractRawTheme(theme: any): RawParsedTheme | null {
   const resources: Record<string, string> = {};
   for (const r of resourcesList) {
     const site = str(r?.site).toUpperCase();
-    const link = str(r?.link);
-    if (site && link) resources[site] = link;
+    const link = typeof r?.link === 'string' ? r.link.trim() : '';
+    if (site && /^https?:\/\//i.test(link)) resources[site] = link;
   }
 
   return {
@@ -413,7 +414,25 @@ function createCollapsibleVideo(videoUrl: string): { wrap: HTMLDivElement; video
   return { wrap, video };
 }
 
-export function createSongCard(song: SongEntry, activePresets: SongProviderPreset[], groupType: 'OP' | 'ED'): HTMLDivElement {
+type TimeoutFn = (fn: () => void, ms: number) => CleanupFn;
+
+function scheduleFallback(fn: () => void, ms: number, timeout?: TimeoutFn): CleanupFn {
+  if (timeout) return timeout(fn, ms);
+  let cancelled = false;
+  void sleep(ms).then(() => {
+    if (!cancelled) fn();
+  });
+  return () => {
+    cancelled = true;
+  };
+}
+
+export function createSongCard(
+  song: SongEntry,
+  activePresets: SongProviderPreset[],
+  groupType: 'OP' | 'ED',
+  timeout?: TimeoutFn
+): HTMLDivElement {
   const el = document.createElement('div');
   el.className = 'daiya-anisong-entry';
 
@@ -471,10 +490,11 @@ export function createSongCard(song: SongEntry, activePresets: SongProviderPrese
     player.wrap.classList.remove('is-open');
 
     let done = false;
+    let cancelTimer: CleanupFn = () => {};
     const detach = () => {
       if (done) return false;
       done = true;
-      clearTimeout(timer);
+      cancelTimer();
       player.wrap.removeEventListener('transitionend', onEnd);
       cancelClosingMap.delete(player.wrap);
       if (closingByRow.get(player.row) === player) closingByRow.delete(player.row);
@@ -486,7 +506,7 @@ export function createSongCard(song: SongEntry, activePresets: SongProviderPrese
     const onEnd = (e: TransitionEvent) => {
       if (e.target === player.wrap && e.propertyName === 'grid-template-rows') finish();
     };
-    const timer = setTimeout(finish, COLLAPSE_FALLBACK_MS);
+    cancelTimer = scheduleFallback(finish, COLLAPSE_FALLBACK_MS, timeout);
     player.wrap.addEventListener('transitionend', onEnd);
     cancelClosingMap.set(player.wrap, detach);
   }
@@ -597,9 +617,17 @@ function followElementWhileCollapsing(
   collapsible: HTMLElement,
   startScrollY: number,
   startDocHeight: number,
-  startAnchorDocTop: number
+  startAnchorDocTop: number,
+  listen?: (target: EventTarget, type: string, listener: EventListener, options?: boolean | AddEventListenerOptions) => () => void,
+  timeout?: TimeoutFn,
+  onCleanup?: (fn: CleanupFn) => void,
+  raf?: (fn: FrameRequestCallback) => CleanupFn,
+  onFinish?: () => void
 ): () => void {
-  if (typeof window === 'undefined' || typeof window.scrollBy !== 'function') return () => {};
+  if (typeof window === 'undefined' || typeof window.scrollBy !== 'function') {
+    onFinish?.();
+    return () => {};
+  }
 
   const stepScroll = () => {
     const docShrink = Math.max(0, startDocHeight - getDocumentHeight());
@@ -614,19 +642,33 @@ function followElementWhileCollapsing(
 
   if (prefersReducedMotion()) {
     stepScroll();
+    onFinish?.();
     return () => {};
   }
 
-  let rafId = 0;
+  let cancelRaf: CleanupFn = () => {};
   let active = true;
+  let unlistenWheel = () => {};
+  let unlistenTouch = () => {};
+  let cancelTimer: CleanupFn = () => {};
+  const scheduleFrame = (fn: FrameRequestCallback): CleanupFn => {
+    if (raf) return raf(fn);
+    const id = requestAnimationFrame(fn);
+    return () => cancelAnimationFrame(id);
+  };
   const stop = () => {
     if (!active) return;
     active = false;
-    if (rafId) cancelAnimationFrame(rafId);
-    clearTimeout(timer);
+    cancelRaf();
+    cancelRaf = () => {};
+    cancelTimer();
+    cancelTimer = () => {};
     collapsible.removeEventListener('transitionend', onEnd);
-    window.removeEventListener('wheel', stop);
-    window.removeEventListener('touchstart', stop);
+    unlistenWheel();
+    unlistenWheel = () => {};
+    unlistenTouch();
+    unlistenTouch = () => {};
+    onFinish?.();
   };
   const onEnd = (e: TransitionEvent) => {
     if (e.target === collapsible && e.propertyName === 'grid-template-rows') {
@@ -635,20 +677,26 @@ function followElementWhileCollapsing(
     }
   };
   const tick = () => {
-    if (!active) return;
+    if (!active || !anchor.isConnected || !collapsible.isConnected) {
+      stop();
+      return;
+    }
     stepScroll();
-    rafId = requestAnimationFrame(tick);
+    cancelRaf = scheduleFrame(tick);
   };
 
-  const timer = setTimeout(() => {
+  cancelTimer = scheduleFallback(() => {
     stepScroll();
     stop();
-  }, COLLAPSE_FALLBACK_MS);
+  }, COLLAPSE_FALLBACK_MS, timeout);
 
   collapsible.addEventListener('transitionend', onEnd);
-  window.addEventListener('wheel', stop, { passive: true, once: true });
-  window.addEventListener('touchstart', stop, { passive: true, once: true });
-  rafId = requestAnimationFrame(tick);
+  if (listen) {
+    unlistenWheel = listen(window, 'wheel', stop, { passive: true, once: true });
+    unlistenTouch = listen(window, 'touchstart', stop, { passive: true, once: true });
+  }
+  onCleanup?.(stop);
+  cancelRaf = scheduleFrame(tick);
   return stop;
 }
 
@@ -656,7 +704,11 @@ export function createSongGroup(
   title: string,
   songs: SongEntry[],
   activePresets: SongProviderPreset[],
-  groupType: 'OP' | 'ED'
+  groupType: 'OP' | 'ED',
+  listen?: (target: EventTarget, type: string, listener: EventListener, options?: boolean | AddEventListenerOptions) => () => void,
+  timeout?: TimeoutFn,
+  onCleanup?: (fn: CleanupFn) => void,
+  raf?: (fn: FrameRequestCallback) => CleanupFn
 ): HTMLDivElement {
   const g = document.createElement('div');
   g.className = 'daiya-anisongs-group';
@@ -674,7 +726,7 @@ export function createSongGroup(
 
   const initial = songs.slice(0, INITIAL_VISIBLE_SONGS);
   const rest = songs.slice(INITIAL_VISIBLE_SONGS);
-  initial.forEach((s) => g.appendChild(createSongCard(s, activePresets, groupType)));
+  initial.forEach((s) => g.appendChild(createSongCard(s, activePresets, groupType, timeout)));
 
   if (!rest.length) return g;
 
@@ -682,7 +734,7 @@ export function createSongGroup(
   extraWrap.className = 'daiya-anisong-collapsible daiya-anisongs-extra';
   const extraInner = document.createElement('div');
   extraInner.className = 'daiya-anisong-collapsible-inner';
-  rest.forEach((s) => extraInner.appendChild(createSongCard(s, activePresets, groupType)));
+  rest.forEach((s) => extraInner.appendChild(createSongCard(s, activePresets, groupType, timeout)));
   extraWrap.appendChild(extraInner);
   g.appendChild(extraWrap);
 
@@ -695,9 +747,13 @@ export function createSongGroup(
 
   let expanded = false;
   let stopFollow: (() => void) | null = null;
-  btn.addEventListener('click', () => {
+  let cleanupRegistered = false;
+  const stopCurrentFollow = () => {
     stopFollow?.();
     stopFollow = null;
+  };
+  btn.addEventListener('click', () => {
+    stopCurrentFollow();
     const startScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
     const startDocHeight = getDocumentHeight();
     const startBtnDocTop = btn.getBoundingClientRect().top + startScrollY;
@@ -709,7 +765,24 @@ export function createSongGroup(
     btn.textContent = expanded ? 'Show less' : showAllLabel;
     btn.setAttribute('aria-expanded', String(expanded));
     if (!expanded) {
-      stopFollow = followElementWhileCollapsing(btn, extraWrap, startScrollY, startDocHeight, startBtnDocTop);
+      if (!cleanupRegistered && onCleanup) {
+        cleanupRegistered = true;
+        onCleanup(stopCurrentFollow);
+      }
+      stopFollow = followElementWhileCollapsing(
+        btn,
+        extraWrap,
+        startScrollY,
+        startDocHeight,
+        startBtnDocTop,
+        listen,
+        timeout,
+        undefined,
+        raf,
+        () => {
+          stopFollow = null;
+        }
+      );
     }
   });
 
@@ -761,35 +834,42 @@ export function extractSongParams(song: SongEntry, groupType: 'OP' | 'ED' = 'OP'
   };
 }
 
-defineFeature(
-  {
-    id: 'aniSongs',
-    key: 'aniSongsEnabled',
-    section: 'AniList Enhancements',
-    def: false,
-    legacy: ['aniSongsEnabled', 'animeThemeSongsEnabled', 'anisongsEnabled'],
-    title: 'Anime Opening & Ending Songs',
-    help: 'Show OP/ED theme songs on anime pages.',
-    options: [
-      {
-        key: 'aniSongsProviders',
-        type: 'json',
-        def: DEFAULT_ANISONGS_CONFIG,
-        title: 'Song Search Providers',
-        help: 'Configure search shortcuts (YouTube, Spotify, etc.) and active music services.',
-        validate: validateAniSongsConfig
-      }
-    ]
+defineModule({
+  id: 'aniSongs',
+  key: 'aniSongsEnabled',
+  section: 'AniList Enhancements',
+  layer: 'feature',
+  requiresReload: false,
+  legacy: ['aniSongsEnabled', 'animeThemeSongsEnabled', 'anisongsEnabled'],
+  title: 'Anime Opening & Ending Songs',
+  help: 'Show OP/ED theme songs on anime pages.',
+  debug: {
+    debug: false,
+    label: 'AniSongs'
   },
-  () => {
+  options: [
+    {
+      key: 'aniSongsProviders',
+      type: 'json',
+      def: DEFAULT_ANISONGS_CONFIG,
+      title: 'Song Search Providers',
+      help: 'Configure search shortcuts (YouTube, Spotify, etc.) and active music services.',
+      validate: validateAniSongsConfig,
+      editor: openAniSongsModal
+    }
+  ],
+  migrate(m) {
+    // @migration(from: "v0.9.1", kind: "cleanup", sunset: "2-3 releases")
+    m.legacy.del('daiya_anisongs_cache_v8');
+  },
+  setup(ctx) {
     const API = 'https://rs.animethemes.moe/graphql';
-    const ROOT = 'daiya-anisongs';
+    const ROOT = ctx.getId('root');
     const TTL = 7 * 86400e3;
     const EMPTY_TTL = 12 * 3600e3;
 
-    addStyle(
-      'daiya-anisongs-style',
-      `
+    ctx.ownUi(`#${ROOT}`);
+    ctx.addStyle(`
       #${ROOT}{width:100%;margin-top:30px}
       #${ROOT} .daiya-anisongs-columns{display:flex;gap:30px;width:100%}
       #${ROOT} .daiya-anisongs-group{flex:1 1 0;min-width:0}
@@ -825,7 +905,7 @@ defineFeature(
       @media (prefers-reduced-motion:reduce){#${ROOT} .daiya-anisong-collapsible,#${ROOT} .daiya-anisong-entry.has-video .daiya-anisong-title,#${ROOT} .daiya-anisong-link,#${ROOT} .daiya-anisong-version,#${ROOT} .daiya-anisongs-toggle{transition:none!important}}`
     );
 
-    const cacheStore = persistent<Record<string, AnimeThemesCacheEntry>>('daiya_anisongs_cache_v8', (d) => {
+    const cacheStore = ctx.persistent<Record<string, AnimeThemesCacheEntry>>('daiya_anisongs_cache_v8', (d) => {
       for (const id of Object.keys(d)) {
         if (!(Number(d[id]?.expires) > Date.now())) delete d[id];
       }
@@ -873,65 +953,119 @@ defineFeature(
       }
     }`;
 
-    const loadThemes = memo(async (id: string | number): Promise<ThemesGroup> => {
-      const hit = cache[String(id)];
-      if (hit && hit.expires > Date.now()) return hit.data;
+    let disposed = false;
+    const inFlight = new Map<string, SharedFlight<ThemesGroup>>();
 
-      const alQuery = `query ($id: Int) {
-        Media(id: $id) {
+    const loadThemes = (id: string | number, signal?: AbortSignal): Promise<ThemesGroup> => {
+      const key = String(id);
+      const hit = cache[key];
+      if (hit && hit.expires > Date.now()) {
+        if (signal?.aborted) return Promise.reject(createAbortError(signal));
+        return Promise.resolve(hit.data);
+      }
+
+      const alQuery = `query ($id: Int, $type: MediaType) {
+        Media(id: $id, type: $type) {
           title { userPreferred english romaji native }
           seasonYear
           season
         }
       }`;
 
-      const [themesRes, alRes] = await Promise.allSettled([
-        gm.json(API, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': 'AL-Additions'
+      let flight = inFlight.get(key);
+      if (!flight) {
+        flight = createSharedFlight<ThemesGroup>({
+          start: async (flightSignal) => {
+            const [themesRes, alRes] = await Promise.allSettled([
+              ctx.http.json(API, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'AL-Additions'
+                },
+                data: JSON.stringify({
+                  query: atQuery,
+                  variables: { id: [Number(id)] }
+                }),
+                signal: flightSignal
+              }),
+              ctx.api.query(alQuery, { id: Number(id), type: 'ANIME' }, { signal: flightSignal })
+            ]);
+
+            if (flightSignal.aborted || disposed) {
+              throw createAbortError(flightSignal);
+            }
+
+            if (themesRes.status === 'rejected') throw themesRes.reason;
+            if (alRes.status === 'rejected' && isAbortError(alRes.reason)) {
+              throw alRes.reason;
+            }
+
+            const result = themesRes.value;
+            if (
+              Array.isArray(result?.errors) &&
+              result.errors.length &&
+              !Array.isArray(result?.data?.filterAnimeByExternalSite)
+            ) {
+              throw new Error(String(result.errors[0]?.message || 'AnimeThemes GraphQL error'));
+            }
+
+            const alOk = alRes.status === 'fulfilled';
+            const alMedia = alOk ? alRes.value?.Media : null;
+            const rawAnime = Array.isArray(result?.data?.filterAnimeByExternalSite)
+              ? result.data.filterAnimeByExternalSite[0]
+              : null;
+
+            const animeName =
+              str(alMedia?.title?.userPreferred) ||
+              str(rawAnime?.title?.romaji) ||
+              str(rawAnime?.name) ||
+              document.querySelector('.header h1')?.textContent?.trim() ||
+              '';
+
+            const meta: AnimeMetaInfo = {
+              animeName,
+              animeRomaji: str(alMedia?.title?.romaji) || str(rawAnime?.title?.romaji) || str(rawAnime?.name) || animeName,
+              animeEn: str(alMedia?.title?.english) || animeName,
+              animeJp: str(alMedia?.title?.native) || str(rawAnime?.title?.native) || '',
+              year: alMedia?.seasonYear || rawAnime?.year || '',
+              season: alMedia?.season || rawAnime?.season || ''
+            };
+
+            const data = groupThemes(rawAnime, meta);
+            if (!disposed && !flightSignal.aborted && alOk) {
+              const empty = !data.OP.length && !data.ED.length;
+              cache[key] = { expires: Date.now() + (empty ? EMPTY_TTL : TTL), data };
+              cacheStore.save();
+            }
+            return data;
           },
-          data: JSON.stringify({
-            query: atQuery,
-            variables: { id: [Number(id)] }
-          })
-        }),
-        AniList.query(alQuery, { id: Number(id) })
-      ]);
+          onEvict: (f) => {
+            if (inFlight.get(key) === f) inFlight.delete(key);
+          },
+          onSettled: (f) => {
+            if (inFlight.get(key) === f) inFlight.delete(key);
+          }
+        });
+        inFlight.set(key, flight);
+      }
 
-      const result = themesRes.status === 'fulfilled' ? themesRes.value : null;
-      const alMedia = alRes.status === 'fulfilled' ? alRes.value?.Media : null;
-      const rawAnime = Array.isArray(result?.data?.filterAnimeByExternalSite)
-        ? result.data.filterAnimeByExternalSite[0]
-        : null;
+      return flight.wait({
+        signal,
+        check: () => {
+          if (disposed) throw createAbortError(signal);
+        }
+      });
+    };
 
-      const animeName =
-        str(alMedia?.title?.userPreferred) ||
-        str(rawAnime?.title?.romaji) ||
-        str(rawAnime?.name) ||
-        document.querySelector('.header h1')?.textContent?.trim() ||
-        '';
-
-      const meta: AnimeMetaInfo = {
-        animeName,
-        animeRomaji: str(alMedia?.title?.romaji) || str(rawAnime?.title?.romaji) || str(rawAnime?.name) || animeName,
-        animeEn: str(alMedia?.title?.english) || animeName,
-        animeJp: str(alMedia?.title?.native) || str(rawAnime?.title?.native) || '',
-        year: alMedia?.seasonYear || rawAnime?.year || '',
-        season: alMedia?.season || rawAnime?.season || ''
-      };
-
-      const data = groupThemes(rawAnime, meta);
-      const empty = !data.OP.length && !data.ED.length;
-      cache[String(id)] = { expires: Date.now() + (empty ? EMPTY_TTL : TTL), data };
-      cacheStore.save();
-      return data;
-    });
-
-    function mount(state: { id: string; themes: ThemesGroup }, overview: HTMLElement): void {
-      document.getElementById(ROOT)?.remove();
-      const config = getValidAniSongsConfig();
+    function buildRoot(
+      state: { id: string; themes: ThemesGroup },
+      listen: typeof ctx.listen,
+      timeout: typeof ctx.timeout,
+      onCleanup: typeof ctx.onCleanup,
+      raf: typeof ctx.raf
+    ): HTMLElement {
+      const config = getValidAniSongsConfig(ctx.get('aniSongsProviders'));
       const presetMap = new Map<string, SongProviderPreset>();
       config.presets.forEach((p) => presetMap.set(p.id, p));
       const activePresets = config.active.map((id) => presetMap.get(id)).filter(Boolean) as SongProviderPreset[];
@@ -942,68 +1076,63 @@ defineFeature(
       const cols = document.createElement('div');
       cols.className = 'daiya-anisongs-columns';
       cols.append(
-        createSongGroup('Openings', state.themes.OP, activePresets, 'OP'),
-        createSongGroup('Endings', state.themes.ED, activePresets, 'ED')
+        createSongGroup('Openings', state.themes.OP, activePresets, 'OP', listen, timeout, onCleanup, raf),
+        createSongGroup('Endings', state.themes.ED, activePresets, 'ED', listen, timeout, onCleanup, raf)
       );
       root.appendChild(cols);
-      overview.appendChild(root);
+      return root;
     }
 
-    let cur: AnisongsState | null = null;
     let backoff = { id: null as string | null, until: 0 };
-    const animeId = (): string | null => {
-      const r = mediaRoute();
-      return r && r.kind === 'anime' ? String(r.id) : null;
-    };
 
-    async function sync(): Promise<void> {
-      const id = animeId();
-      if (!id) {
-        document.getElementById(ROOT)?.remove();
-        cur = null;
-        return;
-      }
-      if (cur?.id === id) return;
+    ctx.onRoute(/^\/anime\/(\d+)(?:\/|$)/, async (rc) => {
+      const id = rc.match![1];
       if (backoff.id === id && Date.now() < backoff.until) return;
       document.getElementById(ROOT)?.remove();
       const mine: AnisongsState = { id, themes: null, busy: true };
-      cur = mine;
       try {
-        const themes = await loadThemes(id, id);
-        if (cur !== mine) return;
+        const themes = await loadThemes(id, rc.signal);
+        if (rc.signal.aborted) return;
         if (!themes.OP.length && !themes.ED.length) return;
         mine.themes = themes;
-        const overview = await Core.waitForSelector('.overview', 10000);
-        if (cur === mine && overview && animeId() === id) mount(mine as { id: string; themes: ThemesGroup }, overview);
+        const overview = await rc.waitForSelector('.overview', 10000);
+        if (rc.signal.aborted || !overview) return;
+        let mountCleanups: CleanupFn[] = [];
+        rc.mount({
+          id: 'root',
+          anchor: '.overview',
+          position: 'beforeend',
+          ownUi: true,
+          create: () => {
+            for (const fn of mountCleanups.splice(0)) fn();
+            document.getElementById(ROOT)?.remove();
+            return buildRoot(
+              mine as { id: string; themes: ThemesGroup },
+              rc.listen,
+              rc.timeout,
+              (fn) => mountCleanups.push(fn),
+              rc.raf
+            );
+          },
+          onMount: () => () => {
+            for (const fn of mountCleanups.splice(0)) fn();
+          }
+        });
       } catch (err) {
-        console.error('[AL-Additions] Anisongs sync error:', err);
-        if (cur === mine) {
-          cur = null;
-          backoff = { id, until: Date.now() + 30000 };
-        }
+        if (rc.signal.aborted || disposed || isAbortError(err)) return;
+        ctx.log.error('Anisongs sync error:', err);
+        backoff = { id, until: Date.now() + 30000 };
       } finally {
         mine.busy = false;
       }
-    }
-
-    function repair(): void {
-      const id = animeId();
-      if (!id) return;
-      if (cur?.id !== id) return void sync();
-      if (cur.themes && !cur.busy && !document.getElementById(ROOT)) {
-        const overview = document.querySelector<HTMLElement>('.overview');
-        if (overview) {
-          try {
-            mount(cur as { id: string; themes: ThemesGroup }, overview);
-          } catch (err) {
-            console.error('[AL-Additions] Anisongs repair error:', err);
-          }
-        }
+    });
+    ctx.onCleanup(() => {
+      disposed = true;
+      for (const flight of inFlight.values()) {
+        flight.controller.abort();
       }
-    }
-
-    Core.ready(sync);
-    Core.onNavigate(sync);
-    Core.onBodyMutation(debounce(repair, 200));
+      inFlight.clear();
+      document.getElementById(ROOT)?.remove();
+    });
   }
-);
+});
