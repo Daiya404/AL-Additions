@@ -1288,6 +1288,59 @@ describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
 
     ac.abort();
   });
+
+  it('activates on category subroutes (/animelist/* and /mangalist/*) and excludes /compare', async () => {
+    vi.useFakeTimers();
+
+    const matchedPaths: string[] = [];
+    const skippedPaths: string[] = [];
+    for (const path of [
+      '/user/MatiX221/animelist/Completed',
+      '/user/MatiX221/mangalist/My%20Custom%20List',
+      '/animelist/Planning',
+      '/mangalist/Custom',
+      '/user/MatiX221/animelist/compare',
+      '/animelist/compare/'
+    ]) {
+      history.replaceState({}, '', path);
+      let registered = false;
+      const ac = new AbortController();
+      setupUserListFuzzySearch(
+        {
+          session: { peek: () => ({ userId: 1, username: 'MatiX221' }) },
+          onRoute: (re: RegExp, handler: (rc: any) => void) => {
+            const match = location.pathname.match(re);
+            if (!match) return () => {};
+            registered = true;
+            handler({
+              match,
+              signal: ac.signal,
+              getId: (n: string) => `ala-fuzzySearch-${n}`,
+              ready: () => {},
+              onBodyMutation: () => {},
+              listen: () => () => {},
+              debounce: ((fn: any) => fn) as any,
+              api: { getMediaList: vi.fn().mockResolvedValue({ lists: [], allEntries: [] }) },
+              mount: () => ({ el: () => null, refresh: () => {}, unmount: () => {} })
+            });
+            return () => {};
+          }
+        } as any,
+        { isEnabled: () => true }
+      );
+      if (registered) matchedPaths.push(path);
+      else skippedPaths.push(path);
+      ac.abort();
+    }
+
+    expect(matchedPaths).toEqual([
+      '/user/MatiX221/animelist/Completed',
+      '/user/MatiX221/mangalist/My%20Custom%20List',
+      '/animelist/Planning',
+      '/mangalist/Custom'
+    ]);
+    expect(skippedPaths).toEqual(['/user/MatiX221/animelist/compare', '/animelist/compare/']);
+  });
 });
 
 describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {

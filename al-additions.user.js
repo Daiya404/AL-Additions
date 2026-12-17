@@ -6315,7 +6315,7 @@
 			const cache = cacheStore.data;
 			const optimistic = new Map();
 			let disposed = false;
-			const ANIMELIST_RE = /^\/user\/[^/]+\/animelist\/?$/i;
+			const ANIMELIST_RE = /^\/(?:user\/[^/]+\/)?animelist(?:\/(?!compare(?:\/|$)).*)?$/i;
 			const onListPage = () => ANIMELIST_RE.test(location.pathname);
 			const idOf = (entry) => entry.querySelector("a[href*=\"/anime/\"]")?.getAttribute("href")?.match(/\/anime\/(\d+)(?:[/?#]|$)/i)?.[1] || null;
 			const needsFetch = (id) => {
@@ -14894,7 +14894,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 		};
 	}
-	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)\/?$/i;
+	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 	var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 	var isQueryableNorm = (norm) => norm.length >= 3 || norm.length === 2 && !norm.includes(" ");
 	function safeCoverUrl$1(raw) {
@@ -19563,7 +19563,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var FULL_COMPARE_MS = 6048e5;
 	var BREAKER_MAX_TRIPS = 3;
 	var RETRY_AFTER_FAILURE_MS = 6e5;
-	var LIST_PATH_RE = /^\/user\/[^/]+\/(anime|manga)list\/?$/i;
+	var LIST_PATH_RE = /^\/(?:user\/([^/]+)\/)?(anime|manga)list(?:\/(?!compare(?:\/|$)).*)?$/i;
 	var onAniList = () => location.hostname === "anilist.co";
 	var ENTRY_FIELDS = "status score(format: POINT_100) progress progressVolumes repeat notes updatedAt startedAt { year month day } completedAt { year month day }";
 	var MEDIA_FIELDS = "id idMal startDate { year } synonyms title { userPreferred english romaji native }";
@@ -19950,7 +19950,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var currentListType = () => {
 		const m = location.pathname.match(LIST_PATH_RE);
-		return m ? m[1].toUpperCase() : null;
+		return m ? m[2].toUpperCase() : null;
 	};
 	async function confirmDecimalScores(signal) {
 		if (signal?.aborted) return false;
@@ -20471,12 +20471,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return null;
 	}
 	function isOwnList() {
-		let owner = routeOwner || "";
-		if (!owner) {
-			const m = location.pathname.match(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i);
-			if (!m) return false;
-			owner = decodeOwner(m[1]);
-		}
+		const m = location.pathname.match(LIST_PATH_RE);
+		if (!m) return false;
 		const me = panelCtx?.session.username || "";
 		if (!me && panelCtx?.api.hasAuth() && !selfLookup) {
 			selfLookup = true;
@@ -20488,7 +20484,9 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (panelCtx === ctxRef) selfLookup = false;
 			});
 		}
-		return !!me && me.toLowerCase() === owner.toLowerCase();
+		if (!me) return false;
+		const owner = routeOwner || (m[1] ? decodeOwner(m[1]) : me);
+		return me.toLowerCase() === owner.toLowerCase();
 	}
 	var onListRoute = () => !!panelCtx && !panelCtx.signal.aborted && !!panelCtx.get("syncEnabled") && LIST_PATH_RE.test(location.pathname) && isOwnList();
 	function createPanelEl() {
@@ -20526,8 +20524,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		ctx.onCleanup(onStateChange(renderPanel));
 		ctx.interval(() => tryAutoSync(ctx.signal), 6e4);
 		ctx.ready(() => tryAutoSync(ctx.signal));
-		ctx.onRoute(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i, (rc) => {
-			routeOwner = decodeOwner(rc.match[1]);
+		ctx.onRoute(LIST_PATH_RE, (rc) => {
+			routeOwner = rc.match[1] ? decodeOwner(rc.match[1]) : "";
 			activeMount = rc.mount({
 				id: "panel",
 				anchor: findPanelAnchor,

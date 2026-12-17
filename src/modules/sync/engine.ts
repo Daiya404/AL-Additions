@@ -60,7 +60,7 @@ const makeMalOpts = (signal?: AbortSignal): MalCallOptions => ({
 const FULL_COMPARE_MS = 7 * 86400e3;
 const BREAKER_MAX_TRIPS = 3;
 const RETRY_AFTER_FAILURE_MS = 10 * 60e3;
-export const LIST_PATH_RE = /^\/user\/[^/]+\/(anime|manga)list\/?$/i;
+export const LIST_PATH_RE = /^\/(?:user\/([^/]+)\/)?(anime|manga)list(?:\/(?!compare(?:\/|$)).*)?$/i;
 
 const onAniList = (): boolean => location.hostname === 'anilist.co';
 
@@ -497,7 +497,7 @@ export async function syncType(
 
 export const currentListType = (): SyncMediaType | null => {
   const m = location.pathname.match(LIST_PATH_RE);
-  return m ? (m[1].toUpperCase() as SyncMediaType) : null;
+  return m ? (m[2].toUpperCase() as SyncMediaType) : null;
 };
 
 export async function confirmDecimalScores(signal?: AbortSignal): Promise<boolean> {

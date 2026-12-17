@@ -12,7 +12,7 @@ import {
   type SearchCandidateRecord
 } from './matcher';
 
-const USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)\/?$/i;
+const USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 const isQueryableNorm = (norm: string): boolean => norm.length >= 3 || (norm.length === 2 && !norm.includes(' '));

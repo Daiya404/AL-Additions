@@ -55,7 +55,7 @@ defineModule({
     const optimistic = new Map<string, { target: number; expiresAt: number }>();
     let disposed = false;
 
-    const ANIMELIST_RE = /^\/user\/[^/]+\/animelist\/?$/i;
+    const ANIMELIST_RE = /^\/(?:user\/[^/]+\/)?animelist(?:\/(?!compare(?:\/|$)).*)?$/i;
     const onListPage = (): boolean => ANIMELIST_RE.test(location.pathname);
     const idOf = (entry: Element): string | null =>
       entry.querySelector('a[href*="/anime/"]')?.getAttribute('href')?.match(/\/anime\/(\d+)(?:[/?#]|$)/i)?.[1] ||

@@ -1935,12 +1935,23 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     store.set('mal_expires_at', Date.now() + 3600_000);
     (window as any).__NUXT__ = { state: { auth: { user: { id: 1, name: 'MatiX' } } } };
 
-    // 1. Regex behavior: mixed-case list routes match; /compare subpaths are excluded
+    // 1. Regex behavior: mixed-case list routes and category subroutes match; /compare subpaths are excluded
     expect(LIST_PATH_RE.test('/user/MatiX/AnimeList')).toBe(true);
     expect(LIST_PATH_RE.test('/user/MatiX/MangaList/')).toBe(true);
+    expect(LIST_PATH_RE.test('/user/MatiX/animelist/Completed')).toBe(true);
+    expect(LIST_PATH_RE.test('/user/MatiX/animelist/My%20Custom%20List')).toBe(true);
+    expect(LIST_PATH_RE.test('/user/MatiX/mangalist/Planning')).toBe(true);
+    expect(LIST_PATH_RE.test('/animelist/Planning')).toBe(true);
     expect(LIST_PATH_RE.test('/user/MatiX/animelist/compare')).toBe(false);
     expect(LIST_PATH_RE.test('/user/MatiX/mangalist/compare/')).toBe(false);
+    expect(LIST_PATH_RE.test('/animelist/compare')).toBe(false);
 
+    history.replaceState({}, '', '/user/MatiX/AnimeList/Completed');
+    expect(currentListType()).toBe('ANIME');
+    history.replaceState({}, '', '/user/MatiX/MangaList/Custom%20Tier');
+    expect(currentListType()).toBe('MANGA');
+    history.replaceState({}, '', '/animelist/Planning');
+    expect(currentListType()).toBe('ANIME');
     history.replaceState({}, '', '/user/MatiX/AnimeList/');
     expect(currentListType()).toBe('ANIME');
     history.replaceState({}, '', '/user/MatiX/animelist/compare');
@@ -1951,7 +1962,17 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     mountPanel();
     expect(document.getElementById('ala-sync-panel')).toBeNull();
 
-    // Navigating to mixed-case own list mounts the panel
+    // Navigating to mixed-case own list or category subroute mounts the panel
+    history.replaceState({}, '', '/user/MatiX/AnimeList/Completed');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await new Promise((r) => setTimeout(r, 270));
+    expect(document.getElementById('ala-sync-panel')).not.toBeNull();
+
+    history.replaceState({}, '', '/animelist/Planning');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await new Promise((r) => setTimeout(r, 270));
+    expect(document.getElementById('ala-sync-panel')).not.toBeNull();
+
     history.replaceState({}, '', '/user/MatiX/AnimeList');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await new Promise((r) => setTimeout(r, 270));
