@@ -214,12 +214,25 @@ describe('airingDots module (BUG-59, BUG-60)', () => {
     expect(querySpy).toHaveBeenCalledTimes(1);
     expect(document.querySelectorAll('.daiya-behind-dot').length).toBe(1);
 
-    // Reset DOM/cache and verify trailing slash /user/Alice/animelist/ also matches
+    // Reset DOM/cache and verify trailing slash /user/Alice/animelist/ and category subroutes also match
     disposeFeature('behindDots');
     globalThis.GM_deleteValue(CACHE_KEY);
     querySpy.mockClear();
     makeWatchingListDom([{ id: 401, progress: 1 }]);
     history.replaceState({}, '', '/user/Alice/animelist/');
+
+    await bootModuleForTest('behindDots');
+    await flushMicrotasks();
+
+    expect(querySpy).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll('.daiya-behind-dot').length).toBe(1);
+
+    // Navigating to /user/Alice/animelist/Watching category keeps airing dots active
+    disposeFeature('behindDots');
+    globalThis.GM_deleteValue(CACHE_KEY);
+    querySpy.mockClear();
+    makeWatchingListDom([{ id: 401, progress: 1 }]);
+    history.replaceState({}, '', '/user/Alice/animelist/Watching');
 
     await bootModuleForTest('behindDots');
     await flushMicrotasks();

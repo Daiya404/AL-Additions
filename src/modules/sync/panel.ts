@@ -427,12 +427,8 @@ function findPanelAnchor(): HTMLElement | null {
 }
 
 function isOwnList(): boolean {
-  let owner = routeOwner || '';
-  if (!owner) {
-    const m = location.pathname.match(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i);
-    if (!m) return false;
-    owner = decodeOwner(m[1]);
-  }
+  const m = location.pathname.match(LIST_PATH_RE);
+  if (!m) return false;
   const me = panelCtx?.session.username || '';
   if (!me && panelCtx?.api.hasAuth() && !selfLookup) {
     selfLookup = true;
@@ -446,7 +442,9 @@ function isOwnList(): boolean {
         if (panelCtx === ctxRef) selfLookup = false;
       });
   }
-  return !!me && me.toLowerCase() === owner.toLowerCase();
+  if (!me) return false;
+  const owner = routeOwner || (m[1] ? decodeOwner(m[1]) : me);
+  return me.toLowerCase() === owner.toLowerCase();
 }
 
 const onListRoute = (): boolean =>
@@ -493,8 +491,8 @@ export function initSyncPanel(ctx: FeatureContext<true, 'mal'>): void {
   ctx.interval(() => tryAutoSync(ctx.signal), 60_000);
   ctx.ready(() => tryAutoSync(ctx.signal));
 
-  ctx.onRoute(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i, (rc) => {
-    routeOwner = decodeOwner(rc.match![1]);
+  ctx.onRoute(LIST_PATH_RE, (rc) => {
+    routeOwner = rc.match![1] ? decodeOwner(rc.match![1]) : '';
     activeMount = rc.mount<PanelElement>({
       id: 'panel',
       anchor: findPanelAnchor,
