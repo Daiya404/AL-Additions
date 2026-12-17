@@ -1,5 +1,6 @@
 import { defineModule } from '../../core/registry';
 import { clean, isAbortError } from '../../utils/helpers';
+import { USER_MEDIA_LIST_ROUTE } from '../../utils/mediaListRoutes';
 import type { CleanupFn } from '../../types';
 
 interface AiringCacheEntry {
@@ -55,8 +56,8 @@ defineModule({
     const optimistic = new Map<string, { target: number; expiresAt: number }>();
     let disposed = false;
 
-    const ANIMELIST_RE = /^\/user\/[^/]+\/animelist\/?$/i;
-    const onListPage = (): boolean => ANIMELIST_RE.test(location.pathname);
+    const onListPage = (pathname = location.pathname): boolean =>
+      pathname.match(USER_MEDIA_LIST_ROUTE)?.[2].toLowerCase() === 'anime';
     const idOf = (entry: Element): string | null =>
       entry.querySelector('a[href*="/anime/"]')?.getAttribute('href')?.match(/\/anime\/(\d+)(?:[/?#]|$)/i)?.[1] ||
       null;
@@ -151,7 +152,7 @@ defineModule({
       return false;
     };
 
-    ctx.onRoute(ANIMELIST_RE, (rc) => {
+    ctx.onRoute(({ pathname }) => onListPage(pathname), (rc) => {
       if (disposed) return;
       let routeActive = true;
       const isRouteAlive = (): boolean => !disposed && routeActive && !rc.signal.aborted;

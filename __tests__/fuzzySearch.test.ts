@@ -795,6 +795,32 @@ describe('fuzzySearch: GraphQL Interceptor (Media, People & Multi-root Quick Sea
   });
 });
 
+describe('fuzzySearch: AniList list routing', () => {
+  it.each([
+    ['/user/Alice/animelist/Watching', 'Alice', 'anime'],
+    ['/user/Alice/MangaList/Plan%20to%20Read/', 'Alice', 'Manga'],
+    ['/animelist/', undefined, 'anime']
+  ])('registers fuzzy search on %s', (pathname, owner, kind) => {
+    const onRoute = vi.fn();
+    setupUserListFuzzySearch({ onRoute } as any, { isEnabled: () => true });
+    const [matcher] = onRoute.mock.calls[0];
+    expect(pathname.match(matcher)?.slice(1, 3)).toEqual([owner, kind]);
+  });
+
+  it.each([
+    '/user/Alice/animelist/compare',
+    '/user/Alice/mangalist/Compare/OtherUser',
+    '/user/Alice/animelist/Watching/extra',
+    '/animelist/Watching',
+    '/user/Alice/animelist-extra'
+  ])('does not register fuzzy search on %s', (pathname) => {
+    const onRoute = vi.fn();
+    setupUserListFuzzySearch({ onRoute } as any, { isEnabled: () => true });
+    const [matcher] = onRoute.mock.calls[0];
+    expect(pathname.match(matcher)).toBeNull();
+  });
+});
+
 describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
   it('places fuzzy matches inside their real list sections instead of a separate category and removes them on x click', async () => {
     vi.useFakeTimers();

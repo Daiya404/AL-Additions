@@ -184,7 +184,7 @@ describe('airingDots module (BUG-59, BUG-60)', () => {
     expect(getCacheWriteCount()).toBe(0);
   });
 
-  it('BUG-60: ignores /user/Alice/animelist/compare while matching /user/Alice/animelist and /user/Alice/animelist/', async () => {
+  it('BUG-60: ignores compare and activates on Watching and on the list root', async () => {
     const querySpy = vi.spyOn(anilistApiClient, 'query').mockResolvedValue({
       Page: {
         media: [
@@ -207,8 +207,8 @@ describe('airingDots module (BUG-59, BUG-60)', () => {
     expect(querySpy).not.toHaveBeenCalled();
     expect(document.querySelectorAll('.daiya-behind-dot').length).toBe(0);
 
-    // Navigate to /user/Alice/animelist -> should activate and mark dot
-    history.pushState({}, '', '/user/Alice/animelist');
+    // Navigating from compare into Watching activates the indicator.
+    history.pushState({}, '', '/user/Alice/animelist/Watching');
     await flushMicrotasks();
 
     expect(querySpy).toHaveBeenCalledTimes(1);

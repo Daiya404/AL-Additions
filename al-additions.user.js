@@ -6279,6 +6279,11 @@
 			}
 		};
 	}
+	var CATEGORY = /(?:\/(?!compare(?:\/|$))[^/]+)?\/?$/.source;
+	var LIST = /(anime|manga)list/.source;
+	var USER_MEDIA_LIST_ROUTE = new RegExp("^/user/([^/]+)/" + LIST + CATEGORY, "i");
+	var FUZZY_PREFIX = /(?:user\/([^/]+)\/|(?=(?:anime|manga)list\/?$))/.source;
+	var FUZZY_MEDIA_LIST_ROUTE = new RegExp("^/" + FUZZY_PREFIX + LIST + CATEGORY, "i");
 	defineModule({
 		id: "behindDots",
 		key: "behindDotsEnabled",
@@ -6315,8 +6320,7 @@
 			const cache = cacheStore.data;
 			const optimistic = new Map();
 			let disposed = false;
-			const ANIMELIST_RE = /^\/user\/[^/]+\/animelist\/?$/i;
-			const onListPage = () => ANIMELIST_RE.test(location.pathname);
+			const onListPage = (pathname = location.pathname) => pathname.match(USER_MEDIA_LIST_ROUTE)?.[2].toLowerCase() === "anime";
 			const idOf = (entry) => entry.querySelector("a[href*=\"/anime/\"]")?.getAttribute("href")?.match(/\/anime\/(\d+)(?:[/?#]|$)/i)?.[1] || null;
 			const needsFetch = (id) => {
 				const d = cache[id];
@@ -6397,7 +6401,7 @@
 				}
 				return false;
 			};
-			ctx.onRoute(ANIMELIST_RE, (rc) => {
+			ctx.onRoute(({ pathname }) => onListPage(pathname), (rc) => {
 				if (disposed) return;
 				let routeActive = true;
 				const isRouteAlive = () => !disposed && routeActive && !rc.signal.aborted;
@@ -14894,7 +14898,6 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 		};
 	}
-	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)\/?$/i;
 	var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 	var isQueryableNorm = (norm) => norm.length >= 3 || norm.length === 2 && !norm.includes(" ");
 	function safeCoverUrl$1(raw) {
@@ -14962,7 +14965,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return FORMAT_LABELS[format] || format;
 	}
 	function setupUserListFuzzySearch(ctx, opts) {
-		ctx.onRoute(USER_LIST_RE, (rc) => {
+		ctx.onRoute(FUZZY_MEDIA_LIST_ROUTE, (rc) => {
 			if (!opts.isEnabled() || !rc.match) return;
 			const snap = ctx.session.peek({ reconcile: false });
 			let userName = "";
@@ -14972,7 +14975,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					userName = decodeURIComponent(userName);
 				} catch {}
 			} else if (snap.username) userName = snap.username;
-			const type = rc.match[2].toLowerCase().startsWith("manga") ? "MANGA" : "ANIME";
+			const type = rc.match[2].toLowerCase() === "manga" ? "MANGA" : "ANIME";
 			const mediaPathKind = type === "ANIME" ? "anime" : "manga";
 			const matchingViewerId = snap.userId && (!rc.match[1] || snap.username && snap.username.toLowerCase() === userName.toLowerCase()) ? snap.userId : void 0;
 			if (!userName && !matchingViewerId) {
@@ -19359,7 +19362,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var FULL_COMPARE_MS = 6048e5;
 	var BREAKER_MAX_TRIPS = 3;
 	var RETRY_AFTER_FAILURE_MS = 6e5;
-	var LIST_PATH_RE = /^\/user\/[^/]+\/(anime|manga)list\/?$/i;
+	var LIST_PATH_RE = USER_MEDIA_LIST_ROUTE;
 	var onAniList = () => location.hostname === "anilist.co";
 	var ENTRY_FIELDS = "status score(format: POINT_100) progress progressVolumes repeat notes updatedAt startedAt { year month day } completedAt { year month day }";
 	var MEDIA_FIELDS = "id idMal startDate { year } synonyms title { userPreferred english romaji native }";
@@ -19746,7 +19749,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var currentListType = () => {
 		const m = location.pathname.match(LIST_PATH_RE);
-		return m ? m[1].toUpperCase() : null;
+		return m ? m[2].toUpperCase() : null;
 	};
 	async function confirmDecimalScores(signal) {
 		if (signal?.aborted) return false;
@@ -20269,7 +20272,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	function isOwnList() {
 		let owner = routeOwner || "";
 		if (!owner) {
-			const m = location.pathname.match(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i);
+			const m = location.pathname.match(LIST_PATH_RE);
 			if (!m) return false;
 			owner = decodeOwner(m[1]);
 		}
@@ -20322,7 +20325,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		ctx.onCleanup(onStateChange(renderPanel));
 		ctx.interval(() => tryAutoSync(ctx.signal), 6e4);
 		ctx.ready(() => tryAutoSync(ctx.signal));
-		ctx.onRoute(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i, (rc) => {
+		ctx.onRoute(LIST_PATH_RE, (rc) => {
 			routeOwner = decodeOwner(rc.match[1]);
 			activeMount = rc.mount({
 				id: "panel",

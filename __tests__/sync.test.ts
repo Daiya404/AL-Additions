@@ -1951,11 +1951,12 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     mountPanel();
     expect(document.getElementById('ala-sync-panel')).toBeNull();
 
-    // Navigating to mixed-case own list mounts the panel
-    history.replaceState({}, '', '/user/MatiX/AnimeList');
+    // Navigating to a category on the owner's list mounts the panel.
+    history.replaceState({}, '', '/user/MatiX/MangaList/Plan%20to%20Read/');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await new Promise((r) => setTimeout(r, 270));
     expect(document.getElementById('ala-sync-panel')).not.toBeNull();
+    expect(currentListType()).toBe('MANGA');
 
     // 2. Hot-reload while ACTIONS.sync is awaiting confirmation does not let old finally clear new instance's pendingConfirm
     disposeFeature('sync');

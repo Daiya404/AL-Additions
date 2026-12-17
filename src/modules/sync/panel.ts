@@ -429,7 +429,7 @@ function findPanelAnchor(): HTMLElement | null {
 function isOwnList(): boolean {
   let owner = routeOwner || '';
   if (!owner) {
-    const m = location.pathname.match(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i);
+    const m = location.pathname.match(LIST_PATH_RE);
     if (!m) return false;
     owner = decodeOwner(m[1]);
   }
@@ -493,7 +493,7 @@ export function initSyncPanel(ctx: FeatureContext<true, 'mal'>): void {
   ctx.interval(() => tryAutoSync(ctx.signal), 60_000);
   ctx.ready(() => tryAutoSync(ctx.signal));
 
-  ctx.onRoute(/^\/user\/([^/]+)\/(?:anime|manga)list\/?$/i, (rc) => {
+  ctx.onRoute(LIST_PATH_RE, (rc) => {
     routeOwner = decodeOwner(rc.match![1]);
     activeMount = rc.mount<PanelElement>({
       id: 'panel',

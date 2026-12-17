@@ -1,3 +1,4 @@
+import { FUZZY_MEDIA_LIST_ROUTE } from '../../utils/mediaListRoutes';
 import type { FeatureContext, MediaListEntryItem, RouteContext } from '../../types';
 import {
   buildPreparedStrings,
@@ -10,7 +11,6 @@ import {
   type SearchCandidateRecord
 } from './matcher';
 
-const USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)\/?$/i;
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 const isQueryableNorm = (norm: string): boolean => norm.length >= 3 || (norm.length === 2 && !norm.includes(' '));
@@ -121,7 +121,7 @@ export function setupUserListFuzzySearch(
     debugLog?: (...args: any[]) => void;
   }
 ) {
-  ctx.onRoute(USER_LIST_RE, (rc: RouteContext) => {
+  ctx.onRoute(FUZZY_MEDIA_LIST_ROUTE, (rc: RouteContext) => {
     if (!opts.isEnabled() || !rc.match) return;
 
     const snap = ctx.session.peek({ reconcile: false });
@@ -135,7 +135,7 @@ export function setupUserListFuzzySearch(
       userName = snap.username;
     }
 
-    const type: 'ANIME' | 'MANGA' = rc.match[2].toLowerCase().startsWith('manga') ? 'MANGA' : 'ANIME';
+    const type: 'ANIME' | 'MANGA' = rc.match[2].toLowerCase() === 'manga' ? 'MANGA' : 'ANIME';
     const mediaPathKind = type === 'ANIME' ? 'anime' : 'manga';
     const matchingViewerId =
       snap.userId && (!rc.match[1] || (snap.username && snap.username.toLowerCase() === userName.toLowerCase()))

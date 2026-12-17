@@ -6,6 +6,14 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- Keep Fuzzy Search, the MyAnimeList Sync panel, and Airing Progress Indicators available when opening an AniList list category. Compare pages are still excluded from these features.
+
+---
+
 ## 0.10.1
 
 ### Fixed
