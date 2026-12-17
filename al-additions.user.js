@@ -14961,6 +14961,24 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (typeof format !== "string" || !format) return "";
 		return FORMAT_LABELS[format] || format;
 	}
+	var patchedListSectionCtors = new WeakMap();
+	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
+	var wrapForPage = (fn, pageWin) => {
+		const exp = globalThis.exportFunction;
+		if (typeof exp === "function") try {
+			return exp(fn, pageWin);
+		} catch {}
+		return fn;
+	};
+	function isStrongTitleMatch(queryNorm, queryTokens, isTwoCharLatin, rawQuery, preparedStrings, fallbackTitle) {
+		if (isTwoCharLatin) {
+			if (preparedStrings) return hasExactAcronymMatch(queryNorm, preparedStrings);
+			return fallbackTitle ? hasExactAcronymMatch(queryNorm, buildPreparedStrings([fallbackTitle])) : false;
+		}
+		if (preparedStrings && scoreCandidateStrings(queryNorm, queryTokens, preparedStrings) >= .85) return true;
+		return fallbackTitle ? fuzzyScoreStrings(rawQuery, [fallbackTitle]) >= .85 : false;
+	}
 	function setupUserListFuzzySearch(ctx, opts) {
 		ctx.onRoute(USER_LIST_RE, (rc) => {
 			if (!opts.isEnabled() || !rc.match) return;
@@ -14983,11 +15001,188 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			let compiledPromise = null;
 			let loadedCandidatesById = null;
 			let activeHits = [];
+			const activeHitIds = new Set();
 			let currentQuery = "";
+			let resolvedQuery = "";
 			let mutatingOwnDom = false;
+			let activeRootVm = null;
+			let activeCtorEntry = null;
+			const patchedSections = new Set();
+			let fuzzyState = null;
+			let fuzzyStateReactive = false;
+			let vueHookInstalled = false;
 			const entrySectionsMap = new Map();
 			const sectionOrder = [];
 			const FUZZY_MARKER_ATTR = "data-ala-fuzzy";
+			const resolveVueListEntry = (entry, sectionVm) => {
+				if (typeof entry === "number") {
+					const entityFn = sectionVm?.$store?.getters?.entity;
+					return typeof entityFn === "function" ? entityFn("listEntry", entry) : null;
+				}
+				return entry;
+			};
+			const extractVueMediaId = (entry, sectionVm) => {
+				const resolved = resolveVueListEntry(entry, sectionVm);
+				const id = Number(resolved?.media?.id ?? resolved?.media ?? resolved?.mediaId ?? 0);
+				return Number.isFinite(id) && id > 0 ? id : 0;
+			};
+			const extractVueMediaTitle = (entry, sectionVm, mediaId) => {
+				const directTitle = resolveVueListEntry(entry, sectionVm)?.media?.title;
+				const entityFn = sectionVm?.$store?.getters?.entity;
+				const storeMedia = !directTitle && mediaId > 0 && typeof entityFn === "function" ? entityFn("media", mediaId) : null;
+				const titleObj = directTitle || storeMedia?.title;
+				if (!titleObj || typeof titleObj !== "object") return "";
+				return String(titleObj.userPreferred || titleObj.romaji || titleObj.english || titleObj.native || "");
+			};
+			const getListSections = (rootVm) => {
+				if (!rootVm || !Array.isArray(rootVm.$children)) return [];
+				const out = [];
+				for (const child of rootVm.$children) if (child?.$options?._componentTag === "list-section") out.push(child);
+				return out;
+			};
+			const ensureVueState = (sampleSection) => {
+				if (fuzzyState) return;
+				const RootCtor = sampleSection?.$root?.constructor;
+				if (typeof RootCtor?.observable === "function") {
+					fuzzyState = RootCtor.observable({ rev: 0 });
+					fuzzyStateReactive = true;
+				} else {
+					fuzzyState = { rev: 0 };
+					fuzzyStateReactive = false;
+				}
+			};
+			const bumpVueRevision = () => {
+				if (fuzzyState) fuzzyState.rev += 1;
+				if (!vueHookInstalled && patchedSections.size === 0) return;
+				const rootVm = activeRootVm || getVueInstance(document.querySelector(".medialist"));
+				const sections = rootVm ? getListSections(rootVm) : Array.from(patchedSections);
+				for (const sec of sections) {
+					const w = sec?._computedWatchers;
+					if (w?.filteredEntries) w.filteredEntries.dirty = true;
+					if (!fuzzyStateReactive && w) {
+						if (w.listEntries) w.listEntries.dirty = true;
+						if (w.visibleList) w.visibleList.dirty = true;
+					}
+					if ((!fuzzyStateReactive || typeof sec?.$forceUpdate === "function") && typeof sec?.$forceUpdate === "function") sec.$forceUpdate();
+				}
+			};
+			const hasStrongNativeMatchInVue = (rootVm, query, origFn) => {
+				const sections = getListSections(rootVm);
+				if (sections.length === 0) return false;
+				const queryNorm = normalizeSearchText(query);
+				const queryTokens = queryNorm ? queryNorm.split(" ").filter(Boolean) : [];
+				const isTwoCharLatin = queryNorm.length === 2 && !CJK_CHAR_RE.test(queryNorm);
+				for (const sec of sections) {
+					let entries;
+					try {
+						entries = origFn.call(sec);
+					} catch {
+						continue;
+					}
+					if (!Array.isArray(entries)) continue;
+					for (const le of entries) {
+						const mediaId = extractVueMediaId(le, sec);
+						const record = mediaId > 0 ? loadedCandidatesById?.get(mediaId) : void 0;
+						const fallbackTitle = record ? void 0 : extractVueMediaTitle(le, sec, mediaId);
+						if (isStrongTitleMatch(queryNorm, queryTokens, isTwoCharLatin, query, record?.strings, fallbackTitle)) return true;
+					}
+				}
+				return false;
+			};
+			const createNonTitleVmProxy = (sectionVm) => {
+				const Obj = getPageWin()?.Object || Object;
+				const noTitleFilters = Obj.assign(new Obj(), sectionVm.filters);
+				noTitleFilters.title = null;
+				const desc = new Obj();
+				desc.value = noTitleFilters;
+				desc.configurable = true;
+				desc.enumerable = true;
+				const descs = new Obj();
+				descs.filters = desc;
+				return Obj.create(sectionVm, descs);
+			};
+			const mergeVueEntries = (native, nonTitleEntries, sectionVm) => {
+				const merged = new ((getPageWin()?.Array) || Array)();
+				const seenIds = new Set();
+				if (Array.isArray(native)) for (const item of native) {
+					merged.push(item);
+					const id = extractVueMediaId(item, sectionVm);
+					if (id > 0) seenIds.add(id);
+				}
+				if (Array.isArray(nonTitleEntries)) for (const item of nonTitleEntries) {
+					const id = extractVueMediaId(item, sectionVm);
+					if (id > 0 && activeHitIds.has(id) && !seenIds.has(id)) {
+						seenIds.add(id);
+						merged.push(item);
+					}
+				}
+				return merged;
+			};
+			const vueFilterHook = (sectionVm, origFn) => {
+				const native = origFn.call(sectionVm);
+				if (fuzzyState) fuzzyState.rev;
+				if (rc.signal.aborted || !opts.isEnabled()) return native;
+				const titleFilter = sectionVm?.filters?.title;
+				if (typeof titleFilter !== "string") return native;
+				if (!isQueryableNorm(normalizeSearchText(titleFilter))) return native;
+				const rootVm = activeRootVm || sectionVm?.$parent || getVueInstance(document.querySelector(".medialist"));
+				if (hasStrongNativeMatchInVue(rootVm, titleFilter, origFn)) return native;
+				if (resolvedQuery !== titleFilter) {
+					if (currentQuery !== titleFilter) {
+						currentQuery = titleFilter;
+						debouncedEvaluate(titleFilter);
+					}
+					return native;
+				}
+				if (activeHitIds.size === 0) return native;
+				const proxyVm = createNonTitleVmProxy(sectionVm);
+				const nonTitleEntries = origFn.call(proxyVm);
+				return mergeVueEntries(native, nonTitleEntries, sectionVm);
+			};
+			const bindVueMedialist = () => {
+				const rootVm = getVueInstance(document.querySelector(".medialist"));
+				const sections = getListSections(rootVm);
+				if (!rootVm || sections.length === 0) return false;
+				activeRootVm = rootVm;
+				ensureVueState(sections[0]);
+				const sampleCtor = sections[0]?.constructor;
+				const ctorComputed = sampleCtor?.options?.computed;
+				if (!sampleCtor || !ctorComputed || typeof ctorComputed.filteredEntries !== "function") return false;
+				let entry = patchedListSectionCtors.get(sampleCtor);
+				if (!entry) {
+					const origFn = ctorComputed.filteredEntries;
+					const pageWin = getPageWin();
+					const patchedEntry = {
+						origFn,
+						activeHook: null,
+						wrappedFn: origFn
+					};
+					patchedEntry.wrappedFn = wrapForPage(function() {
+						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
+					}, pageWin);
+					ctorComputed.filteredEntries = patchedEntry.wrappedFn;
+					patchedListSectionCtors.set(sampleCtor, patchedEntry);
+					entry = patchedEntry;
+				}
+				entry.activeHook = vueFilterHook;
+				activeCtorEntry = entry;
+				let newlyBound = !vueHookInstalled;
+				for (const sec of sections) {
+					const watcher = sec?._computedWatchers?.filteredEntries;
+					if (watcher && watcher.getter !== entry.wrappedFn) {
+						watcher.getter = entry.wrappedFn;
+						watcher.dirty = true;
+					}
+					if (!patchedSections.has(sec)) {
+						patchedSections.add(sec);
+						newlyBound = true;
+					}
+				}
+				vueHookInstalled = true;
+				removeInjectedDom();
+				if (newlyBound && activeHitIds.size > 0) bumpVueRevision();
+				return true;
+			};
 			const domTemplate = {
 				wrapAttrs: [],
 				sectionNameAttrs: [],
@@ -15320,23 +15515,20 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						const m = (item.querySelector(`a[href*="/${mediaPathKind}/"]`)?.getAttribute("href") || "").match(idLinkRe);
 						if (m) record = loadedCandidatesById.get(Number(m[1]));
 					}
-					if (isTwoCharLatin) {
-						if (record) {
-							if (hasExactAcronymMatch(queryNorm, record.strings)) return true;
-						} else if (hasExactAcronymMatch(queryNorm, buildPreparedStrings([item.querySelector(".title a, .title, a")?.textContent || ""]))) return true;
-						continue;
-					}
-					if (record && scoreCandidateStrings(queryNorm, queryTokens, record.strings) >= .85) return true;
-					if (fuzzyScoreStrings(query, [item.querySelector(".title a, .title, a")?.textContent || ""]) >= .85) return true;
+					const fallbackTitle = item.querySelector(".title a, .title, a")?.textContent || "";
+					if (isStrongTitleMatch(queryNorm, queryTokens, isTwoCharLatin, query, record?.strings, fallbackTitle)) return true;
 				}
 				return false;
 			};
 			const clearMatches = () => {
-				const hadDom = activeHits.length > 0 || Boolean(document.querySelector(`[${FUZZY_MARKER_ATTR}]`));
+				const hadMatches = activeHits.length > 0 || resolvedQuery !== "" || Boolean(document.querySelector(`[${FUZZY_MARKER_ATTR}]`));
 				currentQuery = "";
+				resolvedQuery = "";
 				activeHits = [];
+				activeHitIds.clear();
 				removeInjectedDom();
-				if (hadDom) opts.debugLog?.("userList cleared fuzzy matches");
+				if (vueHookInstalled) bumpVueRevision();
+				if (hadMatches) opts.debugLog?.("userList cleared fuzzy matches");
 			};
 			const evaluateQuery = async (rawQuery) => {
 				if (rc.signal.aborted || !opts.isEnabled()) return;
@@ -15346,7 +15538,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					clearMatches();
 					return;
 				}
-				if (countVisibleNativeWithStrongMatch(rawQuery)) {
+				if (bindVueMedialist() && activeCtorEntry ? hasStrongNativeMatchInVue(activeRootVm, rawQuery, activeCtorEntry.origFn) : countVisibleNativeWithStrongMatch(rawQuery)) {
 					opts.debugLog?.("userList skipping (native list already has strong match for):", rawQuery);
 					clearMatches();
 					return;
@@ -15364,12 +15556,16 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						return Boolean(rec && hasExactAcronymMatch(norm, rec.strings));
 					} : void 0
 				});
+				resolvedQuery = rawQuery;
 				activeHits = ranked.map((r) => r.raw);
+				activeHitIds.clear();
+				for (const hit of activeHits) activeHitIds.add(hit.mediaId);
 				if (opts.debugLog) {
 					const preview = ranked.slice(0, 5).map((r) => `${formatEntryTitle(r.raw)} (text=${r.textScore.toFixed(3)}, score=${r.score.toFixed(3)})`);
 					opts.debugLog("userList fuzzy matches for", rawQuery, "->", activeHits.length, preview);
 				}
-				renderMatchesIntoSections();
+				if (bindVueMedialist()) bumpVueRevision();
+				else renderMatchesIntoSections();
 			};
 			const debouncedEvaluate = rc.debounce((val) => {
 				evaluateQuery(val);
@@ -15393,7 +15589,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const boundInputs = new WeakSet();
 			const bindInputs = () => {
 				if (mutatingOwnDom || rc.signal.aborted || !opts.isEnabled()) return;
-				captureTemplateMetadata();
+				const vueReady = bindVueMedialist();
+				if (!vueReady) captureTemplateMetadata();
 				const inputs = getSearchInputs();
 				for (const input of inputs) {
 					if (boundInputs.has(input)) continue;
@@ -15408,7 +15605,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					rc.listen(input, "search", () => handleFilterValueChange(input.value));
 					if (isQueryableNorm(normalizeSearchText(input.value))) debouncedEvaluate(input.value);
 				}
-				if (activeHits.length > 0 && !document.querySelector(`[${FUZZY_MARKER_ATTR}]`)) renderMatchesIntoSections();
+				if (!vueReady && activeHits.length > 0 && !document.querySelector(`[${FUZZY_MARKER_ATTR}]`)) renderMatchesIntoSections();
 				if (activeHits.length > 0 || currentQuery) syncFromActiveInputs();
 			};
 			rc.listen(document, "click", (ev) => {
@@ -15419,7 +15616,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					debouncedClearSync();
 				}
 			});
-			rc.listen(rc.signal, "abort", clearMatches);
+			rc.listen(rc.signal, "abort", () => {
+				clearMatches();
+				if (activeCtorEntry) activeCtorEntry.activeHook = null;
+				activeCtorEntry = null;
+				activeRootVm = null;
+				patchedSections.clear();
+				vueHookInstalled = false;
+			});
 			rc.ready(bindInputs);
 			rc.onBodyMutation(bindInputs);
 		});
