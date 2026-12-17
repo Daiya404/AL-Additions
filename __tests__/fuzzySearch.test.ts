@@ -1288,4 +1288,584 @@ describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
 
     ac.abort();
   });
+
+  it('activates on category subroutes (/animelist/* and /mangalist/*) and excludes /compare', async () => {
+    vi.useFakeTimers();
+
+    const matchedPaths: string[] = [];
+    const skippedPaths: string[] = [];
+    for (const path of [
+      '/user/MatiX221/animelist/Completed',
+      '/user/MatiX221/mangalist/My%20Custom%20List',
+      '/animelist/Planning',
+      '/mangalist/Custom',
+      '/user/MatiX221/animelist/compare',
+      '/animelist/compare/'
+    ]) {
+      history.replaceState({}, '', path);
+      let registered = false;
+      const ac = new AbortController();
+      setupUserListFuzzySearch(
+        {
+          session: { peek: () => ({ userId: 1, username: 'MatiX221' }) },
+          onRoute: (re: RegExp, handler: (rc: any) => void) => {
+            const match = location.pathname.match(re);
+            if (!match) return () => {};
+            registered = true;
+            handler({
+              match,
+              signal: ac.signal,
+              getId: (n: string) => `ala-fuzzySearch-${n}`,
+              ready: () => {},
+              onBodyMutation: () => {},
+              listen: () => () => {},
+              debounce: ((fn: any) => fn) as any,
+              api: { getMediaList: vi.fn().mockResolvedValue({ lists: [], allEntries: [] }) },
+              mount: () => ({ el: () => null, refresh: () => {}, unmount: () => {} })
+            });
+            return () => {};
+          }
+        } as any,
+        { isEnabled: () => true }
+      );
+      if (registered) matchedPaths.push(path);
+      else skippedPaths.push(path);
+      ac.abort();
+    }
+
+    expect(matchedPaths).toEqual([
+      '/user/MatiX221/animelist/Completed',
+      '/user/MatiX221/mangalist/My%20Custom%20List',
+      '/animelist/Planning',
+      '/mangalist/Custom'
+    ]);
+    expect(skippedPaths).toEqual(['/user/MatiX221/animelist/compare', '/animelist/compare/']);
+  });
+});
+
+describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
+  interface MockMediaMeta {
+    id: number;
+    title: string;
+    format: string;
+    country: string;
+    synonyms?: string[];
+  }
+
+  function createVueListHarness(options?: {
+    initialSort?: string;
+    useXray?: boolean;
+    observable?: boolean;
+  }) {
+    const ac = new AbortController();
+    const hooks: { ready?: () => void; body?: () => void } = {};
+    const mediaCatalog = new Map<number, MockMediaMeta>([
+      [154587, { id: 154587, title: "Frieren: Beyond Journey's End", format: 'TV', country: 'JP' }],
+      [184591, { id: 184591, title: "There's No Freaking Way I'll Be Your Lover! Unless...", format: 'TV', country: 'JP' }],
+      [199340, { id: 199340, title: 'Rascal Does Not Dream of a Dear Friend', format: 'MOVIE', country: 'JP' }],
+      [16498, { id: 16498, title: 'Attack on Titan', format: 'TV', country: 'JP' }]
+    ]);
+
+    const makeMediaListEntry = (mediaId: number, status: string, score: number, progress: number) => {
+      const meta = mediaCatalog.get(mediaId)!;
+      return {
+        id: mediaId * 10,
+        mediaId,
+        status,
+        score,
+        progress,
+        media: {
+          id: mediaId,
+          format: meta.format,
+          countryOfOrigin: meta.country,
+          synonyms: meta.synonyms || [],
+          title: { userPreferred: meta.title, romaji: meta.title, english: meta.title }
+        }
+      };
+    };
+
+    const completedRawEntries = [
+      makeMediaListEntry(154587, 'COMPLETED', 10, 28),
+      makeMediaListEntry(184591, 'COMPLETED', 7, 12),
+      makeMediaListEntry(16498, 'COMPLETED', 9, 25)
+    ];
+    const planningRawEntries = [
+      makeMediaListEntry(199340, 'PLANNING', 0, 1)
+    ];
+
+    const rootVm: any = {
+      entrySort: options?.initialSort ?? 'TITLE',
+      $children: [] as any[]
+    };
+    const rootCtor: any = options?.observable
+      ? { observable: <T extends object>(obj: T) => obj }
+      : {};
+
+    function nativeFilteredEntries(this: any) {
+      const titleQ = typeof this.filters?.title === 'string' ? this.filters.title.trim().toLowerCase() : '';
+      const formatQ = this.filters?.format || null;
+      const countryQ = this.filters?.country || null;
+      return (this.list.entries as any[]).filter((le) => {
+        const meta = mediaCatalog.get(Number(le.media));
+        if (!meta) return false;
+        if (formatQ && meta.format !== formatQ) return false;
+        if (countryQ && meta.country !== countryQ) return false;
+        if (titleQ && !meta.title.toLowerCase().includes(titleQ)) return false;
+        return true;
+      });
+    }
+
+    function ListSectionComponent(this: any, name: string, entries: Array<{ mediaId: number; score: number; progress: number }>) {
+      this.$options = { _componentTag: 'list-section' };
+      this.$parent = rootVm;
+      this.$root = { constructor: rootCtor };
+      this.filters = { title: '', format: null as string | null, country: null as string | null };
+      this.list = {
+        name,
+        entries: entries.map((e) => ({ media: e.mediaId, score: e.score, progress: e.progress }))
+      };
+      this.forceUpdateCount = 0;
+      this.$forceUpdate = () => {
+        this.forceUpdateCount += 1;
+      };
+      this.$store = {
+        getters: {
+          entity: (id: number) => {
+            const meta = mediaCatalog.get(id);
+            return meta ? { id: meta.id, title: { userPreferred: meta.title } } : null;
+          }
+        }
+      };
+
+      const watcher = {
+        getter: ListSectionComponent.options.computed.filteredEntries,
+        dirty: true,
+        value: [] as any[]
+      };
+      this._computedWatchers = { filteredEntries: watcher };
+
+      Object.defineProperty(this, 'filteredEntries', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          if (watcher.dirty) {
+            watcher.dirty = false;
+            watcher.value = watcher.getter.call(this);
+          }
+          return watcher.value;
+        }
+      });
+
+      Object.defineProperty(this, 'listEntries', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const list = (this.filteredEntries as any[]).slice();
+          const sortMode = rootVm.entrySort;
+          if (sortMode === 'SCORE') {
+            return list.sort((a, b) => b.score - a.score);
+          }
+          if (sortMode === 'PROGRESS') {
+            return list.sort((a, b) => b.progress - a.progress);
+          }
+          if (sortMode === 'CUSTOM_TITLE_DESC') {
+            return list.sort((a, b) =>
+              (mediaCatalog.get(b.media)?.title || '').localeCompare(mediaCatalog.get(a.media)?.title || '')
+            );
+          }
+          return list.sort((a, b) =>
+            (mediaCatalog.get(a.media)?.title || '').localeCompare(mediaCatalog.get(b.media)?.title || '')
+          );
+        }
+      });
+    }
+    ListSectionComponent.options = {
+      computed: {
+        filteredEntries: nativeFilteredEntries
+      }
+    };
+
+    const completedSection = new (ListSectionComponent as any)('Completed', [
+      { mediaId: 154587, score: 10, progress: 28 },
+      { mediaId: 184591, score: 7, progress: 12 },
+      { mediaId: 16498, score: 9, progress: 25 }
+    ]);
+    const planningSection = new (ListSectionComponent as any)('Planning', [
+      { mediaId: 199340, score: 0, progress: 1 }
+    ]);
+    rootVm.$children = [completedSection, planningSection];
+
+    const getMediaListMock = vi.fn().mockResolvedValue({
+      lists: [
+        { name: 'Completed', isCustomList: false, entries: completedRawEntries },
+        { name: 'Planning', isCustomList: false, entries: planningRawEntries }
+      ],
+      allEntries: [...completedRawEntries, ...planningRawEntries]
+    });
+
+    const mockCtx: any = {
+      session: { peek: () => ({ userId: 1, username: 'MatiX221' }) },
+      onRoute: (_re: RegExp, handler: (rc: any) => void) => {
+        const match = location.pathname.match(_re);
+        handler({
+          match,
+          signal: ac.signal,
+          getId: (n: string) => `ala-fuzzySearch-${n}`,
+          ready: (cb: () => void) => {
+            hooks.ready = cb;
+          },
+          onBodyMutation: (cb: () => void) => {
+            hooks.body = cb;
+          },
+          listen: (target: EventTarget, evt: string, fn: EventListener) => {
+            target.addEventListener(evt, fn);
+            return () => target.removeEventListener(evt, fn);
+          },
+          debounce: <T extends (...args: any[]) => void>(fn: T, ms = 90) => {
+            let t: any = null;
+            return (...args: Parameters<T>) => {
+              if (t) clearTimeout(t);
+              t = setTimeout(() => fn(...args), ms);
+            };
+          },
+          api: { getMediaList: getMediaListMock },
+          mount: () => ({ el: () => null, refresh: () => {}, unmount: () => {} })
+        });
+      }
+    };
+
+    document.body.innerHTML = `
+      <div class="medialist compact">
+        <div class="filters">
+          <input type="text" placeholder="Filter" />
+        </div>
+        <div class="lists">
+          <div class="list-wrap">
+            <h3 class="section-name">Completed</h3>
+            <div class="list-section"><div class="list-entries"></div></div>
+          </div>
+          <div class="list-wrap">
+            <h3 class="section-name">Planning</h3>
+            <div class="list-section"><div class="list-entries"></div></div>
+          </div>
+        </div>
+      </div>
+    `;
+    const medialistEl = document.querySelector<any>('.medialist')!;
+    if (options?.useXray) {
+      medialistEl.wrappedJSObject = { __vue__: rootVm };
+    } else {
+      medialistEl.__vue__ = rootVm;
+    }
+
+    return {
+      ac,
+      hooks,
+      mockCtx,
+      rootVm,
+      completedSection,
+      planningSection,
+      mediaCatalog,
+      getMediaListMock,
+      ListSectionComponent
+    };
+  }
+
+  it('re-sorts fuzzy matches natively across built-in and custom sorts without inspecting sort', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const { ac, hooks, mockCtx, rootVm, completedSection, planningSection, mediaCatalog } = createVueListHarness({
+      initialSort: 'TITLE',
+      observable: true
+    });
+
+    setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+    hooks.ready?.();
+
+    const input = document.querySelector<HTMLInputElement>('.filters input')!;
+    input.value = 'frei';
+    completedSection.filters.title = 'frei';
+    planningSection.filters.title = 'frei';
+    input.dispatchEvent(new Event('input'));
+
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // No static DOM injection when Vue <list-section> handling is active
+    expect(document.querySelectorAll('[data-ala-fuzzy]').length).toBe(0);
+
+    // Completed contains native match ("Freaking") + fuzzy match ("Frieren"), Planning contains fuzzy match ("Friend")
+    const getTitles = (sec: any) => sec.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title);
+    expect(getTitles(completedSection)).toEqual([
+      "Frieren: Beyond Journey's End",
+      "There's No Freaking Way I'll Be Your Lover! Unless..."
+    ]);
+    expect(getTitles(planningSection)).toEqual(['Rascal Does Not Dream of a Dear Friend']);
+
+    // Switch sort orders natively through Vue's listEntries without fuzzySearch knowing about sort options
+    rootVm.entrySort = 'SCORE';
+    expect(getTitles(completedSection)).toEqual([
+      "Frieren: Beyond Journey's End",
+      "There's No Freaking Way I'll Be Your Lover! Unless..."
+    ]);
+
+    rootVm.entrySort = 'CUSTOM_TITLE_DESC';
+    expect(getTitles(completedSection)).toEqual([
+      "There's No Freaking Way I'll Be Your Lover! Unless...",
+      "Frieren: Beyond Journey's End"
+    ]);
+
+    // Clearing the filter restores native behavior cleanly
+    input.value = '';
+    completedSection.filters.title = '';
+    planningSection.filters.title = '';
+    input.dispatchEvent(new Event('input'));
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+
+    expect(getTitles(completedSection)).toEqual([
+      "There's No Freaking Way I'll Be Your Lover! Unless...",
+      "Frieren: Beyond Journey's End",
+      'Attack on Titan'
+    ]);
+
+    ac.abort();
+  });
+
+  it('preserves active non-title filters (format, country) on fuzzy Vue results and suppresses on strong native match', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const { ac, hooks, mockCtx, completedSection, planningSection, mediaCatalog } = createVueListHarness();
+
+    setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+    hooks.ready?.();
+
+    const input = document.querySelector<HTMLInputElement>('.filters input')!;
+    input.value = 'frei';
+    completedSection.filters.title = 'frei';
+    completedSection.filters.format = 'MOVIE';
+    planningSection.filters.title = 'frei';
+    planningSection.filters.format = 'MOVIE';
+    input.dispatchEvent(new Event('input'));
+
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // TV entries must be excluded when format filter is MOVIE; only MOVIE entry passes
+    expect(completedSection.listEntries).toEqual([]);
+    expect(planningSection.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title)).toEqual([
+      'Rascal Does Not Dream of a Dear Friend'
+    ]);
+
+    // Strong native match in Completed ("Attack on Titan" for "attack") suppresses fuzzy augmentation
+    completedSection.filters.format = null;
+    planningSection.filters.format = null;
+    input.value = 'attack';
+    completedSection.filters.title = 'attack';
+    planningSection.filters.title = 'attack';
+    input.dispatchEvent(new Event('input'));
+
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+
+    expect(completedSection.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title)).toEqual(['Attack on Titan']);
+    expect(planningSection.listEntries).toEqual([]);
+
+    ac.abort();
+  });
+
+  it('supports Firefox wrappedJSObject/exportFunction Xray wrappers and restores native filteredEntries on abort', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const exportCalls: number[] = [];
+    (globalThis as any).exportFunction = vi.fn((fn: (...args: any[]) => any) => {
+      exportCalls.push(1);
+      return function (this: any, ...args: any[]) {
+        return fn.apply(this, args);
+      };
+    });
+
+    try {
+      const { ac, hooks, mockCtx, completedSection, ListSectionComponent, mediaCatalog } = createVueListHarness({
+        useXray: true
+      });
+
+      setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+      hooks.ready?.();
+
+      expect(exportCalls.length).toBe(1);
+
+      const input = document.querySelector<HTMLInputElement>('.filters input')!;
+      input.value = 'frei';
+      completedSection.filters.title = 'frei';
+      input.dispatchEvent(new Event('input'));
+
+      await vi.advanceTimersByTimeAsync(120);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(completedSection.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title)).toEqual([
+        "Frieren: Beyond Journey's End",
+        "There's No Freaking Way I'll Be Your Lover! Unless..."
+      ]);
+
+      // Aborting route disposes the active hook even if filteredEntries wrapper remains installed on constructor
+      ac.abort();
+      completedSection._computedWatchers.filteredEntries.dirty = true;
+      expect(completedSection.listEntries).toEqual([]);
+      completedSection.filters.title = 'frie';
+      completedSection._computedWatchers.filteredEntries.dirty = true;
+      expect(completedSection.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title)).toEqual([
+        "Frieren: Beyond Journey's End"
+      ]);
+      expect(typeof ListSectionComponent.options.computed.filteredEntries).toBe('function');
+    } finally {
+      delete (globalThis as any).exportFunction;
+    }
+  });
+
+  it('resolves normalized Vuex listEntry ID arrays via $store.getters.entity and sorts natively', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const ac = new AbortController();
+    const hooks: { ready?: () => void; body?: () => void } = {};
+    const mediaEntities = new Map<number, any>([
+      [154587, { id: 154587, title: { userPreferred: "Frieren: Beyond Journey's End" }, format: 'TV', countryOfOrigin: 'JP' }],
+      [184591, { id: 184591, title: { userPreferred: "There's No Freaking Way I'll Be Your Lover! Unless..." }, format: 'TV', countryOfOrigin: 'JP' }]
+    ]);
+    const listEntities = new Map<number, any>([
+      [901, { id: 901, media: 154587, score: 10, progress: 28 }],
+      [902, { id: 902, media: 184591, score: 7, progress: 12 }]
+    ]);
+    const rootVm: any = { entrySort: 'TITLE', $children: [] as any[] };
+
+    function NormalizedListSection(this: any, name: string, entryIds: number[]) {
+      this.$options = { _componentTag: 'list-section' };
+      this.$parent = rootVm;
+      this.$root = { constructor: {} };
+      this.filters = { title: '', format: null };
+      this.list = { name, entries: entryIds };
+      this.$forceUpdate = () => {};
+      this.$store = {
+        getters: {
+          entity: (kind: string, id: number) =>
+            kind === 'listEntry' ? listEntities.get(id) : kind === 'media' ? mediaEntities.get(id) : null
+        }
+      };
+      const watcher = {
+        getter: NormalizedListSection.options.computed.filteredEntries,
+        dirty: true,
+        value: [] as number[]
+      };
+      this._computedWatchers = { filteredEntries: watcher };
+      Object.defineProperty(this, 'filteredEntries', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          if (watcher.dirty) {
+            watcher.dirty = false;
+            watcher.value = watcher.getter.call(this);
+          }
+          return watcher.value;
+        }
+      });
+      Object.defineProperty(this, 'listEntries', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const ids = (this.filteredEntries as number[]).slice();
+          if (rootVm.entrySort === 'SCORE') {
+            return ids.sort((a, b) => (listEntities.get(b)?.score ?? 0) - (listEntities.get(a)?.score ?? 0));
+          }
+          if (rootVm.entrySort === 'CUSTOM_SCORE_ASC') {
+            return ids.sort((a, b) => (listEntities.get(a)?.score ?? 0) - (listEntities.get(b)?.score ?? 0));
+          }
+          return ids.sort((a, b) => {
+            const mA = mediaEntities.get(listEntities.get(a)?.media)?.title?.userPreferred || '';
+            const mB = mediaEntities.get(listEntities.get(b)?.media)?.title?.userPreferred || '';
+            return mA.localeCompare(mB);
+          });
+        }
+      });
+    }
+    NormalizedListSection.options = {
+      computed: {
+        filteredEntries(this: any) {
+          const q = typeof this.filters?.title === 'string' ? this.filters.title.trim().toLowerCase() : '';
+          return (this.list.entries as number[]).filter((entryId) => {
+            const le = this.$store.getters.entity('listEntry', entryId);
+            const media = this.$store.getters.entity('media', le?.media);
+            if (!media) return false;
+            if (!q) return true;
+            return String(media.title.userPreferred || '').toLowerCase().includes(q);
+          });
+        }
+      }
+    };
+
+    const completedSection = new (NormalizedListSection as any)('Completed', [901, 902]);
+    rootVm.$children = [completedSection];
+
+    const completedApi = [
+      { id: 901, mediaId: 154587, status: 'COMPLETED', score: 10, progress: 28, media: mediaEntities.get(154587) },
+      { id: 902, mediaId: 184591, status: 'COMPLETED', score: 7, progress: 12, media: mediaEntities.get(184591) }
+    ];
+    const mockCtx: any = {
+      session: { peek: () => ({ userId: 1, username: 'MatiX221' }) },
+      onRoute: (_re: RegExp, handler: (rc: any) => void) => {
+        handler({
+          match: location.pathname.match(_re),
+          signal: ac.signal,
+          getId: (n: string) => `ala-fuzzySearch-${n}`,
+          ready: (cb: () => void) => { hooks.ready = cb; },
+          onBodyMutation: (cb: () => void) => { hooks.body = cb; },
+          listen: (t: EventTarget, e: string, fn: EventListener) => {
+            t.addEventListener(e, fn);
+            return () => t.removeEventListener(e, fn);
+          },
+          debounce: <T extends (...args: any[]) => void>(fn: T, ms = 90) => {
+            let t: any = null;
+            return (...args: Parameters<T>) => {
+              if (t) clearTimeout(t);
+              t = setTimeout(() => fn(...args), ms);
+            };
+          },
+          api: {
+            getMediaList: vi.fn().mockResolvedValue({
+              lists: [{ name: 'Completed', isCustomList: false, entries: completedApi }],
+              allEntries: completedApi
+            })
+          },
+          mount: () => ({ el: () => null, refresh: () => {}, unmount: () => {} })
+        });
+      }
+    };
+
+    document.body.innerHTML = `<div class="medialist compact"><div class="filters"><input type="text" placeholder="Filter" /></div><div class="lists"></div></div>`;
+    document.querySelector<any>('.medialist')!.__vue__ = rootVm;
+
+    setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+    hooks.ready?.();
+
+    const input = document.querySelector<HTMLInputElement>('.filters input')!;
+    input.value = 'frei';
+    completedSection.filters.title = 'frei';
+    input.dispatchEvent(new Event('input'));
+
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(completedSection.listEntries).toEqual([901, 902]);
+    rootVm.entrySort = 'CUSTOM_SCORE_ASC';
+    expect(completedSection.listEntries).toEqual([902, 901]);
+
+    ac.abort();
+  });
 });

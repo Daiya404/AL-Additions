@@ -6,6 +6,15 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## 0.10.2
+
+### Fixed
+
+- **Fuzzy Search (User Lists):** replaced static DOM row injection on Vue-backed AniList user lists with native `<list-section>` `filteredEntries` augmentation (keeping the DOM fallback when Vue is unavailable). Fuzzy matches now follow any active built-in or custom sort mode, respect non-title filters (such as format and country), support normalized Vuex `listEntry` IDs and Firefox/Floorp Xray wrappers, and cleanly restore native filtering when clearing the search or leaving the page.
+- **List Category Subroutes:** kept **Fuzzy Search**, **AniList → MyAnimeList Sync**, and **Airing Progress Indicator** active when navigating to list category subroutes (`/user/{username}/animelist/{category}`, `/user/{username}/mangalist/{category}`, and ownerless `/(anime|manga)list/{category}` pages), while continuing to exclude `/compare`.
+
+---
+
 ## 0.10.1
 
 ### Fixed

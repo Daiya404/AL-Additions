@@ -4,7 +4,7 @@ AL Additions is a userscript that adds practical tools to [AniList](https://anil
 
 | Project detail | Information                                                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Version**    | 0.10.1 ([changelog](./CHANGELOG.md))                                                                                            |
+| **Version**    | 0.10.2 ([changelog](./CHANGELOG.md))                                                                                            |
 | **License**    | [GPL-3.0-or-later](./LICENSE)                                                                                                   |
 | **Author**     | [Daiya](https://github.com/Daiya404)                                                                                            |
 | **Install**    | [GitHub userscript](https://raw.githubusercontent.com/Daiya404/AL-Additions/main/al-additions.user.js)                          |
@@ -75,7 +75,7 @@ Each feature can be enabled or disabled in **AniList Settings → AL Additions �
 
 ### Feature notes
 
-**Fuzzy Search** is disabled by default. Enable it under **AniList Enhancements** and choose which search scopes to enable (**Anime & Manga Search**, **User Anime/Manga Lists**, and **Characters & Staff Search** — all start off). It builds a local IndexedDB catalog (`ala_catalog_v1`) from passive AniList traffic and background seeding of top entries, supplemented by a live word-probe query when needed. It handles typos, partial words, acronyms, CJK titles, and synonyms while respecting active Browse search filters.
+**Fuzzy Search** is disabled by default. Enable it under **AniList Enhancements** and choose which search scopes to enable (**Anime & Manga Search**, **User Anime/Manga Lists**, and **Characters & Staff Search** — all start off). It builds a local IndexedDB catalog (`ala_catalog_v1`) from passive AniList traffic and background seeding of top entries, supplemented by a live word-probe query when needed. It handles typos, partial words, acronyms, CJK titles, and synonyms while respecting active Browse search filters as well as user-list filters and sorting.
 
 **Missing Date Backfill** is disabled by default. Enable it under **AniList Enhancements**, then run **Backfill Missing Media Dates** from your userscript manager menu. You can choose between **Fast Scan** (queries batches of 10 titles missing dates) and **Full Feed Scan** (walks your account activity feed), pause/resume at any time, filter results by title, and review or apply recovered start and completion dates. Optionally, completed entries with no earlier progress logs can propose an assumed start date matching their completion date (unselected by default).
 
@@ -140,7 +140,7 @@ The panel groups features into collapsible sections. Change the settings you wan
 
 Most enhancement modules are disabled by default on a clean installation. After an update, check your settings and re-enable anything you want to use. Existing saved preferences are generally retained, while newly added settings use their configured defaults.
 
-Version 0.10.0 adds `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener` permissions (your userscript manager may prompt on update). **Fuzzy Search** and **Missing Date Backfill** start disabled by default, **Manual Mappings & Sync Audit** now has its own toggle (auto-enabled if you already have saved overrides), and **Developer Mode** debug switches have been reorganised into per-module/per-channel toggles. Version 0.10.1 fixes a Tampermonkey sandbox `Proxy.hasOwnProperty` error affecting `GM_*` API lookups.
+Version 0.10.0 adds `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener` permissions (your userscript manager may prompt on update). **Fuzzy Search** and **Missing Date Backfill** start disabled by default, **Manual Mappings & Sync Audit** now has its own toggle (auto-enabled if you already have saved overrides), and **Developer Mode** debug switches have been reorganised into per-module/per-channel toggles. Version 0.10.1 fixes a Tampermonkey sandbox `Proxy.hasOwnProperty` error affecting `GM_*` API lookups, and version 0.10.2 fixes user-list fuzzy search sorting/filtering integration and list category subroute support.
 
 ---
 
