@@ -4,7 +4,7 @@ AL Additions is a userscript that adds practical tools to [AniList](https://anil
 
 | Project detail | Information                                                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Version**    | 0.10.0 ([changelog](./CHANGELOG.md))                                                                                            |
+| **Version**    | 0.10.1 ([changelog](./CHANGELOG.md))                                                                                            |
 | **License**    | [GPL-3.0-or-later](./LICENSE)                                                                                                   |
 | **Author**     | [Daiya](https://github.com/Daiya404)                                                                                            |
 | **Install**    | [GitHub userscript](https://raw.githubusercontent.com/Daiya404/AL-Additions/main/al-additions.user.js)                          |
@@ -140,7 +140,7 @@ The panel groups features into collapsible sections. Change the settings you wan
 
 Most enhancement modules are disabled by default on a clean installation. After an update, check your settings and re-enable anything you want to use. Existing saved preferences are generally retained, while newly added settings use their configured defaults.
 
-Version 0.10.0 adds `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener` permissions (your userscript manager may prompt on update). **Fuzzy Search** and **Missing Date Backfill** start disabled by default, **Manual Mappings & Sync Audit** now has its own toggle (auto-enabled if you already have saved overrides), and **Developer Mode** debug switches have been reorganised into per-module/per-channel toggles.
+Version 0.10.0 adds `GM_addValueChangeListener`, `GM_listValues`, and `GM_removeValueChangeListener` permissions (your userscript manager may prompt on update). **Fuzzy Search** and **Missing Date Backfill** start disabled by default, **Manual Mappings & Sync Audit** now has its own toggle (auto-enabled if you already have saved overrides), and **Developer Mode** debug switches have been reorganised into per-module/per-channel toggles. Version 0.10.1 fixes a Tampermonkey sandbox `Proxy.hasOwnProperty` error affecting `GM_*` API lookups.
 
 ---
 
@@ -270,7 +270,7 @@ The project is maintained as a modular TypeScript codebase and uses Vite with `v
 For a release:
 
 1. Add release notes to [`CHANGELOG.md`](./CHANGELOG.md) and update the version references in `README.md`.
-2. Run `npm run bump <version>` (for example `patch`, `minor`, `major`, or an explicit semver like `0.10.1`) to run type-checking and tests, update `package.json`, and rebuild `al-additions.user.js` with the updated `@version`.
+2. Run `npm run bump <version>` (for example `patch`, `minor`, `major`, or an explicit semver like `0.10.2`) to run type-checking and tests, update `package.json`, and rebuild `al-additions.user.js` with the updated `@version`.
 3. Push to `main`; the userscript metadata points updates to the GitHub-hosted script.
 
 Keep the userscript metadata (`@match`, `@grant`, `@connect`, `@license`, `@homepageURL`, `@downloadURL`, and `@updateURL`) consistent when publishing.

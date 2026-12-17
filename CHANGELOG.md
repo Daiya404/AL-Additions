@@ -6,6 +6,14 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## 0.10.1
+
+### Fixed
+
+- **Tampermonkey (`GM_*` APIs):** guarded `GM_*` function lookups against a `TypeError` thrown by Tampermonkey's sandbox `Proxy.hasOwnProperty` on Chromium and Firefox, fixing **Anime Opening & Ending Songs**, userscript manager menu commands (such as **Backfill Missing Media Dates** and sync actions), and other `GM_*` calls (`GM_xmlhttpRequest`, `GM_registerMenuCommand`, `GM_download`, and storage listeners/helpers).
+
+---
+
 ## 0.10.0
 
 ### Highlights

@@ -20,7 +20,7 @@ export const CREDITS: CreditItem[] = [
   {
     name: 'MatiX221',
     url: 'https://github.com/MatiX221',
-    note: 'The API limit fix idea, modularising the script, general bug fixes, AniList Fast Load and Tier Labels integration and improvements, Compare View improvements, manual sync mappings, and the backup and restore feature.',
+    note: 'Fuzzy Search, Missing Date Backfill, the API limit fix idea, modularising the script and microkernel architecture, general bug fixes, AniList Fast Load and Tier Labels integration and improvements, Compare View improvements, manual sync mappings, and the backup and restore feature.',
     works: [['MatiX221/AL-Additions', 'https://github.com/MatiX221/AL-Additions']]
   },
   {
