@@ -34,11 +34,22 @@ function decodeGqlString(tok: string): string | null {
   return null;
 }
 
+/**
+ * Replaces GraphQL comments and string literals with spaces so regex checks never match inside them.
+ * @param q Raw GraphQL document string.
+ * @returns Sanitized string with comments and string literals blanked out.
+ */
 export function stripGqlCommentsAndStrings(q: string): string {
   if (typeof q !== 'string') return '';
   return q.replace(/"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|#[^\n\r]*/g, ' ');
 }
 
+/**
+ * Lexes the top-level GraphQL query block to collect root field names and `MediaListCollection`
+ * arguments without being fooled by comments, strings, operation names, or nested selections.
+ * @param q Raw GraphQL document string.
+ * @returns Root field set, counts, mutation/fragment/alias flags, and parsed `MediaListCollection` args.
+ */
 function scanGqlRoot(q: string): GqlRootScan {
   const fields = new Set<string>();
   const mlcArgs = new Map<string, MlcArgRef>();
@@ -171,6 +182,11 @@ function scanGqlRoot(q: string): GqlRootScan {
   return { fields, rootFieldCount, hasMutation, mlcArgsOk, mlcArgs, hasRootFragment, hasAliasedMlc };
 }
 
+/**
+ * Classifies pure taxonomy queries (`GenreCollection` and/or `MediaTagCollection`).
+ * @param parsed Parsed GraphQL request body.
+ * @returns `'genres'`, `'tags'`, `'both'`, or `null` if other root fields exist.
+ */
 export function getTaxonomyKind(parsed: any): 'genres' | 'tags' | 'both' | null {
   const { fields } = scanGqlRoot(String(parsed?.query || ''));
   const hasGenre = fields.has('GenreCollection');
@@ -181,11 +197,26 @@ export function getTaxonomyKind(parsed: any): 'genres' | 'tags' | 'both' | null 
   return null;
 }
 
+/**
+ * Checks whether a query selects only taxonomy collection root fields.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` if `getTaxonomyKind(parsed)` is non-null.
+ */
 export const isTaxonomyQuery = (parsed: any): boolean => getTaxonomyKind(parsed) !== null;
 
+/**
+ * Checks whether a query includes a root `MediaListCollection` selection.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` when `MediaListCollection` is a root field.
+ */
 export const isMediaListQuery = (parsed: any): boolean =>
   scanGqlRoot(String(parsed?.query || '')).fields.has('MediaListCollection');
 
+/**
+ * Checks that variables contain no list filters, chunking, or sort overrides beyond `type`/`userId`/`userName`.
+ * @param vars GraphQL variables object.
+ * @returns `true` when no disallowed non-null variable keys are present.
+ */
 export function isUnfilteredMediaListVars(vars: any): boolean {
   if (!vars || typeof vars !== 'object') return true;
   for (const k of Object.keys(vars)) {
@@ -195,6 +226,13 @@ export function isUnfilteredMediaListVars(vars: any): boolean {
   return true;
 }
 
+/**
+ * Validates whether a `MediaListCollection` query is canonical and unfiltered (single root,
+ * no fragments/aliases/directives, only `type`/`userId`/`userName` args, no conflicting inline literals
+ * vs variables) and normalizes its effective variables for cache key disambiguation and prefetch templating.
+ * @param parsed Parsed GraphQL request body.
+ * @returns Canonical flag, normalized variables, and whether inline literal arguments were used.
+ */
 export function resolveMediaListQuery(parsed: any): {
   canonical: boolean;
   vars: Record<string, any>;
@@ -344,6 +382,8 @@ export function resolveMediaListQuery(parsed: any): {
     }
   }
 
+  // When both userId and userName are supplied, verify they do not contradict `userMap`;
+  // if both are inline literals, require a known matching mapping before treating as canonical.
   if (canonical && effectiveVars.userId && effectiveVars.userName) {
     const mappedId = userMap.get(String(effectiveVars.userName).toLowerCase());
     if (mappedId && mappedId !== effectiveVars.userId) {
@@ -364,27 +404,62 @@ export function resolveMediaListQuery(parsed: any): {
   };
 }
 
+/**
+ * Checks whether a parsed query is a canonical, unfiltered single-root `MediaListCollection` query.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` when `resolveMediaListQuery(parsed).canonical` is `true`.
+ */
 export function isUnfilteredMediaListQuery(parsed: any): boolean {
   return resolveMediaListQuery(parsed).canonical;
 }
 
+/**
+ * Checks whether a query selects the root `Viewer` field.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` when `Viewer` is a root field.
+ */
 export const isViewerQuery = (parsed: any): boolean =>
   scanGqlRoot(String(parsed?.query || '')).fields.has('Viewer');
 
+/**
+ * Checks whether a query selects a non-volatile root `User` profile field.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` when `User` is a root field and the query is not volatile.
+ */
 export const isUserQuery = (parsed: any): boolean =>
   scanGqlRoot(String(parsed?.query || '')).fields.has('User') && !isVolatile(parsed);
 
+/**
+ * Checks whether a GraphQL document defines a `mutation` operation.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` if a `mutation` header is present.
+ */
 export const isMutation = (parsed: any): boolean =>
   scanGqlRoot(String(parsed?.query || '')).hasMutation;
 
+/**
+ * Detects live feed or notification queries that must never be served from cache.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` if the query references notifications or activities.
+ */
 export const isVolatile = (parsed: any): boolean =>
   /\b(?:notifications|activities|Activity|Notification)\s*\(/.test(
     stripGqlCommentsAndStrings(String(parsed?.query || ''))
   );
 
+/**
+ * Checks whether request headers or fetch `cache` mode disallow reading/writing cache.
+ * @param d Request descriptor with `cache` mode and `headers`.
+ * @returns `true` for `no-store`/`reload` cache modes or `cache-control: no-store`.
+ */
 export const noStore = (d: any) =>
   d.cache === 'no-store' || d.cache === 'reload' || !!d.headers.get('cache-control')?.toLowerCase().includes('no-store');
 
+/**
+ * Collapses GraphQL comments and insignificant whitespace into a canonical query string.
+ * @param q Raw GraphQL document string.
+ * @returns Normalized single-line query string, or `''` for non-strings.
+ */
 export function normalizeGqlQuery(q: string): string {
   if (typeof q !== 'string') return '';
   return q
@@ -394,6 +469,11 @@ export function normalizeGqlQuery(q: string): string {
     .trim();
 }
 
+/**
+ * Computes a dual-lane FNV-1a 64-bit-equivalent base36 digest for compact cache keys.
+ * @param input String to hash.
+ * @returns Base36 digest string.
+ */
 export function hashString(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x811c9dc5;
@@ -407,10 +487,22 @@ export function hashString(input: string): string {
   return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
 }
 
+/**
+ * Hashes a normalized GraphQL query document.
+ * @param q Raw GraphQL document string.
+ * @returns Base36 digest of the normalized query.
+ */
 export function hashGqlQuery(q: string): string {
   return hashString(normalizeGqlQuery(q));
 }
 
+/**
+ * Hashes the field selection of a `MediaListCollection` query while stripping the operation
+ * header and `MediaListCollection(...)` arguments. This lets `userName` vs `userId` variants
+ * share a cache key when they select identical fields, while isolating base vs supplemental queries.
+ * @param q Raw GraphQL document string.
+ * @returns Base36 digest of the stripped selection tokens.
+ */
 export function hashMediaListSelection(q: string): string {
   if (typeof q !== 'string' || !q) return hashString('');
   const rawTokens = q.match(GQL_TOKEN_RE);
@@ -479,6 +571,11 @@ export function hashMediaListSelection(q: string): string {
   return hashString(out.join(' '));
 }
 
+/**
+ * Serializes a JSON value with sorted object keys for deterministic variable equivalence.
+ * @param obj Value to serialize.
+ * @returns Canonical JSON string.
+ */
 export function stableStringify(obj: any): string {
   if (obj === null || typeof obj !== 'object') {
     return JSON.stringify(obj);
@@ -490,6 +587,12 @@ export function stableStringify(obj: any): string {
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}';
 }
 
+/**
+ * Strips `null`/`undefined` variables and canonicalizes known `userName` -> `userId` pairs
+ * so equivalent list queries hit the same cache entry.
+ * @param vars Raw GraphQL variables object.
+ * @returns Shallow normalized copy, or `{}` for non-objects.
+ */
 export function normalizeVariables(vars: any): any {
   if (!vars || typeof vars !== 'object') return {};
   const copy: Record<string, any> = {};
@@ -514,6 +617,11 @@ export function normalizeVariables(vars: any): any {
   return copy;
 }
 
+/**
+ * Parses a JSON GraphQL request body.
+ * @param body Raw JSON request body text.
+ * @returns Parsed object when it contains a string `query`, otherwise `null`.
+ */
 export function parseBody(body: string) {
   try {
     const parsed = JSON.parse(body);
@@ -525,6 +633,21 @@ export function parseBody(body: string) {
   }
 }
 
+/**
+ * Builds symmetric cache keys for both HTTP (`prefix = 'gql'`) and Worker RPC (`prefix = 'rpc'`).
+ * Disambiguates by query family:
+ * - `MediaListCollection`: scoped by type, resolved user, normalized extra args, and selection hash
+ *   (canonical unfiltered queries drop header/arg noise; non-canonical queries include the full query hash).
+ * - `Taxonomy`: isolated by taxonomy kind (`genres`/`tags`/`both`) and query hash.
+ * - `Viewer`: isolated by hashed `Authorization` header (`'anon'` if absent) and query hash.
+ * - Generic: `\u0001`-delimited endpoint, auth hash, normalized query, and stable variables.
+ * @param prefix Key namespace prefix (for example `'gql'` or `'rpc'`).
+ * @param endpoint GraphQL endpoint URL.
+ * @param query GraphQL query document.
+ * @param variables GraphQL variables object.
+ * @param authHeader Optional `Authorization` header value.
+ * @returns Canonical cache key string.
+ */
 export function buildQueryCacheKey(
   prefix: string,
   endpoint: string,
@@ -562,6 +685,12 @@ export function buildQueryCacheKey(
   return `${String(endpoint ?? '')}\u0001${auth ? hashString(auth) : ''}\u0001${normQuery}\u0001${normVars}`;
 }
 
+/**
+ * Checks internal `CoreHooks` blockers and the page-global `__ALFL_RPC_BLOCK__` predicate.
+ * @param query GraphQL query document.
+ * @param variables GraphQL variables object.
+ * @returns `true` if the request should be blocked.
+ */
 export function isRpcBlocked(query: any, variables: any): boolean {
   const queryStr = typeof query === 'string' ? query : query == null ? '' : String(query);
   if (coreHooks?.isRpcBlocked(queryStr, variables)) return true;

@@ -10,6 +10,7 @@ import '../src/settings/devMode';
 let registered = false;
 let standaloneProbeResult = false;
 
+// Guard module-level registration so Vitest hooks do not re-register duplicate setting keys across `beforeEach`.
 function ensureTestModulesRegistered(): void {
   if (registered) return;
   registered = true;
@@ -661,7 +662,6 @@ describe('Settings Panel Lifecycle & Normalization (B1-20)', () => {
       standaloneToggle2.dispatchEvent(new Event('change', { bubbles: true }));
       expect(saveBtn2.textContent).toBe('Save and reload');
 
-      // initSettingsPage() subscribes to Core.onNavigate, which lazily starts the 400ms observer poll interval
       const navBaselineTimers = vi.getTimerCount();
       clearTimeoutSpy.mockClear();
       saveBtn2.click();
@@ -1031,7 +1031,7 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
       const accBtn = document.querySelector<HTMLButtonElement>('[data-account-btn="panelAccTest"]')!;
       accBtn.click();
       expect(accBtn.disabled).toBe(true);
-      accBtn.click(); // re-entrant click ignored
+      accBtn.click();
 
       const modalsAfterClick = document.querySelectorAll('.ala-core-backdrop');
       expect(modalsAfterClick).toHaveLength(1);
@@ -1049,7 +1049,6 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
       expect(disconnectSpy).toHaveBeenCalledTimes(1);
       expect(nativeConfirmSpy).not.toHaveBeenCalled();
 
-      // Export with Secrets: re-entrancy guard + closePanel() auto-dismisses pending confirm
       const expSecretsBtn = document.querySelector<HTMLButtonElement>('#ala-btn-export-secrets')!;
       expSecretsBtn.click();
       expect(expSecretsBtn.disabled).toBe(true);
@@ -1058,7 +1057,6 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
       await Promise.resolve();
       expect(document.querySelectorAll('.ala-core-backdrop')).toHaveLength(0);
 
-      // JsonEditorContext ec.confirm, ec.alert, and disposal-guarded ec.toast
       showPanel();
       document.querySelector<HTMLButtonElement>('#ala-btn-edit-panelEditorCloseBtn')!.click();
       const ec = (window as any).__lastEditorCtxA;
@@ -1122,7 +1120,6 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
     const editBtn = document.querySelector<HTMLButtonElement>('#ala-btn-edit-genericAutoEnableOpt')!;
     editBtn.click();
 
-    // Empty object / empty array do not auto-enable
     capturedOnApply({});
     expect(mainToggle.checked).toBe(false);
     expect(card.classList.contains('is-off')).toBe(true);
@@ -1131,12 +1128,10 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
     expect(mainToggle.checked).toBe(false);
     expect(card.classList.contains('is-off')).toBe(true);
 
-    // Non-empty plain object auto-enables and syncs card state
     capturedOnApply({ item: 1 });
     expect(mainToggle.checked).toBe(true);
     expect(card.classList.contains('is-off')).toBe(false);
 
-    // Reset and verify non-empty array also auto-enables
     mainToggle.checked = false;
     mainToggle.dispatchEvent(new Event('change', { bubbles: true }));
     expect(card.classList.contains('is-off')).toBe(true);
@@ -1144,7 +1139,6 @@ describe('Settings Panel Batch 11 Improvements (IMP-10 & IMP-14)', () => {
     expect(mainToggle.checked).toBe(true);
     expect(card.classList.contains('is-off')).toBe(false);
 
-    // Disabled mainToggle (e.g., standalone-paused) must stay unchecked & disabled
     closePanel();
     standaloneLocked = true;
     Settings.set('autoParentEnabled', true);
@@ -1290,7 +1284,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     closePanel();
     expect(vi.getTimerCount()).toBe(0);
 
-    // Non-reload save cancels an already-armed reloadTimer (e.g., from import)
     vi.spyOn(backup, 'readFileAsBytes').mockResolvedValue(new Uint8Array([1, 2]));
     vi.spyOn(backup, 'importBackup').mockResolvedValue({ applied: 1, secretsApplied: 0 });
 
@@ -1328,17 +1321,14 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     expect(firstCtx.signal.aborted).toBe(false);
     expect(document.getElementById('ala-bug18-norm-style')).not.toBeNull();
 
-    // Non-empty raw payload that normalizes to {} must NOT auto-enable parent toggle
     firstApply({ invalidOnly: true });
     expect(JSON.parse(hiddenInput.value)).toEqual({});
     expect(mainToggle.checked).toBe(false);
 
-    // Valid normalized non-empty payload auto-enables parent toggle
     firstApply({ keep: 42, extra: 'ignored' });
     expect(JSON.parse(hiddenInput.value)).toEqual({ keep: 42 });
     expect(mainToggle.checked).toBe(true);
 
-    // Re-clicking Edit disposes first session while panel remains connected
     editBtn.click();
     const secondCtx = editorContexts[1];
     const secondApply = normalizedApplyFn!;
@@ -1347,11 +1337,9 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     expect(secondCtx.signal.aborted).toBe(false);
     expect(document.getElementById('ala-bug18-norm-style')).not.toBeNull();
 
-    // Stale firstApply is ignored even though panel.isConnected is true
     firstApply({ keep: 999 });
     expect(JSON.parse(hiddenInput.value)).toEqual({ keep: 42 });
 
-    // Second session's onApply still works
     secondApply({ keep: 7 });
     expect(JSON.parse(hiddenInput.value)).toEqual({ keep: 7 });
   });
@@ -1375,6 +1363,7 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     const fileInput = document.querySelector<HTMLInputElement>('#ala-import-file')!;
     const mockFile = new File(['{}'], 'backup.settings', { type: 'application/json' });
     Object.defineProperty(fileInput, 'files', { value: [mockFile], configurable: true });
+    // jsdom blocks direct assignment to `fileInput.value = 'C:\\fakepath\\...'`; emulate a writable value property to assert reset.
     let clearedValue = 'C:\\fakepath\\backup.settings';
     Object.defineProperty(fileInput, 'value', {
       get: () => clearedValue,
@@ -1388,7 +1377,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     expect(importBtn.disabled).toBe(true);
     expect(fileInput.disabled).toBe(true);
 
-    // Re-entrant click / change ignored while in-flight
     importBtn.click();
     fileInput.dispatchEvent(new Event('change'));
     expect(readSpy).toHaveBeenCalledTimes(1);
@@ -1408,7 +1396,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     vi.useFakeTimers();
     showPanel();
 
-    // 1. Confirm-first -> second modal workflow stays alive between dialogs
     const confirmEditBtn = document.querySelector<HTMLButtonElement>('#ala-btn-edit-bug19ConfirmFirstOpt')!;
     confirmEditBtn.click();
 
@@ -1417,7 +1404,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     expect(document.getElementById('ala-bug19-async-style')).not.toBeNull();
     expect(document.getElementById('ala-editor-bug19ConfirmFirstOpt-bug19-step1')).not.toBeNull();
 
-    // Confirm step 1 -> activeSessionModals drops to 0 briefly while async editor awaits microtask
     document.querySelector<HTMLButtonElement>('#ala-editor-bug19ConfirmFirstOpt-bug19-step1 .ala-core-confirm-ok')!.click();
     expect(asyncEc.signal.aborted).toBe(false);
     expect(editorCleanups).toHaveLength(0);
@@ -1427,13 +1413,11 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     expect(asyncEc.signal.aborted).toBe(false);
     expect(document.getElementById('ala-editor-bug19ConfirmFirstOpt-bug19-step2')).not.toBeNull();
 
-    // Closing step 2 modal disposes the session synchronously now that editor settled
     document.querySelector<HTMLButtonElement>('#ala-editor-bug19ConfirmFirstOpt-bug19-step2 .ala-core-close')!.click();
     expect(asyncEc.signal.aborted).toBe(true);
     expect(editorCleanups).toHaveLength(1);
     expect(document.getElementById('ala-bug19-async-style')).toBeNull();
 
-    // 2. Synchronous throw with 0 modals disposes session before rethrowing
     const throwEditBtn = document.querySelector<HTMLButtonElement>('#ala-btn-edit-bug19ThrowOpt')!;
     const onErr = vi.fn((e: ErrorEvent) => e.preventDefault());
     window.addEventListener('error', onErr);
@@ -1451,7 +1435,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }));
     expect(throwingEditorSpy).not.toHaveBeenCalled();
 
-    // 3. #ala-toast created during an editor session survives closePanel()
     document.querySelector<HTMLButtonElement>('#ala-btn-edit-bug18NormalizedOpt')!.click();
     const toastEc = editorContexts[2];
     toastEc.toast.success('Kept across closePanel');
@@ -1465,19 +1448,17 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
   it('coordinates ref-counted acquireScrollLock() across overlapping panel and createModal lifecycles (BUG-20)', () => {
     document.documentElement.style.overflow = 'auto';
 
-    // Direct ref-counting & idempotent release
     const rel1 = acquireScrollLock();
     expect(document.documentElement.style.overflow).toBe('hidden');
     const rel2 = acquireScrollLock();
     expect(document.documentElement.style.overflow).toBe('hidden');
     rel1();
-    rel1(); // idempotent
+    rel1();
     expect(document.documentElement.style.overflow).toBe('hidden');
     rel2();
-    rel2(); // idempotent
+    rel2();
     expect(document.documentElement.style.overflow).toBe('auto');
 
-    // Overlapping panel + modal: modal closes first -> overflow stays hidden until panel closes
     document.documentElement.style.overflow = 'scroll';
     showPanel();
     expect(document.documentElement.style.overflow).toBe('hidden');
@@ -1488,7 +1469,6 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     closePanel();
     expect(document.documentElement.style.overflow).toBe('scroll');
 
-    // Non-LIFO: panel closes first -> overflow stays hidden until modal closes
     showPanel();
     const m2 = createModal({ id: 'scroll-overlap-2', title: 'Over Panel 2' });
     try {
@@ -1499,7 +1479,7 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
     }
     expect(document.documentElement.style.overflow).toBe('scroll');
 
-    // Null documentElement safety
+    // Simulate missing `document.documentElement` to verify `acquireScrollLock()` degrades safely.
     const origDocEl = document.documentElement;
     Object.defineProperty(document, 'documentElement', { value: null, configurable: true });
     try {
@@ -1600,14 +1580,13 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
       expect(document.getElementById('ala-settings-backdrop')).not.toBeNull();
 
       cleanup();
-      cleanup(); // idempotent
+      cleanup();
 
       expect(document.getElementById('ala-settings-backdrop')).toBeNull();
       expect(document.getElementById('ala-settings-nav-section')).toBeNull();
       expect(document.getElementById('ala-settings-mobile-launcher')).toBeNull();
       expect(document.getElementById('ala-settings-style')).toBeNull();
 
-      // Core.onBodyMutation and Core.onNavigate no longer re-inject after cleanup
       document.body.appendChild(document.createElement('span'));
       history.pushState({}, '', '/settings/list');
       vi.advanceTimersByTime(200);

@@ -6,6 +6,7 @@ import type {
   CatalogStaffSchema
 } from '../../types';
 
+/** Subset of catalog media fields required for fuzzy title matching and variable filter checks. */
 export type FuzzyMediaItem = Pick<
   CatalogMediaAnimeSchema & CatalogMediaMangaSchema,
   | 'id'
@@ -25,11 +26,13 @@ export type FuzzyMediaItem = Pick<
   | 'startDate'
 >;
 
+/** Subset of catalog character/staff fields required for fuzzy name matching and ranking. */
 export type FuzzyPersonItem = Pick<
   CatalogCharacterSchema & CatalogStaffSchema,
   'id' | 'name' | 'favourites'
 >;
 
+/** Pre-normalized representation of a single searchable title or name string. */
 export interface PreparedSearchString {
   norm: string;
   tokens: string[];
@@ -39,6 +42,7 @@ export interface PreparedSearchString {
   isCjk?: boolean;
 }
 
+/** Compiled candidate record cached inside `createLazyCatalogIndex` across searches. */
 export interface SearchCandidateRecord<TRaw = any> {
   id: number;
   raw: TRaw;
@@ -46,6 +50,7 @@ export interface SearchCandidateRecord<TRaw = any> {
   weight: number;
 }
 
+/** Scored search result returned by `rankCandidates` and index providers. */
 export interface RankedHit<TRaw = any> {
   id: number;
   textScore: number;
@@ -57,6 +62,8 @@ const DELIM_RE = /['’".,:;!?/\\()[\]{}<>|~_*+×–—・…\-\s]+/g;
 const DELIM_CHAR_RE = /['’".,:;!?/\\()[\]{}<>|~_*+×–—・…\-\s]/;
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
+// Boundary DP weights: consecutive runs and boundary starts outweigh cross-word gap
+// jumps so scattered single-letter hits cannot outscore contiguous prefixes or acronyms.
 const SCORE_MATCH = 16;
 const BONUS_BOUNDARY = 8;
 const BONUS_CONSECUTIVE = 5;
@@ -64,6 +71,8 @@ const FIRST_CHAR_MULTIPLIER = 2;
 const PENALTY_GAP_JUMP = 13;
 const PENALTY_STOPWORD_JUMP = 15;
 
+// Module-level reusable DP scratch buffers eliminate per-candidate typed-array
+// allocations during synchronous catalog scans (safe only for single-threaded sync calls).
 let scratchPrevRun1 = new Int32Array(256);
 let scratchPrevRun2Plus = new Int32Array(256);
 let scratchCurrRun1 = new Int32Array(256);
@@ -98,6 +107,11 @@ function ensureDlCapacity(n: number): void {
   dlCurr = new Int32Array(cap);
 }
 
+/**
+ * Normalizes accents (NFKD), case, and title punctuation into space-separated search tokens.
+ * @param raw Arbitrary input value.
+ * @returns Normalized lowercase string, or `''` for non-strings.
+ */
 export function normalizeSearchText(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw
@@ -113,6 +127,8 @@ function tokenizeNorm(norm: string): string[] {
   return norm ? norm.split(' ').filter(Boolean) : [];
 }
 
+// Generates standard word-initial, letter-only, camelCase/digit-split, and subtitle
+// acronyms (e.g. `sg`, `fmab`, `ubw`, `rezero`) for compact acronym matching.
 function extractAcronyms(stripped: string, normTokens: readonly string[]): string[] {
   const out = new Set<string>();
 
@@ -241,6 +257,17 @@ function scoreAcronym(queryCompact: string, acronyms?: readonly string[]): numbe
   return best;
 }
 
+/**
+ * Scores a compact query against pre-computed word boundaries using a 2-state DP
+ * (`prevRun1` = length-1 match in current word, `prevRun2Plus` = run of >= 2 chars).
+ * Invariant: a length-1 match inside a multi-character word cannot jump across a gap
+ * to another word (`wordMaxValidPrev` only accepts `prevRun2Plus` or 1-char words),
+ * preventing unrelated titles from scoring via scattered single-letter coincidences.
+ * @param queryCompact Query with whitespace and delimiters removed.
+ * @param cand Pre-normalized candidate string with boundary flags.
+ * @param queryHasCjk Whether the query contains CJK characters (relaxes boundary start rules).
+ * @returns Normalized boundary match score in `[0, 1]`, or `0` when unmatched.
+ */
 function fzfBoundaryScore(queryCompact: string, cand: PreparedSearchString, queryHasCjk: boolean): number {
   const target = cand.compact;
   const m = queryCompact.length;
@@ -256,6 +283,7 @@ function fzfBoundaryScore(queryCompact: string, cand: PreparedSearchString, quer
   const isCjk = cand.isCjk ?? CJK_RE.test(target);
   const allowMidStart = queryHasCjk && isCjk;
 
+  // Fast subsequence precheck: require alignment start on a word boundary unless both are CJK.
   let qi = 0;
   for (let ti = 0; ti < n && qi < m; ti++) {
     if (qi === 0 && !allowMidStart && boundaries[ti] === 0) continue;
@@ -344,6 +372,7 @@ function fzfBoundaryScore(queryCompact: string, cand: PreparedSearchString, quer
           const jumpScore = wordMaxValidPrev[curW - 1] + SCORE_MATCH + BONUS_BOUNDARY - PENALTY_GAP_JUMP;
           if (jumpScore > bestR1) bestR1 = jumpScore;
         }
+        // Allow skipping a single short connector/stopword (<= 3 chars, e.g. "no", "of") with extra penalty.
         if (curW >= 2 && wordLens[curW - 1] <= 3 && wordMaxValidPrev[curW - 2] > 0) {
           const stopJumpScore =
             wordMaxValidPrev[curW - 2] + SCORE_MATCH + BONUS_BOUNDARY - PENALTY_STOPWORD_JUMP;
@@ -378,10 +407,19 @@ function fzfBoundaryScore(queryCompact: string, cand: PreparedSearchString, quer
   const coverage = m / n;
   const score = alignmentRatio * (0.86 + 0.14 * coverage);
 
+  // Reject weak 2-char Latin boundary alignments that do not closely cover the target.
   if (m === 2 && !queryHasCjk && score < 0.78) return 0;
   return score;
 }
 
+/**
+ * Computes optimal string alignment (restricted Damerau-Levenshtein) distance with
+ * a row-minimum early exit once `maxDist` is exceeded.
+ * @param a First string to compare.
+ * @param b Second string to compare.
+ * @param maxDist Maximum allowed edit distance before aborting (default `4`).
+ * @returns Edit distance, or `maxDist + 1` if exceeded.
+ */
 export function damerauLevenshtein(a: string, b: string, maxDist = 4): number {
   const alen = a.length;
   const blen = b.length;
@@ -498,6 +536,8 @@ function scoreTypoToken(qTok: string, cTok: string): number {
     return 0.78 * (cLen / qLen);
   }
 
+  // Guard short tokens (<= 6 chars) by requiring matching first char or lead transposition
+  // so 4-char typos like "frei" never match unrelated words like "oreimo" or "reincarnation".
   if (qLen < 4) return 0;
   if (needsLeadGuard) {
     if (q0 !== c0 && !canLeadSwap) return 0;
@@ -660,6 +700,8 @@ function typoFallbackScore(
     }
   }
 
+  // Require at least half of query tokens to match strongly (>= 0.65) and average >= 0.56
+  // so a single common word cannot carry unrelated extra words.
   const avg = tokenSum / queryTokens.length;
   const coverage = strongCount / queryTokens.length;
   if (coverage >= 0.5 && avg >= 0.56) {
@@ -685,6 +727,12 @@ function typoFallbackScore(
   return best;
 }
 
+/**
+ * Checks whether any candidate string has an exact pre-extracted acronym match.
+ * @param queryNorm Raw or normalized query string.
+ * @param candidates Pre-compiled candidate strings.
+ * @returns `true` if any candidate acronym equals the compact query.
+ */
 export function hasExactAcronymMatch(
   queryNorm: string,
   candidates: readonly PreparedSearchString[]
@@ -698,6 +746,14 @@ export function hasExactAcronymMatch(
   return false;
 }
 
+/**
+ * Computes the best normalized similarity score across prepared candidate strings
+ * using tiered exact, prefix, acronym, boundary DP, and gated typo fallback scoring (floor `0.54`).
+ * @param queryNorm Normalized space-separated query string.
+ * @param queryTokens Tokenized query words.
+ * @param candidates Pre-compiled candidate strings.
+ * @returns Best score in `[0, 1]`, or `0` if below `0.54`.
+ */
 export function scoreCandidateStrings(
   queryNorm: string,
   queryTokens: readonly string[],
@@ -761,6 +817,7 @@ export function scoreCandidateStrings(
     const fzf = fzfBoundaryScore(queryCompact, cand, queryHasCjk);
     if (fzf > bestScore) bestScore = fzf;
 
+    // Only run Damerau-Levenshtein typo fallback when stronger structural checks scored < 0.78.
     if (bestScore < 0.78 && queryCompact.length >= 4) {
       const typo = typoFallbackScore(queryTokens, queryCompact, cand);
       if (typo > bestScore) bestScore = typo;
@@ -772,6 +829,12 @@ export function scoreCandidateStrings(
   return bestScore >= 0.54 ? bestScore : 0;
 }
 
+/**
+ * Scores a raw search query against a list of raw candidate title/name strings.
+ * @param query Raw user search query.
+ * @param rawCandidates Candidate titles, names, or synonyms.
+ * @returns Best similarity score in `[0, 1]`, or `0` if below threshold.
+ */
 export function fuzzyScoreStrings(query: string, rawCandidates: readonly (string | null | undefined)[]): number {
   const queryNorm = normalizeSearchText(query);
   if (!queryNorm) return 0;
@@ -784,6 +847,11 @@ export function fuzzyScoreStrings(query: string, rawCandidates: readonly (string
   return scoreCandidateStrings(queryNorm, queryTokens, prepared);
 }
 
+/**
+ * Deduplicates and pre-compiles raw title/name strings into `PreparedSearchString` entries.
+ * @param values Raw title, name, or synonym strings (nullish entries ignored).
+ * @returns Deduplicated array of compiled search strings.
+ */
 export function buildPreparedStrings(values: readonly (string | null | undefined)[]): SearchCandidateRecord['strings'] {
   const seen = new Set<string>();
   const out: SearchCandidateRecord['strings'] = [];
@@ -796,6 +864,11 @@ export function buildPreparedStrings(values: readonly (string | null | undefined
   return out;
 }
 
+/**
+ * Extracts all non-empty title variants and synonyms from a media item.
+ * @param item Media record containing optional `title` and `synonyms`.
+ * @returns Array of non-empty searchable strings.
+ */
 export function extractMediaSearchStrings(item: {
   title?: {
     userPreferred?: string | null;
@@ -818,6 +891,11 @@ export function extractMediaSearchStrings(item: {
   return out;
 }
 
+/**
+ * Extracts all non-empty name variants and alternatives from a character or staff item.
+ * @param item Character or staff record containing optional `name`.
+ * @returns Array of non-empty searchable strings.
+ */
 export function extractPersonSearchStrings(item: {
   name?: {
     userPreferred?: string | null;
@@ -870,6 +948,13 @@ function rowStartDateInt(row: FuzzyMediaItem): number | null {
   return null;
 }
 
+/**
+ * Evaluates AniList GraphQL media filter variables against a local catalog row.
+ * Missing fields on partially seeded rows are treated permissively so records are not dropped prematurely.
+ * @param row Local catalog media record.
+ * @param vars GraphQL query variables containing optional AniList media filters.
+ * @returns `true` if `row` satisfies all enforceable filters.
+ */
 export function matchesMediaFilters(
   row: FuzzyMediaItem,
   vars: Record<string, any> | undefined
@@ -982,6 +1067,7 @@ export function matchesMediaFilters(
   return true;
 }
 
+/** Options controlling candidate filtering, score dropoff bands, and tail noise caps. */
 export interface RankCandidatesOptions<TRaw = any> {
   limit?: number;
   filter?: (raw: TRaw) => boolean;
@@ -991,6 +1077,14 @@ export interface RankCandidatesOptions<TRaw = any> {
   weakHitLimit?: number | ((queryNormLen: number) => number);
 }
 
+/**
+ * Ranks pre-compiled candidates for `query`, applying score thresholds, weight capping,
+ * `topTextScore - maxDrop` band filtering, and weak-tail noise caps.
+ * @param query Raw search query.
+ * @param candidates Pre-compiled candidate records to score.
+ * @param opts Optional filtering, dropoff band, and limit settings.
+ * @returns Ranked hits sorted by descending score then ascending ID.
+ */
 export function rankCandidates<TRaw>(
   query: string,
   candidates: readonly SearchCandidateRecord<TRaw>[],
@@ -1000,6 +1094,8 @@ export function rankCandidates<TRaw>(
   if (!queryNorm) return [];
   const queryTokens = tokenizeNorm(queryNorm);
   const minScore = opts?.minScore ?? 0.54;
+  // Cap tie-breaker weight at 0.02 when band/noise controls are enabled so high popularity
+  // cannot promote weak text matches ahead of stronger textual hits.
   const capWeight = opts?.maxDrop !== undefined || opts?.weakHitLimit !== undefined;
   let hits: RankedHit<TRaw>[] = [];
 
@@ -1019,6 +1115,8 @@ export function rankCandidates<TRaw>(
   if (hits.length === 0) return [];
   hits.sort((a, b) => b.score - a.score || a.id - b.id);
 
+  // Measure dropoff from `topTextScore` (independent of popularity weight) so band
+  // pruning cannot be skewed by a popular outlier.
   let topTextScore = 0;
   for (const h of hits) {
     if (h.textScore > topTextScore) topTextScore = h.textScore;
@@ -1048,6 +1146,13 @@ export function rankCandidates<TRaw>(
   return opts?.limit ? hits.slice(0, opts.limit) : hits;
 }
 
+/**
+ * Wraps a `CatalogHandle` with lazy compilation and object-identity memoization (`prev.row === row`)
+ * so incremental catalog updates only re-prepare modified rows.
+ * @param handle Underlying catalog storage handle.
+ * @param toCandidate Mapper that compiles a raw row into a `SearchCandidateRecord`.
+ * @returns Object exposing memoized `getEntries` and `search` methods.
+ */
 export function createLazyCatalogIndex<TRaw extends { id: number }>(
   handle: CatalogHandle<TRaw>,
   toCandidate: (row: TRaw) => SearchCandidateRecord<TRaw>

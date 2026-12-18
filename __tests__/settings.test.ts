@@ -24,6 +24,7 @@ import { showPanel, closePanel, initSettingsPage } from '../src/settings/panel';
 import { createModuleHost } from '../src/core/registry';
 import type { SettingRow } from '../src/types';
 
+// Snapshot keys registered by all production modules before tests append temporary setting rows.
 const INITIAL_REGISTERED_KEYS = Object.keys(ROWS).sort();
 
 describe('Settings: Type Normalizers (TYPES)', () => {
@@ -768,6 +769,7 @@ describe('Settings: BUG-34 / BUG-35 / BUG-36 Regression Guards', () => {
       help: 'Help'
     });
 
+    // Simulate both a `SecurityError` on `localStorage` and a corrupt/failing read on a single row.
     const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('Access denied', 'SecurityError');
     });

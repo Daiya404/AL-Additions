@@ -9,6 +9,7 @@ describe('DOM Utilities (src/utils/dom.ts)', () => {
     try {
       expect(findExactText('Profile')).toBeNull();
     } finally {
+      // Delete the own-property override to restore Document.prototype's getter, then reattach origBody if needed.
       delete (document as any).body;
       if (!document.body && origBody) document.documentElement.appendChild(origBody);
     }
@@ -116,6 +117,7 @@ describe('downloadFile (src/utils/helpers.ts)', () => {
 
       dlSpy.mockImplementationOnce(() => Object.assign(Promise.reject(new Error('denied')), { abort: vi.fn() }) as any);
       downloadFile('https://example.com/p1.png', 'p1.png', { onComplete: (m) => outcomes.push(m) });
+      // Flush two microtask ticks for GM_download promise rejection + handle.then() continuation.
       await Promise.resolve();
       await Promise.resolve();
       expect(outcomes).toEqual(['tab']);
@@ -137,6 +139,7 @@ describe('downloadFile (src/utils/helpers.ts)', () => {
   it('resolveGm survives Proxy.hasOwnProperty throwing TypeError (Tampermonkey sandbox)', () => {
     const fallbackXhr = vi.fn();
     const origHasOwn = Object.prototype.hasOwnProperty;
+    // Simulate Tampermonkey's sandbox Proxy rejecting own-property descriptor checks on GM_* globals.
     const spy = vi.spyOn(Object.prototype, 'hasOwnProperty').mockImplementation(function (this: any, prop: PropertyKey) {
       if ((this === globalThis || this === window) && prop === 'GM_xmlhttpRequest') {
         throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute');

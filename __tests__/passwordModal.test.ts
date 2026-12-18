@@ -309,6 +309,7 @@ describe('Password Modal Component', () => {
       input.value = 'ValidSecret';
       confirmInput.value = 'ValidSecret';
 
+      // Advance only 25ms so the 50ms deferred `input.focus()` has not fired yet and focus remains on `extBtn`.
       vi.advanceTimersByTime(25);
       expect(document.activeElement).toBe(extBtn);
 
@@ -425,6 +426,7 @@ describe('Password Modal Component', () => {
   });
 
   it('returns null without mounting styles when document.body is null', async () => {
+    // Simulate `@run-at document-start` before `document.body` exists.
     const origBody = document.body;
     Object.defineProperty(document, 'body', { value: null, configurable: true });
     try {
@@ -488,7 +490,6 @@ describe('Password Modal Component', () => {
         expect(css).toContain(selector);
       }
 
-      // Let the initial document.body.appendChild settle before observing internal mutations
       await Promise.resolve();
       unsubMut = Core.onBodyMutation(mutSpy);
 
@@ -506,7 +507,6 @@ describe('Password Modal Component', () => {
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(60);
 
-      // After cleanup(), #ala-pwd-backdrop is no longer registered as ownUi
       mutSpy.mockClear();
       const stray = document.createElement('div');
       stray.id = 'ala-pwd-backdrop';
@@ -568,7 +568,6 @@ describe('Password Modal Component', () => {
       closePasswordModal();
     }
 
-    // Reverse stacking order: createModal opened on top of promptPasswordModal
     const pwdUnder = promptPasswordModal({ title: 'Lower Password Modal' });
     const over = createModal({ id: 'over-pwd-modal', title: 'Top Core Modal' });
     try {

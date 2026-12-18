@@ -1,3 +1,4 @@
+/** Denormalized GraphQL payload alongside metadata needed to re-normalize patched results back into AniList Worker RPC format. */
 export interface ExtractedRpcData {
   gqlData: any;
   isNormalized: boolean;
@@ -9,6 +10,13 @@ export interface ExtractedRpcData {
 
 const OP_SEARCH_CHECK_RE = /\bsearch\s*:/i;
 
+/**
+ * Checks whether an RPC query looks like a free-text search eligible for search interceptors.
+ * Excludes direct ID lookups (`id` / `id_in`) even when a `search` variable is present.
+ * @param query GraphQL query text.
+ * @param variables Optional GraphQL variables object.
+ * @returns `true` when the request is a search candidate.
+ */
 export function isSearchCandidateRpc(query: string, variables: Record<string, any> | undefined): boolean {
   if (variables && typeof variables.search === 'string' && variables.search.trim().length >= 2) {
     if (variables.id_in !== undefined || variables.id !== undefined) return false;
@@ -17,6 +25,7 @@ export function isSearchCandidateRpc(query: string, variables: Record<string, an
   return OP_SEARCH_CHECK_RE.test(query);
 }
 
+// Skip GraphQL string literals ("..." and block """...""") so delimiters inside strings do not skew brace balancing.
 function skipGqlQuoted(source: string, i: number): number {
   if (source[i + 1] === '"' && source[i + 2] === '"') {
     const end = source.indexOf('"""', i + 3);
@@ -64,6 +73,8 @@ const PAGE_CHILD_BUCKET_MAP: Record<string, { entityBucket: string; listKey: str
   media: { entityBucket: 'media', listKey: 'media' }
 };
 
+// Walk only direct children of `Page { ... }` (skipping nested selection sets) so e.g. `media { characters { ... } }`
+// still resolves as a `media` page rather than `characters`.
 function detectPageListShape(query: string): { entityBucket: string; listKey: string } {
   const pageRe = /\bPage\b/g;
   let match: RegExpExecArray | null;
@@ -94,6 +105,7 @@ function detectPageListShape(query: string): { entityBucket: string; listKey: st
       while (i < closeEnd - 1 && /[A-Za-z0-9_]/.test(query[i])) i++;
       let fieldName = query.slice(idStart, i);
       while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
+      // Resolve aliased fields (`results: characters`) to the underlying schema field name.
       if (query[i] === ':') {
         i++;
         while (i < closeEnd - 1 && /[\s,]/.test(query[i])) i++;
@@ -135,6 +147,13 @@ const QUICK_SEARCH_ROOT_BUCKET: Record<string, string> = {
   users: 'user'
 };
 
+/**
+ * Extracts standard GraphQL `data` from an AniList Worker RPC response,
+ * handling `{ data }`, Normalizr-normalized `{ result, entities }`, and unwrapped root objects.
+ * @param result Raw Worker RPC result payload.
+ * @param query GraphQL query text used to infer the `Page` list field shape when normalized.
+ * @returns Denormalized `gqlData` alongside metadata needed for re-normalization.
+ */
 export function extractRpcPayloadData(result: any, query: string): ExtractedRpcData {
   if (!result || typeof result !== 'object') {
     return { gqlData: undefined, isNormalized: false };
@@ -179,6 +198,7 @@ export function extractRpcPayloadData(result: any, query: string): ExtractedRpcD
           };
         }
 
+        // Quick-search queries alias multiple Page roots (anime, manga, characters, etc.) under one page entry.
         const qsData: Record<string, any> = {};
         let hasQuickSearchRoot = false;
         for (const [rootKey, bucketName] of Object.entries(QUICK_SEARCH_ROOT_BUCKET)) {
@@ -243,6 +263,7 @@ export function extractRpcPayloadData(result: any, query: string): ExtractedRpcD
   return { gqlData: undefined, isNormalized: false };
 }
 
+// Re-normalize nested studio nodes and mediaListEntry objects so Vuex/Normalizr entity lookups stay consistent.
 function normalizePatchedItem(item: any, entityBucket: string, entitiesOut: Record<string, any>): any {
   if (!item || typeof item !== 'object') return item;
   if (entityBucket !== 'media') return item;
@@ -273,6 +294,14 @@ function normalizePatchedItem(item: any, entityBucket: string, entitiesOut: Reco
   return copy || item;
 }
 
+/**
+ * Re-applies modified GraphQL data onto an AniList RPC result without mutating the original
+ * object, preserving normalized `entities` and `{ id, schema }` vs numeric ID references.
+ * @param origResult Original Worker RPC result payload.
+ * @param patchedData Modified GraphQL `data` payload returned by interceptors.
+ * @param meta Metadata previously returned by `extractRpcPayloadData`.
+ * @returns Cloned RPC result containing the patched data, or `origResult` if inapplicable.
+ */
 export function patchRpcResultWithGqlData(
   origResult: any,
   patchedData: any,
@@ -301,6 +330,7 @@ export function patchRpcResultWithGqlData(
       if (!patchedRoot || typeof patchedRoot !== 'object' || !Array.isArray(patchedRoot.results)) continue;
 
       const firstRef = Array.isArray(origRoot?.results) ? origRoot.results[0] : undefined;
+      // Preserve AniList's polymorphic `{ id, schema }` reference wrapper when the original page used one.
       const useSchemaRef = Boolean(firstRef && typeof firstRef === 'object' && 'id' in firstRef && 'schema' in firstRef);
       const nextBucket = { ...(nextEntities[bucketName] || {}) };
       const nextIds: any[] = [];

@@ -572,6 +572,7 @@ describe('AniSongs: Episode Sorting, Formatting & Multi-Version Theme Cards', ()
   });
 
   it('limits song groups to 5 items initially with independent Show all / Show less toggles and scroll follow', () => {
+    // Fake timers drive requestAnimationFrame ticks and COLLAPSE_FALLBACK_MS while scroll/layout getters simulate shrink.
     vi.useFakeTimers();
     const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
@@ -1073,12 +1074,11 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
         }
       });
 
-      // 1. Delete preset uses async confirm and prevents re-entrant clicks while pending
       const delBtns = modalBackdrop.querySelectorAll<HTMLButtonElement>('.ala-as-btn-del-preset');
       expect(delBtns).toHaveLength(2);
       delBtns[1].click();
       expect(delBtns[1].disabled).toBe(true);
-      delBtns[0].click(); // ignored while pending
+      delBtns[0].click();
       expect(confirmMock).toHaveBeenCalledTimes(1);
 
       resolveConfirm(true);
@@ -1086,7 +1086,6 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
       await Promise.resolve();
       expect(modalBackdrop.querySelectorAll('.ala-as-btn-del-preset')).toHaveLength(1);
 
-      // 2. Deleting the last remaining preset uses async alert with button guard
       const lastDelBtn = modalBackdrop.querySelector<HTMLButtonElement>('.ala-as-btn-del-preset')!;
       lastDelBtn.click();
       expect(lastDelBtn.disabled).toBe(true);
@@ -1097,7 +1096,6 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
       await Promise.resolve();
       expect(lastDelBtn.disabled).toBe(false);
 
-      // 3. Copy JSON uses toast.success without window.alert
       const copyBtn = modalBackdrop.querySelector<HTMLButtonElement>('#ala-as-btn-copy-json')!;
       copyBtn.click();
       await Promise.resolve();
@@ -1105,7 +1103,6 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
       expect(writeTextMock).toHaveBeenCalledTimes(1);
       expect(toastMock.success).toHaveBeenCalledWith('Copied configuration to clipboard!');
 
-      // 4. Reset defaults uses async confirm and guards against re-entrant clicks
       const resetBtn = modalBackdrop.querySelector<HTMLButtonElement>('#ala-as-btn-reset-defaults')!;
       resetBtn.click();
       expect(resetBtn.disabled).toBe(true);
@@ -1130,6 +1127,7 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
   });
 
   it('BUG-62: stops followElementWhileCollapsing rAF loop via onCleanup and when detached from DOM', () => {
+    // Fake timers drive requestAnimationFrame ticks and COLLAPSE_FALLBACK_MS while scroll/layout getters simulate shrink.
     vi.useFakeTimers();
     const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(() => {});
@@ -1227,6 +1225,7 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
   });
 
   it('BUG-63: does not cache failed or aborted AnimeThemes fetches and re-fetches expired cache entries in-session', async () => {
+    // Reset module graph and pin system time so persistent cache TTL and backoff windows are isolated and deterministic.
     vi.resetModules();
     vi.useFakeTimers();
     const baseTime = new Date('2026-01-01T00:00:00Z').getTime();
@@ -1315,6 +1314,7 @@ describe('AniSongs: Cycle 1 Bug Fixes (BUG-61..BUG-64)', () => {
       document.body.innerHTML = '<div class="overview"></div>';
       history.replaceState({}, '', '/anime/4242');
 
+      // Drain chained microtasks across loadThemes, waitForSelector, and rc.mount before advancing timers.
       const flushMicrotasks = async () => {
         for (let i = 0; i < 12; i++) await Promise.resolve();
       };
@@ -1523,7 +1523,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
     Object.defineProperty(document.documentElement, 'scrollHeight', { configurable: true, get: () => docHeight });
 
     try {
-      // Part 1: createSongGroup registers at most one cleanup closure across repeated collapse toggles
       const songs: SongEntry[] = Array.from({ length: 7 }, (_, i) => ({
         sequence: i + 1,
         name: `${i + 1}. "OP ${i + 1}"`,
@@ -1548,8 +1547,8 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       toggle.getBoundingClientRect = () => ({ top: btnDocTop - scrollY } as DOMRect);
 
       for (let i = 0; i < 4; i++) {
-        toggle.click(); // expand
-        toggle.click(); // collapse
+        toggle.click();
+        toggle.click();
       }
       expect(cleanups).toHaveLength(1);
 
@@ -1557,7 +1556,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       expect(cancelRafSpy).toHaveBeenCalled();
       group.remove();
 
-      // Part 2: leaving /anime/:id removes #ala-aniSongs-root even if .overview persists
       const [settings, registry, anilist] = await Promise.all([
         import('../src/settings/settings'),
         import('../src/core/registry'),
@@ -1609,6 +1607,7 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       document.body.innerHTML = '<div class="overview"></div>';
       history.replaceState({}, '', '/anime/7777');
 
+      // Drain chained microtasks across loadThemes, waitForSelector, and rc.mount before advancing timers.
       const flushMicrotasks = async () => {
         for (let i = 0; i < 12; i++) await Promise.resolve();
       };
@@ -1620,7 +1619,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       expect(document.getElementById('ala-aniSongs-root')).not.toBeNull();
       expect(document.body.textContent).toContain('Exit Theme');
 
-      // Navigate away while .overview stays in DOM
       history.pushState({}, '', '/home');
       await flushMicrotasks();
 
@@ -1732,6 +1730,7 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       document.body.innerHTML = '<div class="overview"></div>';
       history.replaceState({}, '', '/anime/8888');
 
+      // Drain chained microtasks across loadThemes, waitForSelector, and rc.mount before advancing timers.
       const flushMicrotasks = async () => {
         for (let i = 0; i < 12; i++) await Promise.resolve();
       };
@@ -1744,12 +1743,10 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       expect(capturedQuery).toContain('Media(id: $id, type: $type)');
       expect(capturedVars).toEqual({ id: 8888, type: 'ANIME' });
 
-      // Renders fallback data for current visit, but does NOT persist to persistent cache
       expect(document.body.textContent).toContain('Test OP');
       const cacheKey = 'ala_mod_aniSongs_daiya_anisongs_cache_v8';
       expect(globalThis.GM_getValue(cacheKey)).toBeUndefined();
 
-      // Subsequent visit after AniList recovers re-queries and persists for 7 days
       alMode = 'ok';
       history.pushState({}, '', '/home');
       await flushMicrotasks();
@@ -1762,7 +1759,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       const cached = typeof rawCached === 'string' ? JSON.parse(rawCached) : rawCached;
       expect(cached['8888']?.data?.OP?.[0]?.animeEn).toBe('Resolved Anime EN');
 
-      // Route exit aborts in-flight requests cleanly without persisting
       alMode = 'hang';
       atMode = 'hang';
       history.pushState({}, '', '/anime/8889');
@@ -1918,7 +1914,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       const resetDefaultsBtn = modalBackdrop.querySelector('#ala-as-btn-reset-defaults') as HTMLButtonElement;
       const doneBtn = modalBackdrop.querySelector('#ala-as-btn-done') as HTMLButtonElement;
 
-      // 1. Edit a preset, then Apply JSON -> form must reset (no stale editingPresetId)
       const editBtn1 = modalBackdrop.querySelector<HTMLButtonElement>('.ala-as-btn-edit-preset[data-id="custom_a"]')!;
       editBtn1.click();
       expect(formHeading.textContent).toContain('Edit Preset:');
@@ -1938,7 +1933,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       expect(cancelPresetBtn.style.display).toBe('none');
       expect(nameInput.value).toBe('');
 
-      // 2. Add two presets that collide on random ID -> disambiguated uniquely
       nameInput.value = 'Dup';
       urlInput.value = 'https://example.com/one/{title}';
       iconInput.value = 'https://example.com/one.png';
@@ -1958,7 +1952,6 @@ describe('AniSongs: Cycle 2 Bug Fixes (BUG-36..BUG-39)', () => {
       expect(new Set(itemsAfterAdd).size).toBe(3);
       expect(itemsAfterAdd).toEqual(['dup_500', 'dup_500_1', 'dup_500_2']);
 
-      // 3. Edit a preset, then Reset Defaults -> form must reset and subsequent Add Preset works
       const editBtn2 = modalBackdrop.querySelector<HTMLButtonElement>('.ala-as-btn-edit-preset[data-id="dup_500_1"]')!;
       editBtn2.click();
       expect(savePresetBtn.textContent).toBe('Update Preset');

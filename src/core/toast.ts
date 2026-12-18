@@ -3,7 +3,9 @@ import { safe } from '../utils/helpers';
 
 export interface ToastOptions {
   type?: 'info' | 'success' | 'error';
+  /** Auto-hide delay in milliseconds; values <= 0 keep the toast visible. */
   durationMs?: number;
+  /** Closes the current tab after 1800ms (used by OAuth redirect landing pages). */
   closeTab?: boolean;
 }
 
@@ -11,6 +13,11 @@ const TOAST_ID = 'ala-toast';
 let hideTimer: ReturnType<typeof setTimeout> | 0 = 0;
 let ownUiRegistered = false;
 
+/**
+ * Displays a shared top-center status toast, deferring until `document.body` is ready.
+ * @param msg Message text to display.
+ * @param opts Toast variant, auto-hide delay, and optional tab-close behavior.
+ */
 export function showToast(msg: string, opts: ToastOptions = {}): void {
   const { type = 'info', durationMs = 6000, closeTab = false } = opts;
   Core.ready(() => {
@@ -42,8 +49,18 @@ export function showToast(msg: string, opts: ToastOptions = {}): void {
   });
 }
 
+/**
+ * Convenience wrapper for `showToast` with `type: 'success'`.
+ * @param msg Message text to display.
+ * @param opts Toast timing and tab-close options.
+ */
 export const toastSuccess = (msg: string, opts: Omit<ToastOptions, 'type'> = {}): void =>
   showToast(msg, { ...opts, type: 'success' });
 
+/**
+ * Convenience wrapper for `showToast` with `type: 'error'`.
+ * @param msg Message text to display.
+ * @param opts Toast timing and tab-close options.
+ */
 export const toastError = (msg: string, opts: Omit<ToastOptions, 'type'> = {}): void =>
   showToast(msg, { ...opts, type: 'error' });

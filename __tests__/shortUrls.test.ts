@@ -45,7 +45,6 @@ describe('shortUrls module (BUG-78)', () => {
     expect(document.getElementById('slugged-abs')?.getAttribute('href')).toBe('https://anilist.co/staff/7/');
     expect(sluggedSetSpy).toHaveBeenCalledTimes(1);
 
-    // Unchanged sub-pages and already-shortened links must not incur setAttribute writes
     expect(subpage.getAttribute('href')).toBe('/anime/123/cowboy-bebop/characters');
     expect(subpageAbs.getAttribute('href')).toBe('https://anilist.co/anime/123/cowboy-bebop/reviews');
     expect(short.getAttribute('href')).toBe('/anime/123/');
@@ -53,7 +52,6 @@ describe('shortUrls module (BUG-78)', () => {
     expect(subpageAbsSetSpy).not.toHaveBeenCalled();
     expect(shortSetSpy).not.toHaveBeenCalled();
 
-    // Subsequent MutationObserver batch with newly added sub-page and slugged links
     const addedSubpage = document.createElement('a');
     addedSubpage.setAttribute('href', '/anime/123/slug/characters');
     const addedSubpageSpy = vi.spyOn(addedSubpage, 'setAttribute');
@@ -66,6 +64,7 @@ describe('shortUrls module (BUG-78)', () => {
     document.body.appendChild(addedSlugged);
 
     await Promise.resolve();
+    // Advance past Core.onBodyMutation's 50ms debounce.
     vi.advanceTimersByTime(60);
 
     expect(addedSubpage.getAttribute('href')).toBe('/anime/123/slug/characters');
@@ -85,12 +84,10 @@ describe('shortUrls module (BUG-78)', () => {
       expect(location.pathname + location.search + location.hash).toBe('/anime/16498/?tab=overview#cast');
       expect(navSpy).not.toHaveBeenCalled();
 
-      // Navigating to a sub-page keeps the full path
       history.pushState({}, '', '/anime/16498/attack-on-titan/characters');
       expect(navSpy).toHaveBeenCalledTimes(1);
       expect(location.pathname).toBe('/anime/16498/attack-on-titan/characters');
 
-      // Navigating to a slugged staff page strips it silently without re-firing onNavigate
       navSpy.mockClear();
       history.pushState({}, '', '/staff/105749/hiroshi-kamiya');
       expect(location.pathname).toBe('/staff/105749/');
@@ -112,6 +109,7 @@ describe('shortUrls module (BUG-78)', () => {
     link.setAttribute('href', '/anime/1/cowboy-bebop');
     document.body.appendChild(link);
     await Promise.resolve();
+    // Advance past Core.onBodyMutation's 50ms debounce.
     vi.advanceTimersByTime(60);
 
     expect(link.getAttribute('href')).toBe('/anime/1/cowboy-bebop');

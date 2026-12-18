@@ -309,6 +309,7 @@ describe('compareView: ctx.session integration & ctx.log usage', () => {
       expect(stateMissing.loadFailed).toBe(true);
       expect(debugLog).toHaveBeenCalledWith('Missing viewer or other user for getMediaList, keeping fallback');
 
+      // Populate AniList's SSR auth payload so session.peek({ reconcile: true }) resolves viewer 100 locally.
       (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
       const boom = new Error('network boom');
       const getMediaList = vi.fn().mockRejectedValue(boom);
@@ -450,12 +451,10 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
       expect(state.activeSortCol).toBe('otherScore');
       expect(state.activeSortDir).toBe('desc');
 
-      // Single click on active column must toggle desc -> asc once (not desc -> asc -> desc)
       otherScoreHeader.click();
       expect(state.activeSortCol).toBe('otherScore');
       expect(state.activeSortDir).toBe('asc');
 
-      // Single click on title must set asc, then next click sets desc
       titleHeader.click();
       expect(state.activeSortCol).toBe('title');
       expect(state.activeSortDir).toBe('asc');
@@ -492,7 +491,6 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
         }
       );
 
-      // Immediately after setupCompareView, .scroller must still exist before async load finishes
       expect(document.body.contains(scroller)).toBe(true);
 
       await loadPromise;
@@ -503,7 +501,6 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
       cleanupCompareView(stateFail);
       document.body.innerHTML = '';
 
-      // Now verify success path mounts #ala-compare-table and removes native .scroller
       const stateOk = createCompareState();
       const okDom = buildNativeCompareDom();
       const okRc = makeUiRc({
@@ -549,7 +546,6 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
       expect(otherStatusHeader.querySelector('img')).toBeNull();
       expect(otherStatusHeader.querySelector('.ala-header-label')?.textContent).toBe(xssText);
 
-      // applySort resets state.isMutatingDOM in finally when DOM mutation throws
       const entries = Array.from(compareRoot.querySelectorAll<HTMLElement>('.entry:not(.header)'));
       const appendSpy = vi.spyOn(compareRoot, 'appendChild').mockImplementationOnce(() => {
         throw new Error('DOM append failure');
@@ -558,11 +554,11 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
       expect(state.isMutatingDOM).toBe(false);
       appendSpy.mockRestore();
 
-      // mountCompareTable inside loadAllEntriesViaMediaList resets state.isMutatingDOM in finally on DOM error
       cleanupCompareView(state);
       document.body.innerHTML = '';
 
       history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+      // Populate AniList's SSR auth payload so session.peek({ reconcile: true }) resolves viewer 100 locally.
       (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
       const dom2 = buildNativeCompareDom();
       const state2 = createCompareState();
@@ -576,6 +572,7 @@ describe('compareView: BUG-66..BUG-68 regressions', () => {
         })
       });
 
+      // Force mountCompareTable's batch fragment append to throw so we can assert finally resets isMutatingDOM.
       const origAppendChild = HTMLElement.prototype.appendChild;
       const protoSpy = vi.spyOn(HTMLElement.prototype, 'appendChild').mockImplementation(function (this: HTMLElement, child: any) {
         if (this.id === 'ala-compare-table' && child instanceof DocumentFragment) {
@@ -727,9 +724,9 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
     });
 
     try {
+      // Populate AniList's SSR auth payload so session.peek({ reconcile: true }) resolves viewer 100 locally.
       (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
 
-      // Start User A route
       history.replaceState({}, '', '/user/UserA/animelist/compare');
       const domA = buildDom();
       let loadAPromise: Promise<void> | undefined;
@@ -751,7 +748,6 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
         expect.objectContaining({ signal: routeA.ac.signal })
       );
 
-      // Transition User A -> User B while User A's load is still pending
       routeA.teardown();
       cleanupCompareView(state);
       expect(routeA.ac.signal.aborted).toBe(true);
@@ -772,20 +768,18 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
       const flightBAbortState = state.loadAbortState;
       expect(flightBAbortState).not.toBeNull();
 
-      // Reject User A's pending calls (one AbortError, one stale late failure) while User B is active
+      // Resolve User A's aborted/stale promises after User B's flight has already started.
       const abortErr = new DOMException('Request aborted', 'AbortError');
       userAMyList.reject(abortErr);
       userAOtherList.reject(new Error('late stale failure'));
       await loadAPromise;
 
-      // User B's state, prefetch lock, and error log must remain untouched
       expect(state.isLoadingAll).toBe(true);
       expect(state.loadFailed).toBe(false);
       expect(state.loadAbortState).toBe(flightBAbortState);
       expect(prefetchPausedCount).toBe(1);
       expect(errorLog).not.toHaveBeenCalled();
 
-      // Resolve User B's load
       userBMyList.resolve({
         user: { id: 100, name: 'MeUser' },
         allEntries: [{ mediaId: 42, score: 9, status: 'COMPLETED', media: { title: { userPreferred: 'User B Show' } } }]
@@ -875,7 +869,6 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
     expect('resizeCleanup' in state).toBe(false);
     expect('indicatorTimer' in state).toBe(false);
 
-    // 1. if (wrap) branch removes data-ala-compare-init and allows clean re-setup
     const dom1 = buildDom();
     const route1 = createScopedRouteFixture();
     try {
@@ -889,7 +882,6 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
       expect(dom1.compareRoot.dataset.alaCompareInit).toBeUndefined();
       expect('alaCompareInit' in dom1.compareRoot.dataset).toBe(false);
 
-      // Re-init on the same unwrapped .compare node succeeds without stale dataset marker
       setupCompareView(route1.rc, state, dom1.compareRoot, dom1.header, [], () => {});
       expect(document.getElementById('ala-compare-wrap')).not.toBeNull();
       expect(dom1.compareRoot.dataset.alaCompareInit).toBe('true');
@@ -899,7 +891,6 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
       document.body.innerHTML = '';
     }
 
-    // 2. else branch (no #ala-compare-wrap) deletes data-ala-compare-init and restores display
     const dom2 = buildDom();
     dom2.compareRoot.dataset.alaCompareInit = 'true';
     dom2.compareRoot.style.display = 'none';
@@ -908,7 +899,6 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
     expect(dom2.compareRoot.style.display).toBe('');
     document.body.innerHTML = '';
 
-    // 3. rc-scoped teardown: resize listener via rc.listen, indicatorTimer via rc.timeout, prefetch via rc.onCleanup
     vi.useFakeTimers();
     const originalInnerWidth = window.innerWidth;
     let prefetchPaused = false;
@@ -946,6 +936,7 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
     const onCleanupSpy = vi.spyOn(route3.rc, 'onCleanup');
 
     try {
+      // Populate AniList's SSR auth payload so session.peek({ reconcile: true }) resolves viewer 100 locally.
       (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
       history.replaceState({}, '', '/user/OtherUser/animelist/compare');
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
@@ -965,10 +956,10 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
       const details = document.querySelector<HTMLDetailsElement>('.ala-compare-card')!;
       expect(details.open).toBe(true);
 
-      // Tearing down rc removes resize listener, cancels 250ms indicator timer, and releases prefetch pause
       route3.teardown();
       expect(prefetchPaused).toBe(false);
 
+      // Post-teardown resize and timer advance must be no-ops once route3 resources are disposed.
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 600 });
       window.dispatchEvent(new Event('resize'));
       expect(details.open).toBe(true);
@@ -1141,16 +1132,13 @@ describe('compareView: cover thumbnails & toggle', () => {
       expect(getEntryMediaId(rows[0])).toBe(11);
       expect(getEntryData(rows[0]).title).toBe('Berserk');
 
-      // Falls back to myEntry.media.coverImage.large when otherEntry lacks coverImage
       const secondImg = rows[1].querySelector<HTMLImageElement>('.title img.ala-compare-cover');
       expect(secondImg?.src).toBe('https://s4.anilist.co/cover/akira-large.jpg');
 
-      // Unsafe non-HTTP(S) URLs are rejected cleanly
       const thirdTitle = rows[2].querySelector<HTMLElement>('.title')!;
       expect(thirdTitle.classList.contains('ala-has-cover')).toBe(false);
       expect(thirdTitle.querySelector('img')).toBeNull();
 
-      // Broken cover error removes the thumbnail and .ala-has-cover class cleanly
       firstImg.dispatchEvent(new Event('error'));
       expect(firstTitle.querySelector('img')).toBeNull();
       expect(firstTitle.classList.contains('ala-has-cover')).toBe(false);
@@ -1216,7 +1204,6 @@ describe('compareView: cover thumbnails & toggle', () => {
       expect(loadingBox).not.toBeNull();
       expect(loadingBox?.textContent).toContain('Loading compare list...');
 
-      // Resolve with genuinely empty lists -> removes loading box/suppression and shows verified #ala-compare-table .no-results
       resolveList({
         user: { id: 100, name: 'MeUser' },
         allEntries: []

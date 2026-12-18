@@ -60,16 +60,13 @@ describe('banner module (BUG-65)', () => {
     expect(btn1!.classList.contains('is-done')).toBe(true);
     expect(btn1!.querySelector('.ala-banner-lbl')?.textContent).toBe('Saved');
 
-    // Navigate to /anime/2 while Vue reuses the same .banner element and updates its style asynchronously
     banner.style.backgroundImage = '';
     history.pushState({}, '', '/anime/2');
     await flushMicrotasks();
 
-    // Old "Saved" button must be gone immediately
     expect(btn1!.isConnected).toBe(false);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
 
-    // Vue restores the reused .banner's backgroundImage for anime 2
     banner.style.backgroundImage = 'url("https://img.example/2.webp")';
     await flushMicrotasks();
     vi.advanceTimersByTime(60);
@@ -119,7 +116,6 @@ describe('banner module (BUG-65)', () => {
     expect(btn.classList.contains('is-done')).toBe(false);
     expect(btn.querySelector('.ala-banner-lbl')?.textContent).toBe('Download banner');
 
-    // Trigger "Saved" again, then navigate to a non-banner route before 1600ms
     btn.click();
     await flushMicrotasks();
     expect(btn.classList.contains('is-done')).toBe(true);
@@ -128,7 +124,6 @@ describe('banner module (BUG-65)', () => {
     expect(btn.isConnected).toBe(false);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
 
-    // Advancing past 1600ms must not re-mutate the detached button
     vi.advanceTimersByTime(2000);
     expect(btn.classList.contains('is-done')).toBe(true);
   });
@@ -192,7 +187,6 @@ describe('banner module (BUG-65)', () => {
     const btn = document.getElementById('ala-banner-dl') as HTMLButtonElement;
     btn.click();
 
-    // Disable and reload module while download is in-flight and 300ms fallback timer is pending
     Settings.set('bannerEnabled', false);
     createModuleHost().reload(['banner']);
     await flushMicrotasks();
@@ -200,7 +194,6 @@ describe('banner module (BUG-65)', () => {
     expect(abortSpy).toHaveBeenCalledTimes(1);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
 
-    // Advancing timers after disposal must do nothing
     vi.advanceTimersByTime(2000);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
     expect(warnSpy).not.toHaveBeenCalled();
@@ -265,15 +258,12 @@ describe('banner module (BUG-65)', () => {
     btn.click();
     expect(capturedOpts).not.toBeNull();
 
-    // Navigate away while the download is still in-flight
     history.pushState({}, '', '/home');
     await flushMicrotasks();
 
     expect(abortSpy).toHaveBeenCalledTimes(1);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
 
-    // Even if the underlying download reports a late error/timeout after route exit,
-    // openTabOnError must stay suppressed and no error toast/warning may appear on the new page.
     capturedOpts.onerror?.({ error: 'failed' });
     capturedOpts.ontimeout?.();
     await flushMicrotasks();
@@ -309,7 +299,6 @@ describe('banner module (BUG-65)', () => {
     Settings.set('bannerEnabled', true);
     await bootModuleForTest('banner');
 
-    // No backgroundImage yet -> no button mounted, but rc.observe is observing document.body attributes
     expect(document.getElementById('ala-banner-dl')).toBeNull();
     expect(attrObserverInstance).toBeDefined();
     expect(observeSpy).toHaveBeenCalledWith(document.body, {
@@ -318,7 +307,6 @@ describe('banner module (BUG-65)', () => {
       subtree: true
     });
 
-    // Mutate style attribute on .banner -> rc.observe triggers scheduleSync and mounts button
     banner.style.backgroundImage = 'url("https://img.example/55.jpg")';
     await flushMicrotasks();
     vi.advanceTimersByTime(60);
@@ -327,7 +315,6 @@ describe('banner module (BUG-65)', () => {
     expect(btn).not.toBeNull();
     expect(btn?.parentElement).toBe(banner);
 
-    // Exiting the route auto-disconnects the rc.observe MutationObserver
     disconnectSpy.mockClear();
     history.pushState({}, '', '/home');
     await flushMicrotasks();
@@ -335,7 +322,6 @@ describe('banner module (BUG-65)', () => {
     expect(disconnectSpy.mock.instances).toContain(attrObserverInstance);
     expect(document.getElementById('ala-banner-dl')).toBeNull();
 
-    // Later attribute mutations on the banner no longer mount a button
     banner.style.backgroundImage = 'url("https://img.example/55-later.jpg")';
     await flushMicrotasks();
     vi.advanceTimersByTime(100);
@@ -350,6 +336,7 @@ describe('banner module (BUG-65)', () => {
     banner.style.backgroundImage = 'url("https://s4.anilist.co/file/banner/77.jpg")';
     document.body.appendChild(banner);
 
+    // Stub object URL APIs for JSDOM and verify deferred revocation timing.
     const origCreateObjectUrl = URL.createObjectURL;
     const origRevokeObjectUrl = URL.revokeObjectURL;
     const createObjectUrlMock = vi.fn(() => 'blob:https://anilist.co/fake-banner');
@@ -364,7 +351,6 @@ describe('banner module (BUG-65)', () => {
 
     try {
       const gmAbort = vi.fn();
-      // 1. GM_download rejects its Promise (ScriptCat Firefox behavior) -> immediate blob fallback
       vi.mocked(globalThis.GM_download).mockImplementationOnce(
         () => Object.assign(Promise.reject(new Error('firefox blob denied')), { abort: gmAbort }) as any
       );
@@ -394,11 +380,11 @@ describe('banner module (BUG-65)', () => {
       vi.advanceTimersByTime(1600);
       expect(btn.classList.contains('is-done')).toBe(false);
 
-      // 2. GM_download stalls without settling -> 4s timeout aborts GM_download and falls back to blob download
       clickedAnchors.length = 0;
       const stallAbort = vi.fn();
       vi.mocked(globalThis.GM_download).mockImplementationOnce(() => ({ abort: stallAbort }) as any);
 
+      // Trigger GM_DOWNLOAD_STALL_MS (4000ms) fallback, then verify 60s deferred blob URL revocation.
       btn.click();
       await vi.advanceTimersByTimeAsync(4000);
       await flushMicrotasks(6);

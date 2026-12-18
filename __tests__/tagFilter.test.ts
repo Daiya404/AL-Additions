@@ -27,7 +27,6 @@ describe('tagFilter module (BUG-79)', () => {
       expect(replaceStateSpy).toHaveBeenCalledTimes(1);
       expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('50');
       expect(new URL(location.href).searchParams.get('genres')).toBe('Action');
-      // Initial load runs before Vue boots, so no PopStateEvent or Core navigation loop is emitted
       expect(dispatchSpy).not.toHaveBeenCalled();
       expect(navSpy).not.toHaveBeenCalled();
     } finally {
@@ -62,14 +61,11 @@ describe('tagFilter module (BUG-79)', () => {
     const unsubNav = Core.onNavigate(navSpy);
 
     try {
-      // User selects a genre in the SPA
       history.pushState({}, '', '/search/anime?genres=Action');
       expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('65');
       expect(popstateEvents).toHaveLength(1);
-      // Rewriting under ctx.silently must not trigger a second Core navigation
       expect(navSpy).toHaveBeenCalledTimes(1);
 
-      // User drags the Minimum Tag Rank slider to 80
       navSpy.mockClear();
       popstateEvents.length = 0;
       history.pushState({}, '', '/search/anime?genres=Action&minimumTagRank=80');
@@ -77,15 +73,12 @@ describe('tagFilter module (BUG-79)', () => {
       expect(popstateEvents).toHaveLength(0);
       expect(navSpy).toHaveBeenCalledTimes(1);
 
-      // User adds a tag while slider is at 80 — 80 stays preserved
       history.pushState({}, '', '/search/anime?genres=Action&tags=Isekai&minimumTagRank=80');
       expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('80');
 
-      // User resets slider to default (AniList removes minimumTagRank) within the same filter session
       history.pushState({}, '', '/search/anime?genres=Action&tags=Isekai');
       expect(new URL(location.href).searchParams.has('minimumTagRank')).toBe(false);
 
-      // User clears all genre/tag filters, then starts a new filter selection
       history.pushState({}, '', '/search/anime');
       expect(new URL(location.href).searchParams.has('minimumTagRank')).toBe(false);
 
@@ -106,15 +99,12 @@ describe('tagFilter module (BUG-79)', () => {
     await bootModuleForTest('tagPercent');
     expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('50');
 
-    // User sets slider to 80 on anime search
     history.pushState({}, '', '/search/anime?genres=Action&minimumTagRank=80');
     expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('80');
 
-    // Switching to manga search with a new selection starts a fresh filter session
     history.pushState({}, '', '/search/manga?tags=Drama');
     expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('50');
 
-    // Leaving search and returning starts a fresh filter session
     history.pushState({}, '', '/anime/1');
     history.pushState({}, '', '/search/anime?genres=Comedy');
     expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('50');
@@ -128,7 +118,6 @@ describe('tagFilter module (BUG-79)', () => {
     await bootModuleForTest('tagPercent');
     expect(new URL(location.href).searchParams.has('minimumTagRank')).toBe(false);
 
-    // Adding an active genre triggers minimumTagRank
     history.pushState({}, '', '/search/anime?excludeTags=Harem&genres=Mystery');
     expect(new URL(location.href).searchParams.get('minimumTagRank')).toBe('50');
   });

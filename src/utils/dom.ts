@@ -1,3 +1,4 @@
+/** Inner SVG path/shape markup keyed by icon name for inline 24x24 Lucide-style icons. */
 export const ICONS = {
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
   check: '<polyline points="20 6 9 17 4 12"/>',
@@ -11,15 +12,27 @@ export const ICONS = {
   chevron: '<polyline points="6 9 12 15 18 9"/>'
 } as const;
 
+/**
+ * Builds an accessible, decorative inline SVG icon string.
+ * @param name Key from `ICONS` selecting the path markup.
+ * @param size Square pixel width and height (defaults to `18`).
+ * @returns Inline `<svg>` markup string.
+ */
 export const icon = (name: keyof typeof ICONS, size = 18): string =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
 
+/**
+ * Finds the outermost element (below `document.body`) whose trimmed text matches `text` exclusively.
+ * @param text Exact trimmed text content to match.
+ * @returns Matching element, or `null` if `document.body` is unattached or no match exists.
+ */
 export function findExactText(text: string): HTMLElement | null {
   if (!document.body) return null;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let t: Node | null; (t = walker.nextNode()); ) {
     if (t.nodeValue?.trim() !== text || !t.parentElement) continue;
     let el: HTMLElement = t.parentElement;
+    // Walk up past wrapper spans/icons so callers receive the clickable nav/tab item rather than an inner span.
     while (el.parentElement && el.parentElement !== document.body && el.parentElement.textContent?.trim() === text) {
       el = el.parentElement;
     }

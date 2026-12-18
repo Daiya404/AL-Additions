@@ -110,7 +110,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       edit1!.click();
       expect(firstQuickEdit).toHaveBeenCalledTimes(1);
 
-      // Re-fire with new service implementation replaces previous edit mount cleanly
       const secondQuickEdit = vi.fn();
       serviceCleanup = ServiceRegistry.provide('manualOverrides:quickEdit', secondQuickEdit);
       const edit2 = document.getElementById('ala-nyaa-edit-mal-id');
@@ -120,7 +119,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(firstQuickEdit).toHaveBeenCalledTimes(1);
       expect(secondQuickEdit).toHaveBeenCalledWith(154587, 'ANIME');
 
-      // Simulate Vue re-rendering <h1> (detaching old anchor & edit button)
       const oldLink = document.getElementById('ala-nyaa-find-on-nyaa')!;
       h1.remove();
       const h1Next = document.createElement('h1');
@@ -135,7 +133,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(newLink.parentElement).toBe(h1Next);
       expect(newEdit.parentElement).toBe(h1Next);
 
-      // Withdrawal unmounts edit button
       serviceCleanup();
       cleanupFirst();
       serviceCleanup = null;
@@ -162,7 +159,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(openTabSpy).toHaveBeenCalledTimes(1);
       expect(new URL(openTabSpy.mock.calls[0][0]).searchParams.get('q')).toBe('進撃の巨人');
 
-      // AniList-only ignored entry also skips window.open('about:blank')
       helpers.store.set(SETTING_PREFIX + MANUAL_OVERRIDES_ENABLED_KEY, true);
       setOverride(16498, { malId: 0, type: 'ANIME', title: '進撃の巨人' });
       vi.mocked(anilistApiClient.media.get).mockClear();
@@ -179,7 +175,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
 
       let resolveMedia!: (val: any) => void;
       const mediaSpy = vi.spyOn(anilistApiClient.media, 'get');
-      // First call is route prefetch; second call is click lookup
       mediaSpy
         .mockResolvedValueOnce({ idMal: 16498 } as any)
         .mockImplementationOnce(() => new Promise((res) => { resolveMedia = res; }));
@@ -198,6 +193,7 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
           }
         }
       } as any;
+      // Track writes to popup.opener to prove reverse-tabnabbing mitigation runs before await.
       Object.defineProperty(popup, 'opener', {
         configurable: true,
         get: () => null,
@@ -240,7 +236,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       Settings.set('nyaaEnabled', true);
       await bootModuleForTest('nyaa');
 
-      // Case 1: route navigates away mid-lookup (rc.signal.aborted becomes true)
       const popup1 = {
         closed: false,
         opener: window,
@@ -262,7 +257,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(popup1.location.href).toBe('about:blank');
       expect(popup1.close).toHaveBeenCalledTimes(1);
 
-      // Case 2: user closes popup mid-lookup (w.closed === true)
       const popup2 = {
         closed: false,
         opener: window,
@@ -323,7 +317,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(signals[1]).toBeInstanceOf(AbortSignal);
       expect(signals[1].aborted).toBe(false);
 
-      // Exit route before either media.get call resolves
       history.pushState({}, '', '/home');
 
       expect(signals[0].aborted).toBe(true);
@@ -331,7 +324,6 @@ describe('nyaa module (BUG-76, BUG-77)', () => {
       expect(popup.close).toHaveBeenCalledTimes(1);
       expect(popup.location.href).toBe('about:blank');
 
-      // Resolving the aborted calls afterward does not redirect or double-close
       resolvers.forEach((resolve) => resolve({ idMal: 9999 }));
       await flushMicrotasks();
 

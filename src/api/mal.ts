@@ -20,6 +20,13 @@ export interface MalCallOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Normalizes a title for strict equality comparisons across MAL/AniList search results.
+ * Strips apostrophes without inserting spaces and collapses non-alphanumeric Unicode runs.
+ *
+ * @param s Raw title string.
+ * @returns Lowercased, NFKC-normalized comparison key.
+ */
 export const strictTitle = (s: string | null | undefined): string =>
   String(s || '')
     .toLowerCase()
@@ -56,6 +63,12 @@ export interface MalUiSink {
 
 let uiSink: MalUiSink | null = null;
 
+/**
+ * Registers a UI sink to mirror MAL log and toast notifications into an active sync panel.
+ *
+ * @param sink Callback sink, or `null` to clear the current sink.
+ * @returns Scoped disposer that unregisters only this sink.
+ */
 export function setMalUiSink(sink: MalUiSink | null): () => void {
   uiSink = sink;
   return () => {
@@ -63,6 +76,12 @@ export function setMalUiSink(sink: MalUiSink | null): () => void {
   };
 }
 
+/**
+ * Appends a timestamped entry to the in-memory MAL log ring buffer (max 60) and forwards to `uiSink`.
+ *
+ * @param msg Log message or error value.
+ * @param level Severity level for formatting and logger routing.
+ */
 export function log(msg: any, level: 'info' | 'warn' | 'error' | 'success' = 'info'): void {
   const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const marker = level === 'error' ? 'ERROR' : level === 'warn' ? 'WARN ' : level === 'success' ? 'OK   ' : 'INFO ';
@@ -80,6 +99,13 @@ export function log(msg: any, level: 'info' | 'warn' | 'error' | 'success' = 'in
   }
 }
 
+/**
+ * Displays a toast notification (via `uiSink.onToast` or `showToast`) and records it in the MAL log.
+ *
+ * @param msg Notification text.
+ * @param isError Render as an error toast and log at error level.
+ * @param closeTab Hint for the toast UI to offer or trigger closing the auth tab.
+ */
 export function toast(msg: string, isError?: boolean, closeTab?: boolean): void {
   log(msg, isError ? 'error' : 'info');
   try {
@@ -93,10 +119,17 @@ export function toast(msg: string, isError?: boolean, closeTab?: boolean): void 
   showToast(msg, { type: isError ? 'error' : 'success', closeTab });
 }
 
+/** Removes stored MAL OAuth access, refresh, and expiry credentials (preserving `mal_code_verifier`). */
 export const clearMalAuth = (): void => {
   ['mal_token', 'mal_refresh_token', 'mal_expires_at'].forEach((k) => store.del(k));
 };
 
+/**
+ * Exchanges an OAuth2 authorization code or refresh token at `MAL_TOKEN_URL` and persists the tokens.
+ *
+ * @param params Form-encoded OAuth2 grant parameters (`grant_type`, `code` / `refresh_token`, etc.).
+ * @returns Newly issued MAL bearer access token.
+ */
 export async function malTokenRequest(params: Record<string, string>): Promise<string> {
   const body = new URLSearchParams({ client_id: MAL_CLIENT_ID, ...params });
   if (MAL_CLIENT_SECRET) body.set('client_secret', MAL_CLIENT_SECRET);
@@ -125,6 +158,12 @@ export async function malTokenRequest(params: Record<string, string>): Promise<s
   return json.access_token;
 }
 
+/**
+ * Completes the PKCE authorization code exchange and clears the temporary `mal_code_verifier`.
+ *
+ * @param code Authorization code from the OAuth2 redirect query string.
+ * @returns Newly issued MAL bearer access token.
+ */
 export async function exchangeMalCode(code: string): Promise<string> {
   const token = await malTokenRequest({
     code,
@@ -136,6 +175,7 @@ export async function exchangeMalCode(code: string): Promise<string> {
   return token;
 }
 
+// Single-flight lock coalescing concurrent token refreshes across parallel MAL requests.
 let malRefresh: Promise<string> | null = null;
 
 function isStoredTokenValid(token: unknown, expiresAt: unknown, failedToken?: string): token is string {
@@ -144,11 +184,20 @@ function isStoredTokenValid(token: unknown, expiresAt: unknown, failedToken?: st
     token.length > 0 &&
     typeof expiresAt === 'number' &&
     Number.isFinite(expiresAt) &&
+    // Reject the specific token that just returned 401 so a still-unexpired rejected token forces a refresh.
     token !== failedToken &&
+    // 60s safety margin avoids sending an access token right as it expires in transit.
     Date.now() < expiresAt - 60000
   );
 }
 
+/**
+ * Resolves a valid MAL bearer token, coalescing concurrent refresh attempts.
+ *
+ * @param failedToken Token that just received HTTP 401; refreshes only if the stored token still matches
+ *   so a late 401 from an older token does not trigger a redundant refresh or wipe a newer token.
+ * @returns Valid MAL bearer access token.
+ */
 export async function malEnsureToken(failedToken?: string): Promise<string> {
   if (malRefresh) return malRefresh;
 
@@ -171,6 +220,7 @@ export async function malEnsureToken(failedToken?: string): Promise<string> {
   return malRefresh;
 }
 
+/** Starts the MAL OAuth2 PKCE (`plain` challenge) flow by storing a verifier and opening the auth tab. */
 export function malConnect(): void {
   const verifier = randomString(96);
   store.set('mal_code_verifier', verifier);
@@ -182,6 +232,7 @@ export function malConnect(): void {
   log('Opened MAL authorization in a new tab. Finish connecting there, then return to your list.');
 }
 
+/** Handles the OAuth2 redirect callback on `myanimelist.net` when `?code=...` and a pending verifier exist. */
 export function captureCredentials(): void {
   if (location.hostname === 'myanimelist.net') {
     const code = new URLSearchParams(location.search).get('code');
@@ -223,6 +274,7 @@ export const malLimiter = new RateLimiter({
 const BREAKER_THRESHOLD = 8;
 const BREAKER_COOLDOWN_MS = 90e3;
 
+// Tag abort errors with `cancelled: true` so MAL callers and sync loops distinguish cancellation from API faults.
 function createMalAbortError(signal?: AbortSignal): Error & { cancelled: boolean } {
   const reason = (signal as { reason?: unknown } | undefined)?.reason;
   const base = reason instanceof Error ? reason : createAbortError(signal);
@@ -259,6 +311,7 @@ function sleepMal(ms: number, signal?: AbortSignal): Promise<void> {
   return sleep(ms, signal).catch((err) => rethrowMalAbort(err, signal));
 }
 
+// Falls back to global `hooks.checkCancel` only when the caller provided neither `checkCancel` nor `signal`.
 function normalizeMalCallOptions(cancelOrOpts?: (() => void) | MalCallOptions): {
   checkFn?: () => void;
   signal?: AbortSignal;
@@ -276,6 +329,7 @@ function normalizeMalCallOptions(cancelOrOpts?: (() => void) | MalCallOptions): 
   return { checkFn, signal, check };
 }
 
+/** Circuit breaker pausing MAL writes for 90s after 8 consecutive failures. */
 export const breaker = (() => {
   let fails = 0;
   let until = 0;
@@ -321,6 +375,13 @@ export class MalError extends Error {
   }
 }
 
+/**
+ * Parses an HTTP `Retry-After` header (seconds or HTTP-date), clamped to `[1000, 120000]` ms.
+ *
+ * @param headers Raw response headers string.
+ * @param fallback Delay in milliseconds when the header is missing or unparseable.
+ * @returns Clamped wait duration in milliseconds.
+ */
 export function parseRetryAfterMs(headers: string, fallback: number): number {
   const m = String(headers || '').match(/retry-after:\s*([^\r\n]+)/i);
   if (!m) return fallback;
@@ -332,6 +393,12 @@ export function parseRetryAfterMs(headers: string, fallback: number): number {
   return Number.isFinite(date) ? Math.max(1000, Math.min(date - Date.now(), 120000)) : fallback;
 }
 
+/**
+ * Detects HTTP 429 or Cloudflare/HTML 403 challenge pages as rate-limiting responses.
+ *
+ * @param res GM HTTP response object.
+ * @returns `true` if the response indicates rate limiting or a challenge page.
+ */
 export const looksLimited = (res: any): boolean =>
   res.status === 429 || (res.status === 403 && /^\s*</.test(res.responseText || ''));
 
@@ -369,6 +436,14 @@ async function malRequestWithToken(
   return { res, token };
 }
 
+/**
+ * Performs a single rate-limited MAL API request with a valid bearer token and updates `malLimiter`.
+ * Prefer `malCall()` when automatic 401 refresh and retry handling are needed.
+ *
+ * @param opts Request configuration (`url`, optional `method`, `data`, `headers`, `timeout`).
+ * @param cancelOrOpts Cancellation callback or `{ checkCancel, signal }` options.
+ * @returns Raw GM HTTP response.
+ */
 export async function malRequest(
   opts: { method?: string; url: string; data?: any; headers?: any; timeout?: number },
   cancelOrOpts?: (() => void) | MalCallOptions
@@ -377,6 +452,15 @@ export async function malRequest(
   return res;
 }
 
+/**
+ * Executes a MAL API request with automatic 401 single-retry token refresh, rate-limit handling,
+ * and exponential backoff on network errors / 5xx responses (without double-sleeping on 429).
+ *
+ * @param opts Request configuration (`url`, optional `method`, `data`, `headers`, `timeout`).
+ * @param retriesOrCallOpts Max retry attempts for network/5xx/429 responses (default `4`), or call options.
+ * @param cancelOrOpts Cancellation callback or `{ checkCancel, signal }` options.
+ * @returns Raw GM HTTP response for the final attempt.
+ */
 export function malCall(opts: any, callOpts?: MalCallOptions): Promise<any>;
 export function malCall(opts: any, retries?: number, cancelOrOpts?: (() => void) | MalCallOptions): Promise<any>;
 export async function malCall(
@@ -398,6 +482,7 @@ export async function malCall(
     let usedToken = '';
     try {
       const out = await malRequestWithToken(opts, forwardOpts, failedToken, () => {
+        // Clear `failedToken` once a token resolves so subsequent network retries reuse the fresh token.
         failedToken = undefined;
       });
       res = out.res;
@@ -414,12 +499,14 @@ export async function malCall(
         clearMalAuth();
         throw authError('MAL', 'MAL rejected the access token — reconnect MAL.');
       }
+      // Refresh once without consuming the network/5xx `attempt` retry budget.
       refreshed = true;
       failedToken = usedToken;
       continue;
     }
     if (!looksLimited(res) && res.status < 500) return res;
     if (attempt >= retries) return res;
+    // Rate-limited responses already schedule `malLimiter.limit(...)` inside `malRequestWithToken`.
     if (!looksLimited(res)) {
       check();
       await sleepMal(backoff(attempt), signal);
@@ -437,6 +524,15 @@ export const parseJson = (res: any, what: string): any => {
   }
 };
 
+/**
+ * Updates a user's MAL list status (`PUT`), omitting `undefined`/`null` patch fields while keeping `0` and `""`.
+ *
+ * @param type Media list type (`'ANIME'` or `'MANGA'`).
+ * @param malId Target MyAnimeList media ID.
+ * @param patch Form fields to send to `my_list_status`.
+ * @param opts Optional cancellation controls.
+ * @returns Raw GM HTTP response on 2xx success.
+ */
 export async function malUpdateEntry(
   type: 'ANIME' | 'MANGA',
   malId: number,
@@ -460,6 +556,14 @@ export async function malUpdateEntry(
   return res;
 }
 
+/**
+ * Deletes a user's MAL list entry (`DELETE`), treating HTTP 404 as already absent.
+ *
+ * @param type Media list type (`'ANIME'` or `'MANGA'`).
+ * @param malId Target MyAnimeList media ID.
+ * @param opts Optional cancellation controls.
+ * @returns Raw GM HTTP response on 2xx or 404.
+ */
 export async function malDeleteEntry(type: 'ANIME' | 'MANGA', malId: number, opts?: MalCallOptions): Promise<any> {
   const res = await malCall(
     {
@@ -473,12 +577,25 @@ export async function malDeleteEntry(type: 'ANIME' | 'MANGA', malId: number, opt
   return res;
 }
 
+/**
+ * Fetches the authenticated MAL user's profile from `/users/@me`.
+ *
+ * @param opts Optional cancellation controls.
+ * @returns Parsed JSON profile payload.
+ */
 export async function malWhoAmI(opts?: MalCallOptions): Promise<any> {
   const res = await malCall({ url: `${MAL_API}/users/@me` }, opts);
   if (res.status < 200 || res.status >= 300) throw new MalError('MAL profile', res);
   return parseJson(res, 'the profile');
 }
 
+/**
+ * Paginates through the user's full MAL anime or manga list (up to 100,000 entries).
+ *
+ * @param type Media list type (`'ANIME'` or `'MANGA'`).
+ * @param opts Optional cancellation controls.
+ * @returns Map of list status entries keyed by MAL media ID.
+ */
 export async function malFetchList(type: 'ANIME' | 'MANGA', opts?: MalCallOptions): Promise<Record<number, any>> {
   const MAL_LIST_PAGE_SIZE = 1000;
   const MAL_LIST_MAX = 100000;
@@ -556,6 +673,16 @@ async function fetchSearchCandidates(
   });
 }
 
+/**
+ * Searches MAL for title candidates with bounded LRU caching (1000 entries) and SharedFlight coalescing
+ * so per-caller `AbortSignal` / `checkCancel` cancellations stay isolated.
+ *
+ * @param key Cache and in-flight coalescing key.
+ * @param type Media type (`'ANIME'` or `'MANGA'`).
+ * @param q Search query string (truncated to 64 characters by the request builder).
+ * @param opts Optional cancellation controls.
+ * @returns Candidate entries with normalized titles and start year.
+ */
 export async function searchCandidates(
   key: string | number,
   type: 'ANIME' | 'MANGA',
@@ -607,6 +734,14 @@ export async function searchCandidates(
   return flight.wait({ signal, check });
 }
 
+/**
+ * Matches an AniList entry against MAL search candidates by normalized title and `startYear` (+/- 1 year).
+ *
+ * @param type Media type (`'ANIME'` or `'MANGA'`).
+ * @param entry Normalized AniList entry with `queryTitles`, `titles`, and `startYear`.
+ * @param opts Optional cancellation controls.
+ * @returns Matched MAL media ID, or `0` when ambiguous or unmatched.
+ */
 export async function searchMalId(type: 'ANIME' | 'MANGA', entry: any, opts?: MalCallOptions): Promise<number> {
   const { check } = normalizeMalCallOptions(opts);
   check();

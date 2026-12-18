@@ -54,11 +54,22 @@ defineModule({
       @media (prefers-reduced-motion:reduce){#${ID} .ala-mi-aired,#${ID} .ala-mi-done,#${ID} .ala-mi-save{transition:none}}`
     );
 
+    /**
+     * Extracts a positive total episode or chapter count from AniList metadata.
+     * @param info AniList media object.
+     * @param type Media type (`'ANIME'` or `'MANGA'`).
+     * @returns Positive total count, or `null` if unknown.
+     */
     const maxOf = (info: any, type: string): number | null => {
       const n = Math.floor(Number(type === 'ANIME' ? info?.episodes : info?.chapters));
       return n > 0 ? n : null;
     };
 
+    /**
+     * Computes released episode count for anime (`nextAiringEpisode - 1`, `0` if unreleased, or total if finished).
+     * @param info AniList media object.
+     * @returns Released episode count, or `null` when unavailable.
+     */
     function airedEpisodes(info: any): number | null {
       const next = Number(info?.nextAiringEpisode?.episode);
       if (Number.isFinite(next) && next > 0) return Math.max(0, Math.floor(next) - 1);
@@ -66,6 +77,10 @@ defineModule({
       return info?.status === 'FINISHED' ? maxOf(info, 'ANIME') : null;
     }
 
+    /**
+     * Locates `.sidebar > .data` so the panel inserts right above AniList's sidebar metadata card.
+     * @returns Insertion parent and sibling anchor, or `null` if the sidebar is not mounted yet.
+     */
     function findSpot(): { parent: HTMLElement; before: HTMLElement } | null {
       const el = document.querySelector<HTMLElement>('.sidebar > .data');
       return el?.parentElement && el.parentElement !== document.body ? { parent: el.parentElement, before: el } : null;
@@ -88,12 +103,15 @@ defineModule({
     let currentRc: RouteContext | null = null;
     let disposed = false;
     let shown: string | null = null;
+    // Monotonic generation counter to discard stale async fetches after navigation or disposal.
     let gen = 0;
+    // Single-flight render lock; `rerender` coalesces forced refresh requests during an active render.
     let rendering = false;
     let rerender = false;
     let saving = false;
     let routeAt = Date.now();
     let cancelSchedule: CleanupFn | null = null;
+    // Caps consecutive failed metadata fetches per route key to avoid hammering the API.
     let retry = { key: null as string | null, at: 0, count: 0 };
     const MAX_FAILURES = 3;
     const panel = (): HTMLElement | null => document.getElementById(ID);
@@ -129,6 +147,7 @@ defineModule({
       spot.parent.insertBefore(box, spot.before);
       shown = key;
 
+      // Re-check auth shortly after initial render in case session state hydrates asynchronously.
       if (reason === 'none' && rc && !rc.signal.aborted) {
         rc.timeout(() => {
           if (!rc.signal.aborted && panel()?.dataset.mode === 'connect' && ctx.api.hasAuth()) render(true);
@@ -136,12 +155,30 @@ defineModule({
       }
     }
 
+    /**
+     * Steps progress input by `delta`.
+     * Caps increments (`delta > 0`) at `limit`, while still allowing decrements (`delta < 0`)
+     * when current progress exceeds an estimated `limit` (e.g. scraped chapter count).
+     * @param delta Signed integer step to apply.
+     * @param input Progress `<input>` element to update.
+     * @param limit Upper cap for increments, or `null` when unbounded.
+     */
     function changeProgress(delta: number, input: HTMLInputElement, limit: number | null): void {
       const next = Number(input.value) + delta;
       if (!Number.isInteger(next) || next < 0 || (delta > 0 && limit !== null && next > limit)) return;
       input.value = String(next);
     }
 
+    /**
+     * Validates and persists score/progress edits to AniList.
+     * @param media Active media route metadata.
+     * @param info Cached AniList media object (mutated with the saved `mediaListEntry` on success).
+     * @param scoreInput Score `<input>` element.
+     * @param progressInput Progress `<input>` element.
+     * @param fallbackFmt Fallback score format when viewer lookup fails. Defaults to `null`.
+     * @param rc Optional route context for fetching viewer score format. Defaults to `currentRc`.
+     * @returns Saved entry, `false` on API failure, or `null` if validation or re-entrancy aborted.
+     */
     async function save(
       media: MediaRoute,
       info: any,
@@ -160,6 +197,7 @@ defineModule({
         return null;
       }
       const progressText = progressInput.value.trim();
+      // Reject blank progress explicitly instead of letting Number("") coerce to 0.
       if (progressText === '') {
         progressInput.focus();
         return null;
@@ -174,6 +212,8 @@ defineModule({
       const prev = info.mediaListEntry || {};
       const prevProgress = Number.isFinite(Number(prev.progress)) ? Number(prev.progress) : 0;
       const progressChanged = progress !== prevProgress;
+      // Only auto-complete (and stamp completedAt) when progress actually reaches `max`,
+      // never on score-only edits, REPEATING rewatches, or entries that already have a completion year.
       const finishNow =
         progressChanged &&
         max !== null &&
@@ -185,6 +225,7 @@ defineModule({
       saving = true;
       ctx.log.debug('Saving media progress/score:', { mediaId: media.id, score, progress, status });
       try {
+        // Use ctx.api (not rc.api) so an in-flight save survives SPA navigation away from this page.
         const entry = await ctx.api.media.save(media.id, media.type, {
           score,
           progress,
@@ -301,6 +342,7 @@ defineModule({
         const bar = box.querySelector<HTMLElement>('.ala-mi-bar')!;
         const doneFill = box.querySelector<HTMLElement>('.ala-mi-done')!;
         const airedFill = box.querySelector<HTMLElement>('.ala-mi-aired')!;
+        // Prefer known total count (max) over estimated released count for progress caps and bar scaling.
         const limit = (): number | null => (max !== null ? max : released);
         let startScore = scoreInput.value.trim();
         let startProgress = progressInput.value;
@@ -357,6 +399,7 @@ defineModule({
             saveBtn.classList.remove('is-saving');
           }
 
+          // If the user navigated mid-save, render the new route's panel once save finishes.
           if (!box.isConnected) {
             if (!disposed && currentRoute && currentRc && !currentRc.signal.aborted && (rerender || !panel())) {
               rerender = false;
@@ -471,6 +514,7 @@ defineModule({
       retry = { key: null, at: 0, count: 0 };
       panel()?.remove();
 
+      // Defer longer on initial document load while Vue hydrates the sidebar.
       schedule(document.readyState === 'complete' ? 500 : 1200);
       rc.listen(window, 'load', () => schedule(500), { once: true });
       rc.listen(window, 'focus', () => {

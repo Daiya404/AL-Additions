@@ -61,9 +61,11 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     });
   }
 
+  // Drain async snapshot cloning/caching microtasks launched by `cachedFetch` before assertions.
   const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 15));
 
   beforeAll(async () => {
+    // Install mock `fetch` and `unsafeWindow` before booting so `installGraphQLLayer` binds our mock.
     window.fetch = ((...args: any[]) => mockNativeFetch(...args)) as any;
     (window as any).unsafeWindow = window;
 
@@ -976,6 +978,8 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
 
   describe('BUG-47: Full-Payload GraphQL Error Detection', () => {
     it('never caches HTTP 200 responses with errors following data or malformed JSON', async () => {
+      // Pad `data` past 2 KB so `errors` only appears at the tail of the payload,
+      // verifying full JSON inspection rather than prefix sniffing.
       const padding = 'x'.repeat(2500);
       const lateErrorPayload = {
         data: { Media: { id: 42, description: padding } },
@@ -1135,12 +1139,10 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         scheduleAutoPrefetch(() => false, 50);
         await vi.advanceTimersByTimeAsync(60);
 
-        // Navigate to /compare before 100-800ms inner timers fire
         history.replaceState({}, '', '/anime/1/compare');
         await vi.advanceTimersByTimeAsync(1000);
         expect(workerConstructs).toHaveBeenCalledTimes(0);
 
-        // Now schedule on normal route, then dispose routes before timers fire
         history.replaceState({}, '', '/user/TargetSomeoneTwo');
         autoPrefetchListsForCurrentRoute(() => false);
         cleanupRoutes();
@@ -1195,11 +1197,9 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         const firstFlight = rpcInflight.get(key);
         expect(firstFlight).toBeDefined();
 
-        // Simulate cache clear replacing the inflight entry with a newer flight
         const newerFlight = { promise: new Promise(() => {}), resolve: vi.fn(), reject: vi.fn() };
         rpcInflight.set(key, newerFlight);
 
-        // Old worker times out after 30s — must NOT clobber newerFlight
         await vi.advanceTimersByTimeAsync(30_000);
         expect(rpcInflight.get(key)).toBe(newerFlight);
         expect(newerFlight.reject).not.toHaveBeenCalled();
@@ -1227,7 +1227,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         document.body.appendChild(el1);
         obs.disconnect();
 
-        // Re-observe immediately before the old batch timer would have fired
         obs.observe(document.body, { childList: true, subtree: true });
         const el2 = document.createElement('div');
         document.body.appendChild(el2);
@@ -1270,7 +1269,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         (window as any).Worker = TestWorker;
         await _boot('fastLoad');
 
-        // Full module disposal & re-boot lifecycle
         const hookedFetch = window.fetch;
         const hookedWorkerCtor = window.Worker;
         const hookedPost = window.Worker.prototype.postMessage;
@@ -1328,7 +1326,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         );
         gmStore.set('ala_mod_fastLoad_workerUrl', 'https://anilist.co/app.worker.js');
 
-        // 1. Trigger persistRoutes via route learning, then dispose before 1000ms debounce fires
         gmStore.del('ala_mod_fastLoad_routes:v4');
         history.replaceState({}, '', '/anime/424242');
         mockNativeFetch.mockResolvedValueOnce(
@@ -1344,7 +1341,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         });
         await vi.advanceTimersByTimeAsync(10);
 
-        // 2. Schedule auto-prefetch and pointer dwell timers, then dispose module before they fire
         history.replaceState({}, '', '/user/TargetBeforeDispose');
         scheduleAutoPrefetch(() => false, 300);
 
@@ -1370,12 +1366,13 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     it('IMP-16: captures markFetchOwner(true) lease and releases only its own lease on yield and disposal', async () => {
       const gqlEvents: any[] = [];
       const unsubGql = CoreHooks.onGqlFetch((ev) => gqlEvents.push(ev));
+      // Acquire an external fetch-owner lease so `disposeFeature('fastLoad')` is verified
+      // to release only its own lease while `externalLease` remains held.
       const externalLease = CoreHooks.markFetchOwner(true);
 
       try {
         await _boot('fastLoad');
 
-        // Yielding to standalone should release fastLoad's lease without clearing externalLease
         (window as any).__ANILIST_FAST_LOAD__ = { active: true };
         mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ data: { Media: { id: 9001 } } }));
         await window.fetch('https://graphql.anilist.co', {
@@ -1383,13 +1380,11 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: 'query { Media(id: 9001) { id } }' })
         });
-        // Because externalLease is still held, fallback fetch must NOT have installed yet
         expect(gqlEvents).toHaveLength(0);
 
         delete (window as any).__ANILIST_FAST_LOAD__;
         disposeFeature('fastLoad');
 
-        // Releasing externalLease now leaves 0 owners, so fallback fetch installs for gql subscribers
         externalLease();
         mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ data: { Media: { id: 9002 } } }));
         await window.fetch('https://graphql.anilist.co', {
@@ -1431,7 +1426,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       try {
         (window as any).Worker = FallbackWorker;
 
-        // 1. Cache hit setTimeout(..., 0) falls back to origPost if unhooked before tick 0
         let unhook = hookWorker(() => false);
         const w1 = new window.Worker('/app.worker.js');
         const rpcCache = (window as any).__ALFL_RPC_CACHE__ as Map<string, any>;
@@ -1460,13 +1454,11 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
           ]
         });
 
-        // Dispose fastLoad worker hook before tick 0 fires
         unhook();
         await vi.advanceTimersByTimeAsync(10);
         expect(origPostCalls.some((c) => c.id === 'hit-disposed')).toBe(true);
         expect(w1Msgs.some((m) => m.id === 'hit-disposed' && m.result?.MediaListCollection?.lists?.[0]?.name === 'RealWorker')).toBe(true);
 
-        // 2. In-flight prefetch rejects when yielded/disposed -> must forward to origPost unconditionally
         let yieldedFlag = false;
         unhook = hookWorker(() => yieldedFlag);
         const w2 = new window.Worker('/app.worker.js');
@@ -1511,7 +1503,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(w2Msgs.some((m) => m.id === 'inflight-yielded' && m.result?.MediaListCollection?.lists?.[0]?.name === 'RealWorker')).toBe(true);
         unhook();
 
-        // 3. In-flight prefetch resolves, then fastLoad disposes before inner setTimeout(..., 0) fires
         unhook = hookWorker(() => false);
         const w3 = new window.Worker('/app.worker.js');
         let resolveFlight!: (val: any) => void;
@@ -1547,7 +1538,7 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         });
 
         resolveFlight({ type: 'RPC', id: 'pf', result: { MediaListCollection: { lists: [{ name: 'Prefetched' }] } } });
-        // Flush microtask so .then schedules inner setTimeout(..., 0), then dispose before tick 0
+        // Drain promise microtasks so the waiter schedules its `setTimeout(..., 0)` reply before `unhook()`.
         await Promise.resolve();
         await Promise.resolve();
         unhook();
@@ -1594,16 +1585,13 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(spawned).toHaveLength(1);
         expect(vi.getTimerCount()).toBe(1);
 
-        // Cleanup must terminate active worker and clear the 30s timer
         unhook();
         expect(spawned[0].terminate).toHaveBeenCalledTimes(1);
         expect(vi.getTimerCount()).toBe(0);
 
-        // Late 'error' after cleanup must NOT delete workerUrl from storage
         spawned[0].dispatchEvent(new Event('error'));
         expect(gmStore.get('ala_mod_fastLoad_workerUrl', null)).toBe('https://anilist.co/app.worker.js');
 
-        // Re-hook and test 'error' guard when epoch bumps or yielded becomes true
         unhook = hookWorker(() => yieldedFlag);
         prefetchWorkerList('ANIME', 61002, 'UserTwo');
         expect(spawned).toHaveLength(2);
@@ -1614,26 +1602,21 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         yieldedFlag = false;
         unhook();
 
-        // clearGlobalCache() clears prefetchedWorkerKeys and routes prefetched cooldown
         unhook = hookWorker(() => false);
         prefetchWorkerList('ANIME', 61003, 'UserThree');
         expect(spawned).toHaveLength(3);
-        // Within 60s without clear, second call is skipped
         prefetchWorkerList('ANIME', 61003, 'UserThree');
         expect(spawned).toHaveLength(3);
-        // After clearGlobalCache(), cooldown is cleared so re-prefetch runs immediately
         (window as any).__ALFL_CLEAR__();
         prefetchWorkerList('ANIME', 61003, 'UserThree');
         expect(spawned).toHaveLength(4);
 
-        // Cap prefetchedWorkerKeys when >200 distinct keys are prefetched
         for (let i = 0; i < 210; i++) {
           prefetchWorkerList('ANIME', 70000 + i);
         }
         expect(spawned.length).toBe(4 + 210);
         unhook();
 
-        // clearGlobalCache() also clears routes.ts's prefetched cooldown map
         initRoutes();
         history.replaceState({}, '', '/anime/1');
         learned.set('anime/', {
@@ -1670,7 +1653,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       try {
         const undo = installLazyMedia();
         expect(Document.prototype.createElement).not.toBe(createSpy);
-        // document must NOT get its own shadowed wrapper when inheriting from already-patched Document.prototype
         expect(Object.prototype.hasOwnProperty.call(document, 'createElement')).toBe(false);
 
         const img = document.createElement('img') as HTMLImageElement;
@@ -1691,7 +1673,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     });
 
     it('BUG-25: isolates inline literal MediaListCollection queries, conflicts, and multi-root queries from canonical :{}:<selHash> keys', () => {
-      // 1. Inline literal args for another user without variables
       const inlineOther = {
         query: 'query { MediaListCollection(userName: "OtherUser", type: MANGA) { lists { name } } }',
         variables: {}
@@ -1705,7 +1686,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         `rpc:MediaListCollection:MANGA:otheruser:{}:${inlineSelHash}`
       );
 
-      // 2. Conflicting inline literal vs variables must NOT emit canonical :{}:<selHash>
       const conflicting = {
         query: 'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: 999, type: ANIME) { lists { name } } }',
         variables: { userId: 123, type: 'MANGA' }
@@ -1716,7 +1696,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       expect(conflictGqlKey).not.toBe(`gql:MediaListCollection:MANGA:123:{}:${inlineSelHash}`);
       expect(conflictRpcKey).not.toBe(`rpc:MediaListCollection:MANGA:123:{}:${inlineSelHash}`);
 
-      // 3. Unrecognized inline argument (status: COMPLETED) must NOT share canonical :{}:<selHash>
       const inlineFiltered = {
         query: 'query { MediaListCollection(userId: 123, type: ANIME, status: COMPLETED) { lists { name } } }',
         variables: {}
@@ -1729,7 +1708,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         `rpc:MediaListCollection:ANIME:123:{}:${inlineSelHash}`
       );
 
-      // 4. Multi-root query (fields.size > 1) must NOT share canonical :{}:<selHash>
       const multiRoot = {
         query: 'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: $userId, type: $type) { lists { name } } Viewer { id } }',
         variables: { userId: 123, type: 'ANIME' }
@@ -1748,7 +1726,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         await _boot('fastLoad');
         gmStore.set('ala_mod_fastLoad_workerUrl', 'https://anilist.co/app.worker.js');
 
-        // Populate gqlStore via fetch
         mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ data: { Media: { id: 12345 } } }));
         await window.fetch('https://graphql.anilist.co', {
           method: 'POST',
@@ -1758,7 +1735,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         await flushAsync();
         expect(flStore.size).toBeGreaterThan(0);
 
-        // Populate rpcCache, userMap, idToUserMap, learned, pausedUntil
         flRpcCache.set('rpc:test', { time: Date.now(), msg: { ok: true } });
         extractUsersFromRpcResult({ User: { id: 4242, name: 'DisposedUser', avatar: { medium: 'x' } } });
         learned.set('anime/', { route: { shape: 'anime/', id: 1 }, reqs: [], t: Date.now() });
@@ -1778,7 +1754,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(flPausedUntil).toBe(0);
         expect(flFreshFloor).toBe(0);
         expect(flLastAuth).toBe('');
-        // Persistent coreStorage keys remain intact
         expect(gmStore.get('ala_mod_fastLoad_workerUrl', null)).toBe('https://anilist.co/app.worker.js');
       } finally {
         window.fetch = ((...args: any[]) => mockNativeFetch(...args)) as any;
@@ -1912,7 +1887,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     it('IMP-15: generates symmetric gql:/rpc: cache keys via buildQueryCacheKey and routes RPC blockers through shared isRpcBlocked', async () => {
       const stripPrefix = (k: string) => k.replace(/^(?:gql|rpc):/, '');
 
-      // 1. Canonical MediaListCollection with viewer fallback (getViewerFromWindow().id || 'me')
       const origNuxt = (window as any).__NUXT__;
       try {
         (window as any).__NUXT__ = { state: { auth: { user: { id: 55123, name: 'ViewerSelf' } } } };
@@ -1937,7 +1911,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         else (window as any).__NUXT__ = origNuxt;
       }
 
-      // 2. Non-canonical MediaListCollection (multi-root / conflicting args / filtered) keeps symmetric non-:{} suffix
       const nonCanonicalCases = [
         {
           query: 'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: $userId, type: $type) { lists { name } } Viewer { id } }',
@@ -1961,7 +1934,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(stripPrefix(g)).toBe(stripPrefix(r));
       }
 
-      // 3. Taxonomy, Viewer, and Generic queries match across makeKey and rpcKey
       const taxQuery = 'query { GenreCollection MediaTagCollection { id name } }';
       const gqlTax = makeKey({ url: '/graphql', headers: new Headers() }, { query: taxQuery, variables: {} });
       const rpcTax = rpcKey(['/graphql', taxQuery, {}, {}]);
@@ -1992,7 +1964,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       ]);
       expect(gqlGeneric).toBe(rpcGeneric);
 
-      // 4. Shared isRpcBlocked handles CoreHooks blockers, __ALFL_RPC_BLOCK__, and isolates errors
       const pageWin = window as any;
       const unregHookBlocker = CoreHooks.blockRpc((q, v) => q.includes('BlockedOp') && v?.page === 3);
       try {
@@ -2012,7 +1983,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         delete pageWin.__ALFL_RPC_BLOCK__;
       }
 
-      // Verify Worker postMessage also honors CoreHooks blocker via shared isRpcBlocked
       const origWorker = window.Worker;
       const posted: any[] = [];
       class MockBlockWorker extends EventTarget {
@@ -2068,7 +2038,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       try {
         mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ data: { Page: { media: [] } } }));
 
-        // 1. Network miss: upstream returns empty, interceptor patches response + emits patched payload
         const missRes = await window.fetch('https://graphql.anilist.co', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2079,7 +2048,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         ]);
         expect(mockNativeFetch).toHaveBeenCalledTimes(1);
 
-        // 2. RAM cache HIT: still passes through interceptor without hitting network again
         const hitRes = await window.fetch('https://graphql.anilist.co', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2095,7 +2063,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(responseEvents[0].data.Page.media).toHaveLength(1);
         expect(responseEvents[1].data.Page.media).toHaveLength(1);
 
-        // 3. Removing interceptor leaves cached upstream snapshot intact
         unsubIntercept();
         const plainHit = await window.fetch('https://graphql.anilist.co', {
           method: 'POST',
@@ -2177,7 +2144,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
           ]
         };
 
-        // 1. Live Worker RPC miss
         worker.postMessage({ ...searchRpc, id: 'char-1' });
         await vi.advanceTimersByTimeAsync(10);
         await Promise.resolve();
@@ -2188,7 +2154,6 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(received[0].result.entities.page['search-char'].pageData).toEqual([417]);
         expect(received[0].result.entities.character['417'].name.userPreferred).toBe('Lelouch Lamperouge');
 
-        // 2. Cached Worker RPC hit
         worker.postMessage({ ...searchRpc, id: 'char-2' });
         await vi.advanceTimersByTimeAsync(10);
         await Promise.resolve();

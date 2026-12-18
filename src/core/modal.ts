@@ -15,11 +15,19 @@ const modalStack: Array<{ close: () => void }> = [];
 let scrollLockCount = 0;
 let savedOverflow: string | null = null;
 
+/**
+ * Checks whether any modal or registered overlay is currently on the LIFO stack.
+ * @returns `true` if at least one overlay is active.
+ */
 export function hasActiveModal(): boolean {
   return modalStack.length > 0;
 }
 
-/** Acquires a ref-counted document scroll lock and returns an idempotent release function. */
+/**
+ * Acquires a ref-counted scroll lock on `document.documentElement.style.overflow`.
+ * Restores the prior inline overflow value only when the final lock is released.
+ * @returns Idempotent release function for this lock.
+ */
 export function acquireScrollLock(): CleanupFn {
   if (scrollLockCount === 0 && typeof document !== 'undefined' && document.documentElement) {
     savedOverflow = document.documentElement.style.overflow;
@@ -42,7 +50,12 @@ export function acquireScrollLock(): CleanupFn {
   };
 }
 
-/** Registers a modal overlay on the shared LIFO Escape stack for top-of-stack coordination. */
+/**
+ * Pushes an overlay entry onto the shared LIFO Escape stack (used by modals and the settings panel)
+ * so Escape closes only the topmost overlay.
+ * @param onEscape Close handler associated with this overlay entry.
+ * @returns Handle with `isTop()` check and idempotent `dispose()`.
+ */
 export function registerModalOverlay(onEscape: () => void): { isTop: () => boolean; dispose: CleanupFn } {
   const entry = { close: onEscape };
   modalStack.push(entry);
@@ -60,7 +73,12 @@ export function registerModalOverlay(onEscape: () => void): { isTop: () => boole
   };
 }
 
-/** Creates an inert already-closed ModalHandle when a modal cannot be mounted. */
+/**
+ * Builds an inert, pre-aborted `ModalHandle` with disconnected dummy elements when a modal cannot mount.
+ * @param id Modal ID to expose on the dead handle.
+ * @param onError Optional error sink for immediate `onCleanup` failures.
+ * @returns Non-interactive aborted modal handle.
+ */
 export function createDeadModalHandle(id: string, onError?: (err: unknown) => void): ModalHandle {
   const dead = document.createElement('div');
   const ac = new AbortController();
@@ -109,11 +127,18 @@ const MODAL_CSS = `
   .ala-core-sheet .ala-icon-btn:hover{background:rgba(var(--color-text-lighter),.14);color:rgb(var(--color-text))}
 `;
 
+/**
+ * Mounts an accessible, Escape-stacked modal dialog with ref-counted scroll locking and scoped cleanups.
+ * Evicts any open modal with the same normalized ID.
+ * @param opts Modal configuration, HTML content, styles, and close callback.
+ * @returns Mounted modal handle, or a dead handle if `document.body` is missing.
+ */
 export function createModal(opts: ModalOptions): ModalHandle {
   const modalId = prefixAlaId(opts.id?.trim() || `modal-${++fallbackSeq}`);
   const selector = `#${modalId}`;
   const existingClose = activeModals.get(modalId);
   if (existingClose) {
+    // Run full close() so the evicted modal's listeners, styles, scroll lock, and onClose fire cleanly.
     existingClose();
   }
   if (!document.body) {
@@ -161,6 +186,7 @@ export function createModal(opts: ModalOptions): ModalHandle {
   const close = () => {
     if (closed) return;
     closed = true;
+    // Abort before draining cleanups and onClose so handlers observe signal.aborted === true.
     modalAc.abort();
     cleanupResources();
     opts.onClose?.();
@@ -212,6 +238,7 @@ export function createModal(opts: ModalOptions): ModalHandle {
     overlayHandle = registerModalOverlay(close);
     releaseScrollLock = acquireScrollLock();
 
+    // Capture phase ensures Escape closes the top modal before page shortcuts intercept it.
     document.addEventListener('keydown', onKey, true);
     backdrop.querySelector('.ala-core-close')?.addEventListener('click', close);
     backdrop.addEventListener('click', (e) => {
@@ -276,7 +303,12 @@ function bindModalAbortSignal(
   return false;
 }
 
-/** Opens a stacked, non-blocking confirmation dialog resolving to `true` only on confirm. */
+/**
+ * Opens a non-blocking confirmation modal.
+ * @param opts Message string or full confirmation dialog options.
+ * @param modalFactory Modal constructor override; defaults to `createModal`.
+ * @returns Resolves `true` if confirmed, or `false` on cancel, dismiss, or abort.
+ */
 export function openConfirmModal(
   opts: string | ConfirmOptions,
   modalFactory: (modalOpts: ModalOptions) => ModalHandle = createModal
@@ -337,11 +369,17 @@ export function openConfirmModal(
         }
       });
     }
+    // Default focus to Cancel for destructive actions to prevent accidental Enter confirmation.
     (normalized.danger ? cancelBtn : okBtn)?.focus?.();
   });
 }
 
-/** Opens a stacked, non-blocking alert dialog resolving when acknowledged or dismissed. */
+/**
+ * Opens a non-blocking alert modal.
+ * @param opts Message string or full alert dialog options.
+ * @param modalFactory Modal constructor override; defaults to `createModal`.
+ * @returns Resolves when acknowledged, dismissed, or aborted.
+ */
 export function openAlertModal(
   opts: string | AlertOptions,
   modalFactory: (modalOpts: ModalOptions) => ModalHandle = createModal

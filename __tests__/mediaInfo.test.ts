@@ -62,6 +62,7 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
     history.replaceState({}, '', '/manga/10');
     await bootModuleForTest('mediaInfo');
 
+    // Clear the 500ms initial render delay scheduled on route entry.
     vi.advanceTimersByTime(600);
     await flushMicrotasks();
 
@@ -277,16 +278,13 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
     panel1.querySelector<HTMLButtonElement>('.ala-mi-save')!.click();
     await flushMicrotasks(2);
 
-    // Navigate to /anime/2 while save(1) is still in-flight
     history.pushState({}, '', '/anime/2');
     expect(document.getElementById('ala-mediaInfo-panel')).toBeNull();
 
-    // Even after route timer fires while saving is true, rendering must not be dropped
     vi.advanceTimersByTime(700);
     await flushMicrotasks();
     expect(document.getElementById('ala-mediaInfo-panel')).toBeNull();
 
-    // Finish save(1) — /anime/2 should immediately render
     resolveSave({ score: 7, progress: 3, status: 'CURRENT', completedAt: null });
     await flushMicrotasks();
 
@@ -332,7 +330,6 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
     expect(saveBtn.classList.contains('is-saved')).toBe(true);
     expect(saveBtn.textContent).toBe('Saved');
 
-    // Now test renderConnect 3000ms timer cancellation on route exit
     authSpy.mockReturnValue(false);
     getSpy.mockClear();
     history.pushState({}, '', '/anime/31');
@@ -437,7 +434,6 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
       });
     });
 
-    // 1. Route exit aborts pending media.get
     history.replaceState({}, '', '/anime/50');
     await bootModuleForTest('mediaInfo');
     vi.advanceTimersByTime(600);
@@ -451,7 +447,6 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
     expect(getSignal?.aborted).toBe(true);
     await flushMicrotasks();
 
-    // 2. Route exit aborts pending viewer() read in render()
     history.pushState({}, '', '/anime/51');
     vi.advanceTimersByTime(600);
     await flushMicrotasks();
@@ -464,7 +459,6 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
     expect(viewerSignal?.aborted).toBe(true);
     await flushMicrotasks();
 
-    // 3. save() uses ctx.api so it survives quick navigation until module disposal
     history.pushState({}, '', '/anime/52');
     vi.advanceTimersByTime(600);
     await flushMicrotasks();

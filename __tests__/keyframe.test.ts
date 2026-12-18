@@ -64,8 +64,8 @@ describe('keyframe module (BUG-72)', () => {
     await bootModuleForTest('keyframe');
     expect(registerSpy).toHaveBeenCalledWith(LINK_SEL);
 
-    // Flush initial DOM setup before observing internal mutations
     await Promise.resolve();
+    // Advance past Core.onBodyMutation's 50ms debounce.
     await vi.advanceTimersByTimeAsync(60);
 
     const mutSpy = vi.fn();
@@ -77,7 +77,6 @@ describe('keyframe module (BUG-72)', () => {
       await vi.advanceTimersByTimeAsync(60);
       expect(mutSpy).not.toHaveBeenCalled();
 
-      // Navigating away tears down the route mount and its ownUi registration
       history.pushState({}, '', '/anime/1');
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(60);
@@ -120,7 +119,6 @@ describe('keyframe module (BUG-72)', () => {
     await bootModuleForTest('keyframe');
     expect(createdAnchors).toHaveLength(1);
 
-    // Simulate 5 Vue re-renders replacing .filters and detaching the previous anchor
     for (let i = 0; i < 5; i++) {
       renderFilters(true);
       await Promise.resolve();
@@ -136,7 +134,6 @@ describe('keyframe module (BUG-72)', () => {
 
     expect(createdAnchors).toHaveLength(6);
 
-    // Navigating away must not iterate over detached anchors to remove route-scoped listeners
     removeListenerSpy.mockClear();
     history.pushState({}, '', '/home');
 
