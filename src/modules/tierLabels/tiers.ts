@@ -1,5 +1,7 @@
+/** Marker attribute on the hidden `.score` probe element so our own scanner ignores it. */
 export const PROBE_ATTR = 'data-ala-probe';
 
+/** Score bracket definition on a normalized 0–100 scale. */
 export interface TierConfig {
   min: number;
   max: number;
@@ -8,6 +10,7 @@ export interface TierConfig {
   textColor: string;
 }
 
+/** Default S+ through F tier brackets on a 0–100 scale. */
 export const DEFAULT_TIERS: TierConfig[] = [
   { min: 95, max: 100, label: 'S+', color: '#FFD700', textColor: '#000000' },
   { min: 85, max: 94.9, label: 'S', color: '#ff7f00', textColor: '#FFFFFF' },
@@ -18,6 +21,13 @@ export const DEFAULT_TIERS: TierConfig[] = [
   { min: 0, max: 40.9, label: 'F', color: '#666666', textColor: '#FFFFFF' }
 ];
 
+/**
+ * Finds the first matching `TierConfig` for a normalized 0–100 `rating`.
+ * Falls back to a `+-0.05` tolerance pass to catch floating-point gaps between adjacent brackets (e.g. `94.95`).
+ * @param rating Normalized score on a 0–100 scale.
+ * @param tiers Ordered tier brackets to test from first to last.
+ * @returns Matching `TierConfig`, or `null` for non-positive, non-finite, or unmatched ratings.
+ */
 export function getTier(rating: number, tiers: TierConfig[]): TierConfig | null {
   if (rating <= 0 || !Number.isFinite(rating)) return null;
   for (const tier of tiers) {
@@ -60,15 +70,18 @@ const NAMED_COLOR_HEX: Record<string, string | null> = {
   transparent: null
 };
 
+/**
+ * Validates a CSS color string using fast syntax/named-color checks and browser `CSS.supports`/`Option` fallbacks.
+ * @param color Candidate CSS color value.
+ * @returns `true` if `color` is recognized as valid CSS color syntax.
+ */
 export function isValidColor(color: string): boolean {
   if (typeof color !== 'string') return false;
   const s = color.trim();
   if (!s) return false;
 
-  // Hex: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
   if (/^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return true;
 
-  // Functional CSS: rgb(), rgba(), hsl(), hsla()
   if (/^(rgb|hsl)a?\(\s*[\d.%\s,/+-]+\s*\)$/i.test(s)) return true;
 
   if (Object.prototype.hasOwnProperty.call(NAMED_COLOR_HEX, s.toLowerCase())) return true;
@@ -128,6 +141,11 @@ function hslToRgb(h: number, sPct: number, lPct: number): [number, number, numbe
   return [hue2rgb(hue + 1 / 3) * 255, hue2rgb(hue) * 255, hue2rgb(hue - 1 / 3) * 255];
 }
 
+/**
+ * Converts hex, named, `rgb(a)`, or `hsl(a)` CSS colors to `#rrggbb` for `<input type="color">`.
+ * @param color CSS color expression to convert.
+ * @returns Lowercase `#rrggbb` string, or `null` for `transparent` or unsupported formats.
+ */
 export function cssColorToHex(color: string): string | null {
   const s = (color || '').trim();
   if (!s) return null;
@@ -177,6 +195,11 @@ export function cssColorToHex(color: string): string | null {
   return null;
 }
 
+/**
+ * Expands 3-digit `#rgb` shorthand to lowercase `#rrggbb`.
+ * @param color CSS color string.
+ * @returns Normalized `#rrggbb` value for 3/6-digit hex inputs, or trimmed `color` unchanged.
+ */
 export function normalizeHexColor(color: string): string {
   const s = (color || '').trim();
   const m3 = s.match(/^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/);
@@ -195,6 +218,11 @@ export interface ValidationResult {
   tiers?: TierConfig[];
 }
 
+/**
+ * Validates an unknown tier array, rounding bounds to 2 decimals and normalizing 3/6-digit hex colors.
+ * @param input Candidate tier configuration value.
+ * @returns Validation result containing sanitized `tiers` or an `error` message.
+ */
 export function validateTiers(input: any): ValidationResult {
   if (!Array.isArray(input)) {
     return { valid: false, error: 'Tiers configuration must be an array.' };

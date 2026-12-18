@@ -9,12 +9,18 @@ import {
   type SortDir
 } from './data';
 
+/**
+ * Disables and removes AniList's Vue infinite-scroll `.scroller` sentinel(s) once the full
+ * comparison table is built, preventing background pagination requests and scroll listeners.
+ * @param listContainer Optional container whose parent scopes the `.scroller` query.
+ */
 export function disableNativeScrollers(listContainer?: HTMLElement): void {
   const root = listContainer?.parentElement || listContainer || document;
   root.querySelectorAll<HTMLElement>('.scroller').forEach((el) => {
     try {
       const v = (el as any).__vue__;
       if (v) {
+        // Unbind window/container listeners and mark the parent component complete before destroying.
         if (typeof v.check === 'function') {
           window.removeEventListener('scroll', v.check);
           window.removeEventListener('resize', v.check);
@@ -34,6 +40,10 @@ export function disableNativeScrollers(listContainer?: HTMLElement): void {
   });
 }
 
+/**
+ * Samples the computed RGB of AniList's `--color-blue` header background so sortable column
+ * hover highlights pick a contrasting dark or light overlay regardless of theme.
+ */
 function updateHeaderHoverColor(): void {
   const testEl = document.createElement('div');
   testEl.style.color = 'rgb(var(--color-blue))';
@@ -54,6 +64,13 @@ function updateHeaderHoverColor(): void {
   document.documentElement.style.setProperty('--ala-header-hover-bg', hoverBg);
 }
 
+/**
+ * Updates a sortable header cell's inner label and active sort arrow without clobbering sibling structure.
+ * @param el Header cell element.
+ * @param baseText Original label text before sort glyphs.
+ * @param isActive Whether this column is currently sorted.
+ * @param activeDir Active sort direction when `isActive` is `true`.
+ */
 function renderHeaderContent(
   el: HTMLElement,
   baseText: string,
@@ -90,6 +107,14 @@ function renderHeaderContent(
   }
 }
 
+/**
+ * Marks Title, Your Score, and Other Score header cells as sortable and syncs the active ▲/▼ arrow.
+ * @param titleEl Title column header cell.
+ * @param yourScoreEl Viewer score column header cell.
+ * @param otherScoreEl Other user's score column header cell.
+ * @param activeCol Currently sorted column.
+ * @param activeDir Currently active sort direction.
+ */
 export function updateSortArrows(
   titleEl: HTMLElement | null,
   yourScoreEl: HTMLElement | null,
@@ -108,6 +133,7 @@ export function updateSortArrows(
   for (const [el, col] of items) {
     if (!el) continue;
     el.classList.add('ala-sortable-header');
+    // Stash the original text before injecting ▲/▼ so cleanup and re-renders never duplicate arrows.
     if (!(el as any)._alaBaseText) {
       (el as any)._alaBaseText = cleanHeaderText(el.textContent || '');
     }
@@ -116,12 +142,19 @@ export function updateSortArrows(
   }
 }
 
+/**
+ * Shows entries where both users' normalized statuses are enabled in `state.activeStatuses`.
+ * @param state Compare view state holding `activeStatuses`.
+ * @param listContainer Container holding the rows and empty-state placeholder.
+ * @param entries Row elements to show or hide.
+ */
 export function applyFilter(state: CompareState, listContainer: HTMLElement, entries: HTMLElement[]): void {
   let visibleCount = 0;
   for (const el of entries) {
     const d = getEntryData(el);
     const show = state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
 
+    // Toggle class instead of inline display so responsive CSS rules remain intact.
     el.classList.toggle('ala-hidden', !show);
     el.style.display = '';
 
@@ -142,6 +175,14 @@ export function applyFilter(state: CompareState, listContainer: HTMLElement, ent
   }
 }
 
+/**
+ * Sorts `entries` in place and re-appends them inside `isMutatingDOM` to suppress observer feedback.
+ * @param state Compare view state providing the `isMutatingDOM` guard.
+ * @param listContainer Target table container receiving the reordered rows.
+ * @param entries Row elements to sort and re-append.
+ * @param col Column to sort by.
+ * @param dir Sort direction.
+ */
 export function applySort(
   state: CompareState,
   listContainer: HTMLElement,
@@ -171,6 +212,12 @@ export function applySort(
   }
 }
 
+/**
+ * Updates per-status entry counts (counting each row once per unique status) and the mobile active badge.
+ * @param state Compare view state holding `activeStatuses`.
+ * @param sidebar Sidebar element containing count spans and active badge.
+ * @param entries Row elements to aggregate.
+ */
 export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, entries: HTMLElement[]): void {
   const counts: Record<string, number> = {
     Completed: 0,
@@ -200,10 +247,19 @@ export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, en
   }
 }
 
+/**
+ * Hides AniList's native `.no-results` placeholder while our full-list fetch is in flight.
+ * @param suppressed Whether to suppress the native empty placeholder.
+ */
 export function setNativeEmptySuppressed(suppressed: boolean): void {
   document.documentElement?.classList.toggle('ala-compare-suppress-native-empty', suppressed);
 }
 
+/**
+ * Shows or removes the main-column loading spinner while waiting for the full comparison table.
+ * @param compareRoot Native `.compare` root element.
+ * @param loading Whether loading state should be displayed.
+ */
 export function setMainLoadingState(compareRoot: HTMLElement | null, loading: boolean): void {
   const main =
     compareRoot?.closest<HTMLElement>('.ala-compare-main') ||
@@ -237,6 +293,11 @@ export function setMainLoadingState(compareRoot: HTMLElement | null, loading: bo
   }
 }
 
+/**
+ * Displays or clears the secondary loading status indicator inside the sidebar filter card.
+ * @param sidebar Sidebar element hosting the indicator.
+ * @param text Status message to display, or `null` to remove the indicator.
+ */
 export function setLoadIndicator(sidebar: HTMLElement, text: string | null): void {
   let indicator = sidebar.querySelector<HTMLElement>('#ala-compare-load-indicator');
   if (!text) {
@@ -272,6 +333,12 @@ function triggerFilterUpdate(state: CompareState, sidebar: HTMLElement, fallback
   applyFilter(state, target, currentEntries);
 }
 
+/**
+ * Toggles or switches the active sort column/direction and re-sorts the active compare table.
+ * @param state Mutable compare view state.
+ * @param col Column clicked by the user.
+ * @param fallback Fallback container if `#ala-compare-table` is not mounted.
+ */
 export function triggerSort(state: CompareState, col: SortCol, fallback?: HTMLElement): void {
   if (state.activeSortCol === col) {
     state.activeSortDir = state.activeSortDir === 'asc' ? 'desc' : 'asc';
@@ -291,6 +358,11 @@ export function triggerSort(state: CompareState, col: SortCol, fallback?: HTMLEl
   applySort(state, target, currentEntries, state.activeSortCol, state.activeSortDir);
 }
 
+/**
+ * Tears down injected compare UI, aborts any in-flight load, detaches header listeners,
+ * and unwraps the native `.compare` element back into its original parent.
+ * @param state Mutable compare view state to reset and clean up.
+ */
 export function cleanupCompareView(state: CompareState): void {
   if (state.prefetchRelease) {
     state.prefetchRelease();
@@ -364,6 +436,14 @@ export function cleanupCompareView(state: CompareState): void {
   state.lastProcessedCount = -1;
 }
 
+/**
+ * Renders the sidebar status filter `<details>` card once and binds checkbox/bulk actions.
+ * Uses `<details>` so mobile viewports collapse into a dropdown while desktop stays pinned open.
+ * @param rc Route context used to register the resize listener.
+ * @param state Mutable compare view state.
+ * @param sidebar Sidebar element to populate.
+ * @param compareRoot Native `.compare` fallback container.
+ */
 function renderSidebarCard(
   rc: RouteContext,
   state: CompareState,
@@ -399,6 +479,7 @@ function renderSidebarCard(
     </details>
   `;
 
+  // Prevent desktop users from accidentally collapsing the sidebar card via summary click.
   const details = sidebar.querySelector<HTMLDetailsElement>('.ala-compare-card');
   sidebar.querySelector('.ala-compare-card-title')?.addEventListener('click', (e) => {
     if (window.innerWidth > 850) {
@@ -407,6 +488,7 @@ function renderSidebarCard(
     }
   });
 
+  // Sync open/closed state only when crossing the 850px breakpoint so manual mobile toggles persist.
   let isDesktop = window.innerWidth > 850;
   const syncDetailsOpen = () => {
     if (!details) return;
@@ -440,6 +522,11 @@ function renderSidebarCard(
   });
 }
 
+/**
+ * Locates the Title, Your Score, and Other Score cells within AniList's `.entry.header` row.
+ * @param header Table header row element.
+ * @returns Object containing the matched header cells, or `null` values when missing.
+ */
 function findCompareHeaders(header: HTMLElement | null) {
   const headerCells = header ? (Array.from(header.children) as HTMLElement[]) : [];
   if (headerCells.length < 3) {
@@ -460,6 +547,16 @@ function findCompareHeaders(header: HTMLElement | null) {
   return { titleHeader, yourScoreHeader, otherScoreHeader };
 }
 
+/**
+ * Wraps AniList's native `.compare` table with the sidebar filter layout, binds sortable
+ * column headers, normalizes empty native scores, and kicks off `onReadyToLoad`.
+ * @param rc Route context for lifecycle-bound listeners.
+ * @param state Mutable compare view state.
+ * @param compareRoot Native `.compare` table element.
+ * @param header Table header row element, if present.
+ * @param entries Initial native row elements.
+ * @param onReadyToLoad Callback invoked when full-list loading should begin.
+ */
 export function setupCompareView(
   rc: RouteContext,
   state: CompareState,
@@ -469,6 +566,7 @@ export function setupCompareView(
   onReadyToLoad: (compareRoot: HTMLElement, sidebar: HTMLElement) => void
 ): void {
   if (header) {
+    // Wrap native status header text in .ala-header-label to match our custom table header styling.
     header.querySelectorAll<HTMLElement>('.status').forEach((statusEl) => {
       if (!statusEl.querySelector('.ala-header-label')) {
         const text = statusEl.textContent?.trim() || '';
@@ -539,6 +637,7 @@ export function setupCompareView(
   }
   compareRoot.dataset.alaCompareInit = 'true';
 
+  // AniList leaves 0/unscored cells blank in native compare rows; normalize to '0' for alignment.
   entries.forEach((el) => {
     el.querySelectorAll<HTMLElement>('.score').forEach((scoreEl) => {
       const text = scoreEl.textContent?.trim();

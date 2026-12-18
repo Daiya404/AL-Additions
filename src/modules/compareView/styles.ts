@@ -1,3 +1,7 @@
+/**
+ * Stylesheet for Compare View layout, sticky sidebar filter card, sortable column headers,
+ * cover thumbnails, loading/empty placeholders, and mobile dropdown breakpoints (<=850px / <=760px).
+ */
 export const COMPARE_CSS = `
       .content.container.ala-compare-page-container {
         padding-left: 18px !important;

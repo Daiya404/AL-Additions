@@ -48,6 +48,10 @@ import { reconcile, fallbackPatch, describePatch, malKey, PROGRESS_KEYS } from '
 import { resolveTargets, dedupeTargets, runPool, rememberId, cachedId } from './targets';
 
 let syncConfirm: ((opts: ConfirmOptions) => Promise<boolean>) | null = null;
+/**
+ * Registers the non-blocking confirm dialog provider from the sync panel UI.
+ * @param confirm Dialog callback returning whether the user confirmed, or `null` to clear.
+ */
 export function setSyncConfirm(confirm: ((opts: ConfirmOptions) => Promise<boolean>) | null): void {
   syncConfirm = confirm;
 }
@@ -57,9 +61,13 @@ const makeMalOpts = (signal?: AbortSignal): MalCallOptions => ({
   signal
 });
 
+/** Interval (7 days in ms) after which an incremental sync promotes to a full library compare. */
 const FULL_COMPARE_MS = 7 * 86400e3;
+/** Circuit-breaker failure threshold before aborting the remaining sync run. */
 const BREAKER_MAX_TRIPS = 3;
+/** Backoff (10 min in ms) before auto-sync retries after a transient failure. */
 const RETRY_AFTER_FAILURE_MS = 10 * 60e3;
+/** Matches user/own anime or manga list URLs while excluding `/compare` sub-views. */
 export const LIST_PATH_RE = /^\/(?:user\/([^/]+)\/)?(anime|manga)list(?:\/(?!compare(?:\/|$)).*)?$/i;
 
 const onAniList = (): boolean => location.hostname === 'anilist.co';
@@ -86,6 +94,15 @@ const toEntry = (row: any, media: any): AniListSyncEntry => {
   };
 };
 
+/**
+ * Fetches AniList list entries modified at or after `since`, paging descending
+ * by `UPDATED_TIME_DESC` up to 400 pages.
+ * @param userId AniList user ID whose list to fetch.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param since Lower bound `updatedAt` watermark in epoch seconds.
+ * @param signal Optional abort signal to cancel paging mid-flight.
+ * @returns Entries updated at or after `since`.
+ */
 export async function alFetchIncremental(
   userId: number,
   type: SyncMediaType,
@@ -112,6 +129,16 @@ export async function alFetchIncremental(
   return out;
 }
 
+/**
+ * Fetches the user's entire AniList `MediaListCollection` in 500-entry chunks,
+ * deduplicating entries across custom lists and throwing on malformed responses
+ * so partial results can never trigger Exact Match deletions.
+ * @param userId AniList user ID whose collection to fetch.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param api AniList GraphQL client; defaults to the module `syncApi`.
+ * @param signal Optional abort signal to cancel chunk fetching mid-flight.
+ * @returns Deduplicated list entries for the full library.
+ */
 export async function alFetchAll(
   userId: number,
   type: SyncMediaType,
@@ -134,6 +161,7 @@ export async function alFetchAll(
     for (const list of c.lists) {
       for (const row of list.entries || []) {
         const e = toEntry(row, row.media);
+        // Custom lists on AniList can repeat the same media entry across multiple lists.
         if (!e.mediaId || seen.has(e.mediaId)) continue;
         seen.add(e.mediaId);
         out.push(e);
@@ -153,8 +181,18 @@ function checkSyncCancel(signal?: AbortSignal): void {
   }
 }
 
+// HTTP 400, 404, and JSON API 403 are permanent rejections; Cloudflare HTML 403s remain retryable.
 const isTransient = (e: any): boolean => !(e && (e.status === 400 || e.status === 404 || (e.status === 403 && !e.html)));
 
+/**
+ * Pushes a single entry patch to MAL through the circuit breaker, applying
+ * `fallbackPatch` on HTTP 400 and recording residual/permanent rejections in `settled`.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param job Resolved sync job carrying the AniList entry, target MAL ID, and patch payload.
+ * @param mal Current MAL list map keyed by MAL ID, updated in place on success.
+ * @param c Counters updated with push, transient, or permanent outcomes.
+ * @param signal Optional abort signal to cancel the request or backoff wait.
+ */
 export async function pushJob(
   type: SyncMediaType,
   { entry, malId, patch }: SyncJob,
@@ -208,6 +246,7 @@ export async function pushJob(
     const applied = Object.fromEntries(Object.entries(sent).map(([k, v]) => [malKey(k), v]));
     const echoed = stored && typeof stored === 'object' ? stored : {};
     mal[malId] = { ...base, ...applied, ...echoed };
+    // Check if MAL normalized/dropped fields; if so, suppress identical diffs for this updatedAt.
     const residual = stored ? reconcile(type, entry, mal[malId]) : {};
     if (residual && Object.keys(residual).length) {
       settled.data[malId] = [entry.updatedAt, JSON.stringify(residual), Date.now()];
@@ -239,6 +278,7 @@ export async function pushJob(
       );
       settled.data[malId] = [entry.updatedAt, 'dead', Date.now()];
       settled.save();
+      // Mark broken AniList idMal links as bad so target resolution falls back to title/search.
       if (e.status === 404) rememberId(type, entry.mediaId, 0, malId);
     }
   } finally {
@@ -246,6 +286,15 @@ export async function pushJob(
   }
 }
 
+/**
+ * Diffs resolved targets against MAL state, skipping unchanged and suppressed (`settled`) entries.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param targets Deduplicated AniList-to-MAL targets to inspect.
+ * @param mal Current MAL list map keyed by MAL ID.
+ * @param c Counters updated with skipped, unchanged, and settled tallies.
+ * @param signal Optional abort signal checked between targets.
+ * @returns Jobs with non-empty, unsuppressed MAL update patches.
+ */
 export function planJobs(
   type: SyncMediaType,
   targets: SyncTarget[],
@@ -280,6 +329,16 @@ export function planJobs(
   return jobs;
 }
 
+/**
+ * Runs a complete sync pass for one media type: fetches AniList and MAL lists,
+ * processes confirmed Exact Match deletions, resolves and pushes diffs, and
+ * (on full passes) cleans up orphaned MAL entries under strict safety guards.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param userId AniList user ID being synced.
+ * @param full When `true`, forces a full library comparison instead of an incremental fetch.
+ * @param signal Optional abort signal to stop the pass early.
+ * @returns `{ ok: true }` only when zero transient errors occurred.
+ */
 export async function syncType(
   type: SyncMediaType,
   userId: number,
@@ -319,6 +378,7 @@ export async function syncType(
       }
 
       if (!fullPass) {
+        // Incremental fetches omit unchanged entries, so verify directly with AniList before deleting on MAL.
         if (!syncApi) {
           c.transient++;
           log(`${label}: skipping pending deletion for "${p.title}" — AniList client unavailable.`, 'warn');
@@ -409,6 +469,7 @@ export async function syncType(
   checkSyncCancel(signal);
 
   if (isExact && fullPass) {
+    // Guard against wiping MAL entries whenever target resolution had transient failures, conflicts, or unmatched titles.
     if (c.transient > 0 || c.conflicts > 0 || c.unmatched > 0) {
       const reasons = [
         c.transient > 0 ? `${c.transient} lookup/update failure(s)` : '',
@@ -421,6 +482,7 @@ export async function syncType(
       );
     } else {
       const protectedMalIds = new Set(targets.map((t) => t.malId));
+      // Protect AniList-Only (malId: 0) entries using both idMal and cached idmap so they stay untouched on MAL.
       for (const entry of entries) {
         if (!entry.mediaId) continue;
         const ov = getOverride(entry.mediaId);
@@ -434,6 +496,7 @@ export async function syncType(
         .map(Number)
         .filter((id) => id > 0 && !protectedMalIds.has(id));
 
+      // Circuit-breaker cap against upstream API bugs returning a truncated AniList library.
       const MAX_AUTO_DELETE_LIMIT = 10;
       if (orphanedMalIds.length > MAX_AUTO_DELETE_LIMIT) {
         log(
@@ -495,11 +558,21 @@ export async function syncType(
   return { ok };
 }
 
+/**
+ * Determines the media type for the current AniList list URL.
+ * @returns `ANIME` or `MANGA` on list routes, or `null` elsewhere (including `/compare`).
+ */
 export const currentListType = (): SyncMediaType | null => {
   const m = location.pathname.match(LIST_PATH_RE);
   return m ? (m[2].toUpperCase() as SyncMediaType) : null;
 };
 
+/**
+ * Prompts for confirmation before an initial sync when the user uses AniList's
+ * `POINT_10_DECIMAL` score format (since MAL truncates/rounds to integers).
+ * @param signal Optional abort signal passed to viewer lookup and the confirm dialog.
+ * @returns `true` if decimal scores do not apply or the user confirms; `false` otherwise.
+ */
 export async function confirmDecimalScores(signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return false;
   const v = await tryOr(() => syncApi?.viewer(false, { signal }) ?? Promise.resolve(null));
@@ -517,6 +590,7 @@ export async function confirmDecimalScores(signal?: AbortSignal): Promise<boolea
     round: '7.4 → 7 and 7.5 → 8',
     floor: '7.4 → 7 and 7.5 → 7'
   };
+  // Track open confirm dialogs so background auto-sync backs off until the user responds.
   openConfirmCount++;
   try {
     return await syncConfirm({
@@ -542,6 +616,13 @@ let activeRunSeq = 0;
 let startingSync = false;
 let openConfirmCount = 0;
 
+/**
+ * Orchestrates a sync run across the requested media types: acquires the cross-tab
+ * lock, checks account identity, runs `syncType` concurrently, and unwinds lock/status
+ * only if the run's epoch and sequence token still own the active lifecycle.
+ * @param types Media types to sync; defaults to both `ANIME` and `MANGA`.
+ * @param opts Run options (`full` forces a full comparison; `signal` cancels the run).
+ */
 export async function runSync(
   types: SyncMediaType[] = [...TYPES],
   opts: { full?: boolean; signal?: AbortSignal } = {}
@@ -559,6 +640,7 @@ export async function runSync(
   syncStatus.syncing = true;
   syncStatus.cancelled = false;
   if (!(await acquireLock(myEpoch))) {
+    // Only reset shared flags if this invocation was not superseded during lock acquisition.
     if (myEpoch === syncEpoch && myRunId === activeRunSeq) {
       syncStatus.syncing = false;
       notifyState();
@@ -589,6 +671,7 @@ export async function runSync(
     if (myEpoch !== syncEpoch || signal?.aborted) return;
     const account = `${viewer.id}:${me.id}`;
     const prev = syncStore.get<string | null>('sync_account', null);
+    // Reset watermarks and suppression caches if either linked account changed.
     if (prev && prev !== account) {
       log('Connected account changed. Resetting sync watermarks and per-account suppression state.', 'warn');
       resetAccountState();
@@ -599,6 +682,7 @@ export async function runSync(
     const results = await Promise.allSettled(
       types.map((t) =>
         syncType(t, viewer.id, !!opts.full, runAc.signal).catch((err: any) => {
+          // Abort sibling syncType immediately on auth/abort/cancel so it stops issuing requests.
           if (err?.auth || err?.abort || err?.cancelled) {
             runAc.abort();
           }
@@ -635,6 +719,7 @@ export async function runSync(
     if (!e.auth && !syncStatus.cancelled) syncStore.set('sync_retry_at', Date.now() + RETRY_AFTER_FAILURE_MS);
   } finally {
     if (signal) signal.removeEventListener('abort', onCallerAbort);
+    // Guard final cleanup by epoch + runId so an older disposed run cannot clobber a newer hot-reloaded run.
     if (myEpoch === syncEpoch && myRunId === activeRunSeq) {
       for (const t of types) {
         stores[t].ids.save();
@@ -649,6 +734,10 @@ export async function runSync(
   }
 }
 
+/**
+ * Triggers a user-initiated sync for the current list's type (or both types outside list pages).
+ * @param signal Optional abort signal cancelling the confirmation prompt or sync run.
+ */
 export async function startManualSync(signal?: AbortSignal): Promise<void> {
   if (syncStatus.syncing || startingSync || signal?.aborted) return;
   startingSync = true;
@@ -666,6 +755,10 @@ export async function startManualSync(signal?: AbortSignal): Promise<void> {
   }
 }
 
+/**
+ * Clears cached ID/suppression maps and launches a full library comparison across both media types.
+ * @param signal Optional abort signal cancelling the confirmation prompt or sync run.
+ */
 export async function fullResync(signal?: AbortSignal): Promise<void> {
   if (syncStatus.syncing || startingSync || signal?.aborted) return;
   startingSync = true;
@@ -683,6 +776,10 @@ export async function fullResync(signal?: AbortSignal): Promise<void> {
   }
 }
 
+/**
+ * Checks auto-sync schedules and failure retry windows, starting `runSync` for any due types.
+ * @param signal Optional abort signal forwarded to the scheduled sync run.
+ */
 export function maybeAutoSync(signal?: AbortSignal): void {
   if (
     signal?.aborted ||

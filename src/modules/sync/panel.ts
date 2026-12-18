@@ -99,6 +99,12 @@ const buildPanelCss = (sel: string): string => `
 const ui = { manual: false, showLogs: false };
 let progressTimer: CleanupFn | null = null;
 
+/**
+ * Updates the sync progress bar and rate-limit countdown, throttling non-forced
+ * updates to 120ms so high-frequency `markDone` calls do not thrash the DOM.
+ * @param force When `true`, renders immediately and bypasses the 120ms throttle.
+ * @param targetEl Panel element to update; defaults to the currently mounted element.
+ */
 export function updateProgressUI(force = false, targetEl?: PanelElement | null): void {
   if (!panelCtx || panelCtx.signal.aborted) return;
   if (!force) {
@@ -125,6 +131,11 @@ export function updateProgressUI(force = false, targetEl?: PanelElement | null):
   }
 }
 
+/**
+ * Renders or clears the live 1s API rate-limit countdown inside `panelEl`,
+ * storing the timer disposer on `panelEl._limitCancel` for unmount cleanup.
+ * @param panelEl Mounted sync panel element to update, or `null` to skip.
+ */
 export function renderRateLimitWarning(panelEl: PanelElement | null): void {
   if (!panelEl || !panelEl.isConnected || panelCtx?.signal.aborted) return;
   const now = Date.now();
@@ -299,11 +310,13 @@ function renderPanelTo(panelEl: PanelElement): void {
   renderRateLimitWarning(panelEl);
 }
 
+/** Re-renders the currently mounted sync panel in place. */
 export function renderPanel(): void {
   const panelEl = activeMount?.el() ?? null;
   if (panelEl) renderPanelTo(panelEl);
 }
 
+// Suppress auto-sync while a manual sync/resync confirmation modal is open.
 const tryAutoSync = (signal?: AbortSignal): void => {
   if (!pendingConfirm) maybeAutoSync(signal);
 };
@@ -345,6 +358,7 @@ const ACTIONS: Record<string, () => void> = {
     try {
       await startManualSync(ctxRef.signal);
     } finally {
+      // Compare ctxRef so a hot-reloaded instance is unaffected by an older disposed async chain.
       if (panelCtx === ctxRef) {
         pendingConfirm = false;
         if (!ctxRef.signal.aborted && !syncStatus.syncing) {
@@ -412,6 +426,7 @@ function decodeOwner(raw: string): string {
   }
 }
 
+// Anchor below AniList's list sidebar controls ("Random List Entry" button or "Sort" section).
 function findPanelAnchor(): HTMLElement | null {
   const shuffle = document.querySelector<HTMLElement>('[title*="Random List Entry" i], [aria-label*="Random List Entry" i]');
   if (shuffle) return shuffle.parentElement || shuffle;
@@ -431,6 +446,7 @@ function isOwnList(): boolean {
   if (!m) return false;
   const me = panelCtx?.session.username || '';
   if (!me && panelCtx?.api.hasAuth() && !selfLookup) {
+    // Hydrate username once when __NUXT__ / storage hasn't populated session.username yet.
     selfLookup = true;
     const ctxRef = panelCtx;
     void tryOr(() => ctxRef.api.viewer())
@@ -463,10 +479,16 @@ function createPanelEl(): PanelElement {
   return panelEl;
 }
 
+/** Triggers an immediate mount/repair check for the active list-route sync panel. */
 export function mountPanel(): void {
   activeMount?.refresh();
 }
 
+/**
+ * Initializes the AniList list-page sync panel: wires MAL log/toast sinks,
+ * progress/state listeners, periodic auto-sync checks, and route-scoped mounting.
+ * @param ctx Feature context providing account, API, UI, interval, route, and cleanup hooks.
+ */
 export function initSyncPanel(ctx: FeatureContext<true, 'mal'>): void {
   panelCtx = ctx;
   pendingConfirm = false;

@@ -37,6 +37,7 @@ const isNonEmptyValue = (val: unknown): boolean => {
 const PINNED_FIRST = ['Sync', 'General'];
 const PINNED_LAST = ['Advanced'];
 
+// Fallback host when `showPanel()` or `initSettingsPage()` is invoked without a runtime module host.
 const NOOP_HOST: ModuleHost = {
   reload: () => {},
   getStatus: () => ({ active: false }),
@@ -428,6 +429,13 @@ function hasCollapsibleTransition(el: HTMLElement): boolean {
   });
 }
 
+/**
+ * Wires CSS `grid-template-rows` expand/collapse transitions onto `<details class="ala-section-dropdown">`
+ * elements, deferring `details.open = false` until the collapse transition finishes.
+ *
+ * @param panel Settings panel root element containing dropdown sections.
+ * @returns Cleanup function that cancels pending collapse timers and listeners.
+ */
 function initDropdownAnimations(panel: HTMLElement): CleanupFn {
   const cleanups: CleanupFn[] = [];
   panel.querySelectorAll<HTMLDetailsElement>('details.ala-section-dropdown').forEach((details) => {
@@ -455,6 +463,7 @@ function initDropdownAnimations(panel: HTMLElement): CleanupFn {
 
       if (willExpand) {
         details.open = true;
+        // Force a layout reflow before adding `.is-open` so the 0fr -> 1fr grid transition animates.
         void collapsible.offsetHeight;
         details.classList.add('is-expanded');
         collapsible.classList.add('is-open');
@@ -482,6 +491,7 @@ function initDropdownAnimations(panel: HTMLElement): CleanupFn {
         if (ev.propertyName && ev.propertyName !== 'grid-template-rows') return;
         finishCollapse();
       };
+      // Fallback timer ensures `details.open` clears if `transitionend` is suppressed or interrupted.
       const fallbackTimer = setTimeout(finishCollapse, 300);
       collapsible.addEventListener('transitionend', onTransitionEnd);
       collapseCleanup = () => {
@@ -503,6 +513,7 @@ function standaloneNoteHtml(f: RegisteredFeature): string {
   return `<b>Standalone ${esc(name)} detected.</b> This feature is now built into AL Additions, so you no longer need the separate script. The built-in version is switched off while the standalone script is installed. Your setting is kept and applies again once you uninstall it.${extra}`;
 }
 
+/** Closes the settings panel modal if open, running registered cleanups and releasing scroll lock. */
 export function closePanel(): void {
   const b = document.getElementById('ala-settings-backdrop') as
     | (HTMLElement & { _onKey?: (e: KeyboardEvent) => void; _onFocus?: () => void; _onCleanup?: () => void })
@@ -528,6 +539,11 @@ export function closePanel(): void {
   }
 }
 
+/**
+ * Opens the AL Additions settings dialog, binding live module state, JSON editors, and backup controls.
+ *
+ * @param host Runtime module host for status tracking, reloads, and standalone probes (defaults to `NOOP_HOST`).
+ */
 export function showPanel(host: ModuleHost = NOOP_HOST): void {
   if (!document.body) return;
   if (document.getElementById('ala-settings-backdrop')) return;
@@ -584,6 +600,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
 
   const resolveEffectiveStatuses = (enabledMap: Record<string, boolean>): Record<string, ModuleStatus> => {
     const statuses = { ...host.resolveStagedStates(enabledMap) };
+    // Treat runtime-crashed modules as inactive so disabling them does not trigger a false reload prompt.
     for (const f of features) {
       if (!enabledMap[f.id]) continue;
       const live = host.getStatus(f.id);
@@ -591,6 +608,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
         statuses[f.id] = { active: false, reason: 'error', error: live.error };
       }
     }
+    // Propagate `dep-unavailable` transitively across `dependsOn` chains.
     let propagated = true;
     while (propagated) {
       propagated = false;
@@ -620,6 +638,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
 
   let baseline = snapshotInitial();
 
+  // Recompute only `baseline.statuses` when async standalone probes settle so unapplied user edits in `baseline.vals` stay intact.
   const refreshBaselineStatuses = () => {
     const enabledMap: Record<string, boolean> = {};
     for (const f of features) {
@@ -678,6 +697,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
     controls().forEach((el) => {
       const r = getRow(el.dataset.key);
       if (!r) return;
+      // Standalone-paused toggles are forced unchecked in the UI; keep the user's underlying preference untouched.
       if (el.dataset.standaloneLocked) return;
       const val = TYPES[r.type].normalize(TYPES[r.type].read(el), r);
       const serialized = JSON.stringify(val);
@@ -707,6 +727,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
       }
     }
 
+    // Escalate to a full page reload if any modified active module has an active dependent requiring reload.
     if (!needsPageReload && affectedActiveIds.length > 0) {
       const dependentsOf = new Map<string, RegisteredFeature[]>();
       for (const f of features) {
@@ -860,6 +881,8 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
     return effectiveOn;
   };
 
+      // Sync the 2-tier Developer Mode checkboxes to/from the hidden JSON `[data-key="debug"]` input
+      // so Save, Reset, and Backup treat debug preferences uniformly.
   const syncDebugHiddenFromCheckboxes = () => {
     const hidden = panel.querySelector<HTMLInputElement>(`input[data-key="${DEV_MODE_DEF.debugKey}"]`);
     if (!hidden) return;
@@ -1038,6 +1061,8 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
       let activeSessionModals = 0;
       let editorPending = false;
 
+      // Track unmanaged DOM overlays appended to `document.body` during editor execution
+      // (excluding the settings backdrop and persistent toast container) for fallback cleanup on `closePanel()`.
       const recordMutationOverlays = (records: MutationRecord[]) => {
         for (const rec of records) {
           for (const node of Array.from(rec.addedNodes)) {
@@ -1101,6 +1126,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
         },
         onModalClose: () => {
           activeSessionModals = Math.max(0, activeSessionModals - 1);
+          // Dispose only once both all modals and any pending async `editor()` promise have settled.
           if (activeSessionModals === 0 && !editorPending) {
             disposeSession();
           }
@@ -1115,6 +1141,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
             if (sessionDisposed || !panel.isConnected) return;
             const normalized = TYPES.json.normalize(nextValue, r);
             TYPES.json.write(inputEl, normalized);
+            // Check emptiness on the normalized value so stripped/invalid payloads do not auto-enable the feature.
             if (Boolean(r.autoEnableParentWhenNonEmpty) && isNonEmptyValue(normalized)) {
               const card = inputEl.closest<HTMLElement>('.ala-feature');
               const mainToggle = card?.querySelector<HTMLInputElement>('.ala-row--main input[type="checkbox"][data-key]');
@@ -1221,6 +1248,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
     controls().forEach((el) => {
       const r = getRow(el.dataset.key);
       if (!r) return;
+      // Standalone-paused toggles are forced unchecked in the UI; keep the user's underlying preference untouched.
       if (el.dataset.standaloneLocked) return;
       TYPES[r.type].write(el, r.def);
     });
@@ -1457,6 +1485,7 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
     activeEditorSessions.clear();
     for (const el of editorOverlays) {
       try {
+        // Prefer the overlay's own close handler / Escape key before falling back to raw DOM removal.
         if (el.isConnected) {
           el.querySelector<HTMLElement>('[aria-label="Close"]')?.click();
         }
@@ -1477,6 +1506,11 @@ export function showPanel(host: ModuleHost = NOOP_HOST): void {
   panel.focus();
 }
 
+/**
+ * Mounts the floating mobile settings launcher button onto `document.body` if missing.
+ *
+ * @param host Runtime module host passed to `showPanel` on click (defaults to `NOOP_HOST`).
+ */
 export function ensureLauncher(host: ModuleHost = NOOP_HOST): void {
   if (!document.body) return;
   if (document.getElementById('ala-settings-mobile-launcher')) return;
@@ -1493,12 +1527,18 @@ export function ensureLauncher(host: ModuleHost = NOOP_HOST): void {
   document.body.appendChild(b);
 }
 
+/**
+ * Injects the `AL Additions` sidebar link into AniList's `/settings` navigation container.
+ *
+ * @param host Runtime module host passed to `showPanel` on click (defaults to `NOOP_HOST`).
+ */
 export function installSidebar(host: ModuleHost = NOOP_HOST): void {
   if (!document.body) return;
   if (document.getElementById('ala-settings-nav-section')) return;
   if (!findExactText('Profile')) return;
   const dev = findExactText('Developer');
   if (!dev) return;
+  // Walk up from AniList's "Developer" nav item until reaching the multi-link nav group wrapper.
   let nav: HTMLElement | null = dev.parentElement;
   while (nav && nav !== document.body && nav.children.length <= 1) nav = nav.parentElement;
   if (!nav || nav === document.body || !nav.parentElement) return;
@@ -1516,6 +1556,12 @@ export function installSidebar(host: ModuleHost = NOOP_HOST): void {
   nav.parentElement.insertBefore(section, nav.nextSibling);
 }
 
+/**
+ * Initializes settings page integration (styles, sidebar entry, mobile launcher, and SPA route cleanup).
+ *
+ * @param host Runtime module host forwarded to the settings UI (defaults to `NOOP_HOST`).
+ * @returns Idempotent disposer for lifecycle teardown.
+ */
 export function initSettingsPage(host: ModuleHost = NOOP_HOST): CleanupFn {
   let disposed = false;
   const disposeStyle = addStyle('ala-settings-style', CSS);

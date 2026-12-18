@@ -10,18 +10,22 @@ const settingsLog = createCoreLogger('settings');
 export const BACKUP_VERSION = 1;
 export const BACKUP_FILENAME = 'al-additions.settings';
 
-export const MAGIC_PLAIN = new Uint8Array([0x41, 0x4c, 0x41, 0x53]); // 'ALAS' (AL Additions Settings)
-export const MAGIC_ENCRYPTED = new Uint8Array([0x41, 0x4c, 0x41, 0x45]); // 'ALAE' (AL Additions Encrypted)
+/** Binary magic header `"ALAS"` for unencrypted deflate-raw v1 backups. */
+export const MAGIC_PLAIN = new Uint8Array([0x41, 0x4c, 0x41, 0x53]);
+/** Binary magic header `"ALAE"` for PBKDF2 + AES-GCM encrypted deflate-raw v1 backups. */
+export const MAGIC_ENCRYPTED = new Uint8Array([0x41, 0x4c, 0x41, 0x45]);
 export const FORMAT_VERSION = 1;
 export const SALT_LENGTH = 16;
 export const IV_LENGTH = 12;
 
+/** Base64-encoded cryptographic envelope used by legacy JSON encrypted backups. */
 export interface CryptoEnvelope {
   salt: string;
   iv: string;
   ciphertext: string;
 }
 
+/** Legacy JSON backup schema (v1). */
 export interface BackupPayloadV1 {
   version: 1;
   encrypted: boolean;
@@ -30,6 +34,7 @@ export interface BackupPayloadV1 {
   crypto?: CryptoEnvelope;
 }
 
+/** Summary of applied settings and credentials returned by `importBackup` / `applyVersion1Settings`. */
 export interface ImportResult {
   applied: number;
   secretsApplied: number;
@@ -46,6 +51,11 @@ function isPlainObject(value: unknown): value is Record<string, any> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * Rejects non-plain-object roots and unsupported backup schema versions.
+ *
+ * @param payload Parsed backup payload candidate.
+ */
 function validateBackupPayloadEnvelope(payload: unknown): asserts payload is Record<string, any> {
   if (!isPlainObject(payload)) {
     throw new Error('Invalid backup file: root must be an object.');
@@ -58,6 +68,14 @@ function validateBackupPayloadEnvelope(payload: unknown): asserts payload is Rec
   }
 }
 
+/**
+ * Extracts the settings map from a parsed backup payload.
+ * When `version` or `data` is present, requires `data` to be a plain object instead of falling back
+ * to the outer envelope (so `{ version: 1, data: null }` is rejected).
+ *
+ * @param payload Parsed backup JSON root.
+ * @returns Settings data map.
+ */
 function extractBackupPayloadData(payload: unknown): Record<string, any> {
   validateBackupPayloadEnvelope(payload);
 
@@ -71,6 +89,7 @@ function extractBackupPayloadData(payload: unknown): Record<string, any> {
   return payload;
 }
 
+// Validate account secret values generically: `*_at` timestamps are finite numbers >= 0; tokens are non-empty strings.
 function isValidSecretValue(key: string, value: unknown): boolean {
   if (key.endsWith('_at')) {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -109,6 +128,7 @@ function matchesMagic(bytes: Uint8Array, magic: Uint8Array): boolean {
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
   const len = bytes.byteLength;
+  // Chunk `fromCharCode.apply` in 8 KiB slices to avoid call-stack limits on large buffers.
   for (let i = 0; i < len; i += 8192) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192) as any);
   }
@@ -150,6 +170,13 @@ async function deriveAesKey(password: string, salt: Uint8Array): Promise<CryptoK
   );
 }
 
+/**
+ * Encrypts `plaintext` with a random 16-byte salt, 12-byte IV, PBKDF2-SHA256 (100k iterations), and AES-256-GCM.
+ *
+ * @param plaintext UTF-8 string to encrypt.
+ * @param password Passphrase used to derive the AES key.
+ * @returns Base64-encoded cryptographic envelope.
+ */
 export async function encryptData(plaintext: string, password: string): Promise<CryptoEnvelope> {
   const salt = window.crypto.getRandomValues(new Uint8Array(16));
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
@@ -167,6 +194,13 @@ export async function encryptData(plaintext: string, password: string): Promise<
   };
 }
 
+/**
+ * Decrypts a base64 `CryptoEnvelope` produced by `encryptData`.
+ *
+ * @param cryptoData Envelope containing base64 `salt`, `iv`, and `ciphertext`.
+ * @param password Passphrase used during encryption.
+ * @returns Decrypted UTF-8 plaintext.
+ */
 export async function decryptData(cryptoData: CryptoEnvelope, password: string): Promise<string> {
   const salt = base64ToUint8(cryptoData.salt);
   const iv = base64ToUint8(cryptoData.iv);
@@ -180,6 +214,12 @@ export async function decryptData(cryptoData: CryptoEnvelope, password: string):
   return new TextDecoder().decode(decryptedBuffer);
 }
 
+/**
+ * Compresses bytes or UTF-8 text using `deflate-raw` via `CompressionStream`.
+ *
+ * @param data Raw bytes or UTF-8 string to compress.
+ * @returns Compressed `deflate-raw` bytes.
+ */
 export async function compressDeflateRaw(data: Uint8Array | string): Promise<Uint8Array> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
   const stream = new Blob([bytes as unknown as BufferSource]).stream().pipeThrough(new CompressionStream('deflate-raw'));
@@ -187,11 +227,23 @@ export async function compressDeflateRaw(data: Uint8Array | string): Promise<Uin
   return new Uint8Array(buffer);
 }
 
+/**
+ * Decompresses `deflate-raw` bytes to a UTF-8 string.
+ *
+ * @param data Compressed `deflate-raw` payload.
+ * @returns Decompressed UTF-8 text.
+ */
 export async function decompressDeflateRaw(data: Uint8Array): Promise<string> {
   const stream = new Blob([data as unknown as BufferSource]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   return await new Response(stream).text();
 }
 
+/**
+ * Compresses bytes or UTF-8 text using `gzip` via `CompressionStream`.
+ *
+ * @param data Raw bytes or UTF-8 string to compress.
+ * @returns Compressed `gzip` bytes.
+ */
 export async function compressGzip(data: Uint8Array | string): Promise<Uint8Array> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
   const stream = new Blob([bytes as unknown as BufferSource]).stream().pipeThrough(new CompressionStream('gzip'));
@@ -199,11 +251,27 @@ export async function compressGzip(data: Uint8Array | string): Promise<Uint8Arra
   return new Uint8Array(buffer);
 }
 
+/**
+ * Decompresses `gzip` bytes to a UTF-8 string.
+ *
+ * @param data Compressed `gzip` payload.
+ * @returns Decompressed UTF-8 text.
+ */
 export async function decompressGzip(data: Uint8Array): Promise<string> {
   const stream = new Blob([data as unknown as BufferSource]).stream().pipeThrough(new DecompressionStream('gzip'));
   return await new Response(stream).text();
 }
 
+/**
+ * Serializes current settings (and optionally account secrets) into a binary v1 backup.
+ * Produces `ALAE` (AES-GCM encrypted) when a non-empty password is provided, or `ALAS` (plain deflate-raw)
+ * when omitted/empty. Rejects whitespace-only passwords and requires a password when `includeSecrets` is true.
+ *
+ * @param includeSecrets Include connected account tokens and expiry metadata.
+ * @param password Optional encryption passphrase (required when `includeSecrets` is `true`).
+ * @param overrides Unsaved setting values to serialize in place of stored values.
+ * @returns Binary v1 backup payload.
+ */
 export async function createBackup(
   includeSecrets: boolean,
   password?: string,
@@ -259,6 +327,12 @@ export async function createBackup(
   }
 }
 
+/**
+ * Exports unencrypted, pretty-printed JSON including all settings and account secrets (Developer Mode only).
+ *
+ * @param overrides Unsaved setting values to serialize in place of stored values.
+ * @returns Pretty-printed JSON backup string.
+ */
 export function createRawBackup(overrides?: Record<string, any>): string {
   const data = collectBackupData(true, overrides);
 
@@ -272,6 +346,12 @@ export function createRawBackup(overrides?: Record<string, any>): string {
   return JSON.stringify(plainPayload, null, 2);
 }
 
+/**
+ * Triggers a browser download for the serialized backup bytes and revokes the temporary object URL.
+ *
+ * @param bytes Binary backup payload to download.
+ * @param filename Suggested download filename (defaults to `BACKUP_FILENAME`).
+ */
 export function downloadBackupFile(bytes: Uint8Array, filename = BACKUP_FILENAME): void {
   const blob = new Blob([bytes as unknown as BufferSource], { type: 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
@@ -284,6 +364,14 @@ export function downloadBackupFile(bytes: Uint8Array, filename = BACKUP_FILENAME
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/**
+ * Validates and applies an imported v1 settings/secrets map to storage.
+ * Always purges ephemeral AniList session keys and ignores prototype properties; throws if zero
+ * recognized settings or valid secrets were present.
+ *
+ * @param data Plain object mapping setting or account secret keys to imported values.
+ * @returns Counts of applied settings and credentials.
+ */
 export function applyVersion1Settings(data: Record<string, any>): ImportResult {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error('Backup data is invalid or empty.');
@@ -406,6 +494,14 @@ async function handleLegacyJsonBackup(jsonText: string, promptPassword: Password
   return applyVersion1Settings(extractBackupPayloadData(payload));
 }
 
+/**
+ * Imports settings from an encrypted `ALAE` binary backup, plain `ALAS` binary backup,
+ * legacy GZIP payload, or UTF-8 JSON backup, prompting for a password when encrypted.
+ *
+ * @param fileInput Raw backup bytes or UTF-8 JSON text.
+ * @param customPromptPassword Optional password prompt override (defaults to `promptPasswordModal`).
+ * @returns Import counts, or `{ cancelled: true }` if the user dismisses the password prompt.
+ */
 export async function importBackup(
   fileInput: Uint8Array | string,
   customPromptPassword?: PasswordPromptFn
@@ -434,6 +530,7 @@ export async function importBackup(
       }));
 
   if (matchesMagic(bytes, MAGIC_ENCRYPTED)) {
+    // Header (5B) + salt (16B) + IV (12B) + minimum 16B AES-GCM authentication tag.
     if (bytes.length < 5 + SALT_LENGTH + IV_LENGTH + 16) {
       throw new Error('Invalid encrypted backup file: file is truncated.');
     }
@@ -535,6 +632,12 @@ export async function importBackup(
   return handleLegacyJsonBackup(jsonText, promptPassword);
 }
 
+/**
+ * Reads a browser `File` into a `Uint8Array`, falling back to `FileReader` when `arrayBuffer()` is unavailable.
+ *
+ * @param file File selected by the user.
+ * @returns Raw file bytes.
+ */
 export async function readFileAsBytes(file: File): Promise<Uint8Array> {
   if (typeof file.arrayBuffer === 'function') {
     return new Uint8Array(await file.arrayBuffer());

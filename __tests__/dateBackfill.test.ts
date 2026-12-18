@@ -285,6 +285,7 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
 
   afterEach(() => {
     disposeFeature("dateBackfill");
+    // Restore default Core API/session singletons after per-test mock injection.
     configureCoreServices({
       api: anilistApiClient,
       session: AniList.session,
@@ -468,6 +469,7 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
 
     const backdrop = openBackfillModal();
     expect(capturedOverlayTypes.filter((t) => t !== "click")).toEqual(["input", "change"]);
+    // Expect 2 click listeners: ctx.modal()'s backdrop close handler + dateBackfill's [data-act] delegator.
     expect(capturedOverlayTypes.filter((t) => t === "click").length).toBe(2);
 
     const removeListenerSpy = vi.spyOn(backdrop, "removeEventListener");
@@ -655,7 +657,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     applyBtn.click();
     await flushMicrotasks(2);
 
-    // Every action and selection control must be disabled mid-apply
     expect(applyBtn.disabled).toBe(true);
     expect(primaryBtn.disabled).toBe(true);
     expect(backBtn.disabled).toBe(true);
@@ -663,7 +664,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(selectConfirmedBtn.disabled).toBe(true);
     expect(checkboxes.every((cb) => cb.disabled)).toBe(true);
 
-    // Synthetic checkbox/bulk-select/action events mid-apply must not re-enable buttons or launch overlapping work
     checkboxes[1].checked = true;
     checkboxes[1].dispatchEvent(new Event("change", { bubbles: true }));
     toggleAllBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -679,11 +679,9 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(toggleAllBtn.disabled).toBe(true);
     expect(selectConfirmedBtn.disabled).toBe(true);
     expect(checkboxes.every((cb) => cb.disabled)).toBe(true);
-    // 1 activity query + 1 in-flight SaveMediaListEntry mutation only
     expect(mockQuery).toHaveBeenCalledTimes(2);
     expect(backdrop.querySelector('[data-role="results"]')).not.toBeNull();
 
-    // Finish apply and verify controls unlock cleanly via finally
     applyDeferred.resolve({ SaveMediaListEntry: { id: 401 } });
     await flushMicrotasks(10);
 
@@ -702,14 +700,12 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(postBackBtn.disabled).toBe(false);
     expect(postToggleAllBtn.disabled).toBe(false);
     expect(remainingCb.disabled).toBe(false);
-    expect(applyBtn.disabled).toBe(true); // 0 selected left
+    expect(applyBtn.disabled).toBe(true);
 
-    // Selecting the remaining assumed entry re-enables Apply Selected after apply finishes
     remainingCb.checked = true;
     remainingCb.dispatchEvent(new Event("change", { bubbles: true }));
     expect(applyBtn.disabled).toBe(false);
 
-    // Non-abort rejection also unlocks isApplying cleanly in finally
     mockQuery.mockRejectedValueOnce(new Error("Save failed"));
     applyBtn.click();
     await flushMicrotasks(10);
@@ -728,7 +724,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
   it("BUG-44: forwards modal.signal and scanAbort.signal to ctx.api calls and handles HttpClient aborts cleanly", async () => {
     const toastErrorSpy = vi.spyOn(toastModule, "toastError");
 
-    // 1. resolveUserId passes modal.signal to viewer() and handles AbortError on modal close
     mockSession.userId = null;
     const viewerDeferred = deferred<{ id: number } | null>();
     mockViewer.mockReturnValueOnce(viewerDeferred.promise);
@@ -745,7 +740,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     await flushMicrotasks(8);
     expect(toastErrorSpy).not.toHaveBeenCalled();
 
-    // 2. Targeted scan passes scanAbort.signal to getMediaList + ACTIVITY_PAGE_QUERY, aborted by ← Modes without closing modal
     mockSession.userId = 42;
     mockGetMediaList.mockResolvedValue({
       allEntries: [
@@ -779,7 +773,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(listSignal.aborted).toBe(false);
     expect(scanQuerySignal.aborted).toBe(false);
 
-    // Pause between pages so ← Modes is enabled, then click ← Modes to abort scanAbort without closing modal
     backdrop2.querySelector<HTMLButtonElement>('[data-act="primary-action"]')!.click();
     targetedQueryDeferred.resolve({
       Page: {
@@ -797,7 +790,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(toastErrorSpy).not.toHaveBeenCalled();
     expect(backdrop2.querySelector('[data-act="scan-full"]')).not.toBeNull();
 
-    // 3. Full Feed Scan passes scanAbort.signal and aborts cleanly on modal close
     const feedQueryDeferred = deferred<any>();
     mockQuery.mockReturnValueOnce(feedQueryDeferred.promise);
     backdrop2.querySelector<HTMLButtonElement>('[data-act="scan-full"]')!.click();
@@ -812,7 +804,6 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     await flushMicrotasks(8);
     expect(toastErrorSpy).not.toHaveBeenCalled();
 
-    // 4. runApply passes modal.signal to SAVE_ENTRY_MUTATION and handles Request aborted cleanly
     mockQuery.mockResolvedValueOnce({
       Page: {
         pageInfo: { hasNextPage: false, lastPage: 1 },
@@ -916,11 +907,9 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     backdrop.querySelector<HTMLButtonElement>('[data-act="scan-fast"]')!.click();
     await flushMicrotasks(12);
 
-    // Page 1 completed; scan is now sleeping 5000ms before page 2
     expect(mockQuery).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(1);
 
-    // Clicking Pause wakes sleepInterruptible immediately without waiting 5000ms
     const primaryBtn = backdrop.querySelector<HTMLButtonElement>('[data-act="primary-action"]')!;
     expect(primaryBtn.textContent).toBe("Pause");
     primaryBtn.click();
@@ -931,13 +920,11 @@ describe("dateBackfill modal lifecycle, abort guards & ASC ingestion (BUG-69, BU
     expect(backdrop.querySelector('[data-role="status"]')?.textContent).toContain("Paused (Fast Scan)");
     expect(mockQuery).toHaveBeenCalledTimes(1);
 
-    // Resuming fetches page 2 and completes scan
     primaryBtn.click();
     await flushMicrotasks(12);
     expect(mockQuery).toHaveBeenCalledTimes(2);
     expect(backdrop.querySelector('[data-role="status"]')?.textContent).toContain("Fast Scan complete");
 
-    // Closing modal while sleepInterruptible is sleeping cancels timer immediately with no error toast
     mockQuery.mockReset();
     mockQuery.mockResolvedValueOnce({
       Page: {

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 async function loadFreshAniList() {
   vi.resetModules();
   const limiterMod = await import('../src/utils/limiter');
+  // Bypass rate-limiter waits across tests so network/cache races execute deterministically.
   vi.spyOn(limiterMod.RateLimiter.prototype, 'acquire').mockResolvedValue(undefined);
   const [bus, helpers, anilist] = await Promise.all([
     import('../src/core/bus'),
@@ -627,6 +628,7 @@ describe('AniList API — B1-15: FastLoadCacheBridge fault isolation', () => {
     const fetchMock = vi.fn();
     window.fetch = fetchMock as any;
 
+    // Simulate a broken or Xray-restricted FastLoad Map whose property/method lookups throw.
     const throwingMap = new Proxy(new Map(), {
       get() {
         throw new Error('corrupt map');
@@ -1401,6 +1403,7 @@ describe('AniList API — Session peek(), getters, recordHint() & document-start
       scoreFormat: null
     });
 
+    // Simulate `@run-at document-start` before `document.body` exists.
     const origBody = document.body;
     Object.defineProperty(document, 'body', { value: null, configurable: true });
     try {
@@ -1748,7 +1751,6 @@ describe('AniList API — IMP-05: Waiter-isolated AbortSignal propagation & canc
     const fetchMock = vi.fn();
     window.fetch = fetchMock as any;
 
-    // Pre-aborted signal rejects without fetching
     const preAc = new AbortController();
     preAc.abort();
     await expect(
@@ -1756,7 +1758,6 @@ describe('AniList API — IMP-05: Waiter-isolated AbortSignal propagation & canc
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Shared exact + superset/subset entity waiters: aborting A leaves B alive
     let resolveFirst!: (res: Response) => void;
     let firstInitSignal: AbortSignal | undefined;
     fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => {
@@ -1788,7 +1789,6 @@ describe('AniList API — IMP-05: Waiter-isolated AbortSignal propagation & canc
     const resB = await pB;
     expect(resB.Media.title.romaji).toBe('Alive');
 
-    // When all waiters abort, shared fetch signal aborts and inflight entry is evicted cleanly
     let secondInitSignal: AbortSignal | undefined;
     fetchMock
       .mockImplementationOnce((_url: string, init: RequestInit) => {
@@ -1888,27 +1888,23 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
       )
       .mockResolvedValueOnce(jsonRes({ data: { MediaListCollection: makeMlcPayload(500, 'Alice', 303) } }));
 
-    // Minimal partial query caches MediaListCollection:ANIME:500 with incomplete fields
     await anilist.AniList.query(
       'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: $userId, type: $type) { lists { entries { id } } } }',
       { userId: 500, type: 'ANIME' }
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Partial query with >12 fields (isSuperset heuristic true) but still missing required fields like completedAt/media.title.native
     await anilist.AniList.query(
       'query ($userId: Int, $type: MediaType) { MediaListCollection(userId: $userId, type: $type) { user { id name } lists { name status entries { id mediaId status score progress repeat priority notes media { id format } } } } }',
       { userId: 500, type: 'ANIME' }
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // getMediaList() must bypass the incomplete entityCache record and fetch the full list
     const full = await anilist.AniList.getMediaList(500, 'ANIME');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(full.allEntries[0].mediaId).toBe(303);
     expect(full.allEntries[0].media?.title?.userPreferred).toBe('Media 303');
 
-    // Subsequent getMediaList() now hits entityCache with complete fields
     const cached = await anilist.AniList.getMediaList(500, 'ANIME');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(cached.allEntries[0].mediaId).toBe(303);
@@ -1944,7 +1940,6 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     fetchMock.mockResolvedValueOnce(jsonRes({ data: { MediaListCollection: makeMlcPayload(500, 'alice', 404) } }));
 
     const listPromise = anilist.AniList.getMediaList(500, 'ANIME');
-    // Only a single 5000 ms timeout should be scheduled across all 3 matching keys sharing one flight
     await vi.advanceTimersByTimeAsync(5000);
     const res = await listPromise;
     expect(res.allEntries[0].mediaId).toBe(404);
@@ -1952,7 +1947,6 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     const inflightTimeouts = setTimeoutSpy.mock.calls.filter((c) => c[1] === 5000);
     expect(inflightTimeouts).toHaveLength(1);
 
-    // Upstream FastLoad AbortError must fall back cleanly to /graphql when caller signal is not aborted
     rpcInflight.clear();
     const upstreamAbortFlight = {
       promise: Promise.reject(new DOMException('FastLoad yielded', 'AbortError'))
@@ -1965,7 +1959,6 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     expect(fallbackRes.allEntries[0].mediaId).toBe(505);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Caller's own AbortSignal still aborts getMediaList immediately without calling /graphql
     rpcInflight.clear();
     rpcInflight.set('rpc:MediaListCollection:ANIME:502:{}', { promise: new Promise<any>(() => {}) });
     const abortAc = new AbortController();
@@ -2014,12 +2007,10 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     window.fetch = fetchMock as any;
 
     const gqlStore = new Map<string, any>([
-      // Minimal { lists { name } } payload lacking entries array
       [
         'gql:MediaListCollection:ANIME:500:{}',
         encodeGqlSnap({ data: { MediaListCollection: { lists: [{ name: 'Watching' }] } } })
       ],
-      // Partial entry payload missing media & status
       [
         'gql:MediaListCollection:ANIME:502:{}',
         encodeGqlSnap({
@@ -2238,7 +2229,6 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     await anilist.AniList.getMediaList(500, 'ANIME');
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Base cache cannot satisfy requested extra fields -> fetches once and upgrades entityCache
     const rich = await anilist.AniList.getMediaList(500, 'ANIME', {
       mediaFields: 'genres nextAiringEpisode { episode timeUntilAiring }'
     });
@@ -2246,7 +2236,6 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     expect(rich.allEntries[0].media?.genres).toEqual(['Sci-Fi']);
     expect(rich.allEntries[0].media?.nextAiringEpisode?.episode).toBe(5);
 
-    // Upgraded cache satisfies both lean default callers and matching mediaFields callers
     await anilist.AniList.getMediaList(500, 'ANIME');
     await anilist.AniList.getMediaList(500, 'ANIME', {
       mediaFields: ['genres', 'nextAiringEpisode { episode timeUntilAiring }']
@@ -2359,14 +2348,12 @@ describe('AniList API — Cycle 2: BUG-13, BUG-14, BUG-15', () => {
     );
     window.fetch = fetchMock as any;
 
-    // 501 FastLoad entry already contains genres + relations.edges -> cache HIT, no fetch
     const hit501 = await anilist.AniList.getMediaList(501, 'ANIME', {
       mediaFields: 'genres relations { edges }'
     });
     expect(hit501.allEntries[0].media?.genres).toEqual(['Action']);
     expect(fetchMock).toHaveBeenCalledTimes(0);
 
-    // 500 FastLoad entry lacks genres -> bypasses stale cache and fetches from /graphql
     const miss500 = await anilist.AniList.getMediaList(500, 'ANIME', {
       mediaFields: 'genres relations { edges }'
     });

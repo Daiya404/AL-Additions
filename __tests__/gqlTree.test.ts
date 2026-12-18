@@ -124,7 +124,6 @@ describe('core/gqlTree: AST normalization, expansion, merging, and pruning', () 
       ['Character', normalizeCatalogSelection('Character', { name: { full: true }, favourites: true })]
     ]);
 
-    // 1. Multi-root Quick Search with aliases + explicit type argument + omitted `type` field in selection
     const quickSearchQuery = `
       query ($search: String) {
         anime: Page(perPage: 8) {
@@ -184,7 +183,6 @@ describe('core/gqlTree: AST normalization, expansion, merging, and pruning', () 
       }
     ]);
 
-    // 2. MediaListCollection(type: $type) traversal + nullable/empty fields + fragments
     const listQuery = `
       fragment MediaFields on Media {
         id
@@ -247,6 +245,7 @@ describe('core/gqlTree: AST normalization, expansion, merging, and pruning', () 
       },
       resolvedPaths: [
         'genres',
+        // Explicit null/empty parent fields still satisfy requested child paths so hydration does not re-fetch them.
         'nextAiringEpisode.airingAt',
         'nextAiringEpisode.episode',
         'tags.name',

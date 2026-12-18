@@ -4,6 +4,7 @@ import { registerModalOverlay } from '../core/modal';
 import { esc } from '../utils/helpers';
 import type { CleanupFn } from '../types';
 
+/** Configuration for the backup encryption / decryption password prompt modal. */
 export interface PasswordModalOptions {
   title: string;
   description?: string;
@@ -207,12 +208,20 @@ const EYE_OFF = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" str
 
 let activeCancel: (() => void) | null = null;
 
+/** Programmatically cancels any open password modal, resolving its promise with `null`. */
 export function closePasswordModal(): void {
   activeCancel?.();
 }
 
+/**
+ * Opens an accessible modal prompting the user for a password (optionally with confirmation).
+ *
+ * @param options Modal title, copy, labels, and validation flags.
+ * @returns Entered password string, or `null` if cancelled or if `document.body` is unavailable.
+ */
 export function promptPasswordModal(options: PasswordModalOptions): Promise<string | null> {
   return new Promise((resolve) => {
+    // Cancel any existing password modal so only one prompt is active at a time.
     activeCancel?.();
 
     if (!document.body) {
@@ -221,6 +230,7 @@ export function promptPasswordModal(options: PasswordModalOptions): Promise<stri
     }
 
     const disposeStyle = addStyle('ala-pwd-modal-style', MODAL_CSS);
+    // Prevent internal visibility/error toggles from firing `Core.onBodyMutation`.
     const disposeOwn = Core.registerOwnUi('#ala-pwd-backdrop');
 
     const existing = document.getElementById('ala-pwd-backdrop');
@@ -297,6 +307,7 @@ export function promptPasswordModal(options: PasswordModalOptions): Promise<stri
       if (e.key === 'Escape') {
         if (!overlay?.isTop()) return;
         e.preventDefault();
+        // Stop immediate propagation so underlying modals or the settings panel do not also close.
         e.stopImmediatePropagation();
         cancel();
       } else if (e.key === 'Enter') {
@@ -304,8 +315,10 @@ export function promptPasswordModal(options: PasswordModalOptions): Promise<stri
         const target = e.target;
         if (target instanceof Element) {
           if (backdrop.contains(target)) {
+            // Let focused buttons/links inside the modal handle Enter natively instead of submitting.
             if (target.closest('button, a, [role="button"]')) return;
           } else if (target !== document.body && target !== document.documentElement) {
+            // Swallow Enter on external elements (e.g. during the 50ms pre-focus window) so they do not re-trigger.
             e.preventDefault();
             e.stopPropagation();
             return;
@@ -350,6 +363,7 @@ export function promptPasswordModal(options: PasswordModalOptions): Promise<stri
         input.focus();
         return;
       }
+      // Reject whitespace-only passwords even when `allowEmpty` is true to match `createBackup()` validation.
       if (val.length > 0 && !val.trim()) {
         errBox.textContent = 'Password cannot contain only whitespace.';
         errBox.style.display = 'block';

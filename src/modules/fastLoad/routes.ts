@@ -25,6 +25,7 @@ const isIdKey = (key: string) => /^(?:id|name|userName|username|userId)$|Id$/.te
 const STATIC_ROUTE = /^\/(?:home|search\/(?:anime|manga))\/?$/;
 
 function safeDecodeURIComponent(raw: string): string {
+  // Guard against malformed percent-escapes in arbitrary anchor hrefs or paths.
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -32,6 +33,12 @@ function safeDecodeURIComponent(raw: string): string {
   }
 }
 
+/**
+ * Parses an AniList pathname (and optional query string) into a normalized route shape and target ID.
+ * @param path URL pathname.
+ * @param search Optional query string (default `''`).
+ * @returns Route descriptor with `shape` and `id`, or `null` for unsupported paths.
+ */
 export function parseRoute(path: string, search = '') {
   const parts = path
     .split('/')
@@ -50,8 +57,18 @@ export function parseRoute(path: string, search = '') {
   return null;
 }
 
+/**
+ * Parses the current page URL into a route descriptor.
+ * @returns Descriptor from `parseRoute`, or `null` if unmatched.
+ */
 export const here = () => parseRoute(win.location.pathname, win.location.search);
 
+/**
+ * Recursively checks whether an object contains an ID or username field matching `id` (or its `userMap` alias).
+ * @param value Variables object or nested value to search.
+ * @param id Target numeric ID or username.
+ * @returns `true` if a matching identifier field is found.
+ */
 export function hasPageId(value: any, id: any): boolean {
   if (!value || typeof value !== 'object') return false;
   const targetUserId = typeof id === 'string' ? userMap.get(id.toLowerCase()) : undefined;
@@ -66,6 +83,13 @@ export function hasPageId(value: any, id: any): boolean {
   });
 }
 
+/**
+ * Recursively rewrites matching ID or username fields in a GraphQL variables object in place.
+ * @param value Variables object to mutate.
+ * @param from Source ID or username to match.
+ * @param to Replacement ID or username.
+ * @returns Number of fields rewritten.
+ */
 export function replacePageId(value: any, from: any, to: any): number {
   if (!value || typeof value !== 'object') return 0;
   const fromUserId = typeof from === 'string' ? userMap.get(from.toLowerCase()) : undefined;
@@ -87,10 +111,12 @@ export function replacePageId(value: any, from: any, to: any): number {
   return count;
 }
 
+/** Persisted map of learned route shapes to their initial GraphQL request templates. */
 export const learned = new Map<string, any>();
 const ROUTES_KEY = 'routes:v4';
 const ROUTES_TTL = 30 * 86400e3;
 
+/** Timer helpers injected from `FeatureContext` so route timers auto-cancel on module disposal. */
 export interface RouteTimerApi {
   timeout: FeatureContext['timeout'];
   debounce: FeatureContext['debounce'];
@@ -120,6 +146,10 @@ function clearPendingAutoPrefetchTimers(): void {
   pendingAutoPrefetchCancels.clear();
 }
 
+/**
+ * Initializes route state and binds tracked `FeatureContext` timer utilities.
+ * @param timers Optional timeout/debounce helpers that auto-cancel on disposal.
+ */
 export function initRoutes(timers?: RouteTimerApi): void {
   routesDisposed = false;
   if (timers) {
@@ -129,6 +159,10 @@ export function initRoutes(timers?: RouteTimerApi): void {
   }
 }
 
+/**
+ * Cancels pending route/prefetch timers and optionally clears all learned route state on disposal.
+ * @param disposeTimers When `true`, drops timer bindings and clears learned/prefetched maps.
+ */
 export function cleanupRoutes(disposeTimers = false): void {
   routesDisposed = true;
   persistDebounced?.cancel();
@@ -147,11 +181,13 @@ export function cleanupRoutes(disposeTimers = false): void {
   }
 }
 
+/** Schedules a debounced flush of `learned` route templates to `coreStorage`. */
 export const persistRoutes = () => {
   if (routesDisposed) return;
   persistDebounced?.();
 };
 
+/** Restores non-expired learned route templates from `coreStorage`, filtering to valid GraphQL URLs. */
 export function loadRoutes() {
   attempt(() => {
     const raw = coreStorage?.get<any>(ROUTES_KEY, null);
@@ -182,12 +218,19 @@ let learning: { key: string; started: number; route: any; reqs: any[] } = {
   reqs: []
 };
 
+/** Resets the per-navigation query learning window when the current pathname changes. */
 export function refreshLearning() {
   const key = win.location.pathname + (STATIC_ROUTE.test(win.location.pathname) ? win.location.search : '');
   if (learning.key === key) return;
   learning = { key, started: 0, route: here(), reqs: [] };
 }
 
+/**
+ * Records an initial page GraphQL query under the active route shape within `CFG.learnWindowMs`
+ * so future visits or pointer hovers can prefetch or early-start equivalent queries.
+ * @param desc Request descriptor containing URL, headers, credentials, and mode.
+ * @param parsed Parsed GraphQL request body.
+ */
 export function rememberQuery(desc: any, parsed: any) {
   refreshLearning();
   if (!(CFG.prefetch || CFG.earlyStart) || !learning.route) return;
@@ -197,6 +240,7 @@ export function rememberQuery(desc: any, parsed: any) {
   if (!learning.route.static && !hasPageId(parsed.variables, learning.route.id)) return;
 
   const headers = Object.fromEntries(desc.headers.entries());
+  // Strip hop-by-hop headers and raw auth tokens; replay injects the live Bearer token at dispatch time.
   delete headers['content-length'];
   delete headers['host'];
   delete headers['connection'];
@@ -218,6 +262,7 @@ export function rememberQuery(desc: any, parsed: any) {
   learned.delete(learning.route.shape);
   learned.set(learning.route.shape, { route: learning.route, reqs: [...learning.reqs], t: Date.now() });
 
+  // Cross-seed anime/manga list templates so learning one list enables prefetching the sibling list.
   if (learning.route.shape === 'user/animelist') {
     const mangaReqs = learning.reqs.map((r) => ({
       ...r,
@@ -252,6 +297,13 @@ function getReplayAuthToken(): string | null {
 
 const stamps: number[] = [];
 
+/**
+ * Replays learned route queries for a target route, rewriting IDs and tagging fetches with `__alfl: 'replay'`.
+ * @param known Learned route template entry from `learned`.
+ * @param route Target parsed route descriptor.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @returns Count of replay fetches dispatched.
+ */
 export function replayRoute(known: any, route: any, yielded: () => boolean) {
   if (routesDisposed || yielded()) return 0;
   let sent = 0;
@@ -293,6 +345,10 @@ export function replayRoute(known: any, route: any, yielded: () => boolean) {
   return sent;
 }
 
+/**
+ * Dispatches learned queries immediately upon route entry when `CFG.earlyStart` is enabled.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ */
 export const triggerEarlyStart = (yielded: () => boolean) => {
   attempt(() => {
     if (routesDisposed || (navigator as any).connection?.saveData) return;
@@ -305,6 +361,12 @@ export const triggerEarlyStart = (yielded: () => boolean) => {
 const prefetched = new Map<string, number>();
 onCacheClear(() => prefetched.clear());
 
+/**
+ * Prefetches data for a hovered/pressed AniList anchor. User list URLs are routed through
+ * the Web Worker RPC prefetch path; other known entity shapes replay learned HTTP queries.
+ * @param anchor Anchor element whose `href` targets an internal AniList route.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ */
 export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
   if (routesDisposed || yielded() || coreHooks?.isPrefetchSuppressed()) return;
   const now = Date.now();
@@ -377,10 +439,16 @@ function canRunAutoPrefetch(yielded: () => boolean): boolean {
   if (routesDisposed || !CFG.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
   const now = Date.now();
   if (doc.hidden || now < pausedUntil || (navigator as any).connection?.saveData) return false;
+  // Skip `/compare` routes where AniList loads heavier multi-user list-comparison payloads.
   if (win.location.pathname.toLowerCase().includes('/compare')) return false;
   return true;
 }
 
+/**
+ * Schedules an idle-delayed auto-prefetch of relevant user anime/manga lists for the active route.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @param delay Delay in ms before starting prefetches (default `600`).
+ */
 export function scheduleAutoPrefetch(yielded: () => boolean, delay = 600) {
   autoPrefetchCancel?.();
   autoPrefetchCancel = null;
@@ -393,6 +461,11 @@ export function scheduleAutoPrefetch(yielded: () => boolean, delay = 600) {
   }, delay);
 }
 
+/**
+ * Staggers background Worker RPC prefetches for the viewed user's and/or signed-in viewer's
+ * anime/manga lists when navigating to profile or list pages.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ */
 export function autoPrefetchListsForCurrentRoute(yielded: () => boolean) {
   clearPendingAutoPrefetchTimers();
   if (!canRunAutoPrefetch(yielded)) return;
@@ -435,6 +508,7 @@ export function autoPrefetchListsForCurrentRoute(yielded: () => boolean) {
     cancel = routeTimers.timeout(() => {
       settled = true;
       pendingAutoPrefetchCancels.delete(cancel);
+      // Abort if the user navigated away before the staggered delay elapsed.
       if (routesDisposed || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
       attempt(() => prefetchWorkerList(type, userId, userName, yielded));
     }, delay);
@@ -468,6 +542,12 @@ export function autoPrefetchListsForCurrentRoute(yielded: () => boolean) {
   }
 }
 
+/**
+ * Installs capture-phase pointer hover (dwell-debounced) and pointerdown prefetch listeners.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @param listen Event registration helper (defaults to `addEventListener`).
+ * @param timeout Timeout helper for dwell debouncing (defaults to route timers).
+ */
 export function installPointerPrefetch(
   yielded: () => boolean,
   listen: (t: EventTarget, type: string, fn: any, opts?: any) => void = (t, type, fn, opts) =>

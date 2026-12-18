@@ -10,12 +10,13 @@ defineModule({
   title: 'Short AniList URLs',
   help: 'Remove the title slug from AniList anime, manga, staff, and character URLs.',
   setup(ctx) {
+    // Match only root entity URLs with a trailing slug; lookahead `(?=[?#]|$)` preserves sub-pages
+    // such as `/anime/123/slug/characters` or `/reviews` intact.
     const SLUG_HREF = /^(?:https:\/\/anilist\.co)?\/(?:manga|anime|staff|character)\/\d{1,10}\/./;
-    // Only strip when the slug is the final path segment, so sub-pages such as
-    // /anime/1/slug/characters keep their full path and continue to work.
     const strip = (s: string): string =>
       s.replace(/^((?:https:\/\/anilist\.co)?\/(?:manga|anime|staff|character)\/\d{1,10}\/)[^/?#]+\/?(?=[?#]|$)/, '$1');
 
+    /** Strips the title slug from `location` via `ctx.silently` so SPA nav listeners do not re-fire. */
     function fixLocation(): void {
       if (
         !/anilist\.co\/(manga|anime|staff|character)\//.test(location.href) ||
@@ -27,6 +28,10 @@ defineModule({
       if (cur !== next) ctx.silently(() => history.replaceState(history.state, '', next));
     }
 
+    /**
+     * Rewrites slugged entity `<a href>` attributes under newly inserted DOM nodes.
+     * @param nodes Inserted DOM nodes or root containers to scan.
+     */
     function fixLinks(nodes: NodeList | Node[] | ArrayLike<Node>): void {
       for (const node of Array.from(nodes)) {
         if (node.nodeType !== 1) continue;
@@ -36,6 +41,7 @@ defineModule({
           const href = a.getAttribute('href');
           if (href && SLUG_HREF.test(href)) {
             const next = strip(href);
+            // Skip setAttribute when unchanged (e.g. sub-pages) to avoid needless mutation cycles.
             if (next !== href) a.setAttribute('href', next);
           }
         }

@@ -8,18 +8,21 @@ import {
   sleep,
 } from "../../utils/helpers";
 
+// Keep mediaId_in filter batches small so mixed-frequency activity histories paginate cleanly.
 const TARGETED_BATCH_SIZE = 10;
 
 export type ScanMode = "TARGETED" | "FEED";
 export type ScanOrder = "ASC" | "DESC";
 export type ScanState = "idle" | "scanning" | "paused" | "done";
 
+/** AniList partial-precision date where any component may be null. */
 export interface FuzzyDate {
   year: number | null;
   month: number | null;
   day: number | null;
 }
 
+/** List entry queued for start/finish date backfill. */
 export interface ListEntryCandidate {
   entryId: number;
   mediaId: number;
@@ -31,22 +34,27 @@ export interface ListEntryCandidate {
   completedAt: FuzzyDate;
 }
 
+/** Normalized AniList ListActivity item used for date inference. */
 export interface ActivityRecord {
   id: number;
   status: string;
   progress: string | null;
-  createdAt: number; // Unix timestamp (seconds)
+  /** Unix timestamp in seconds. */
+  createdAt: number;
   mediaId: number;
 }
 
+/** Proposed date mutation derived from activity logs or finish-date fallback. */
 export interface ProposedDateUpdate {
   entry: ListEntryCandidate;
   newStartedAt: FuzzyDate | null;
   newCompletedAt: FuzzyDate | null;
+  /** Human-readable provenance of `newStartedAt` (e.g. `"watched episode 1"` or `"assumed ..."`). */
   startSource: string | null;
   selected: boolean;
 }
 
+/** Candidate entry without a date proposal yet, along with any terminal scan exclusion reason. */
 export interface UnresolvedCandidate {
   entry: ListEntryCandidate;
   missingLabel: string;
@@ -95,6 +103,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 }
 `;
 
+/**
+ * Coerces optional AniList date components into a normalized `FuzzyDate`.
+ * @param d Partial date object from AniList.
+ * @returns `FuzzyDate` with missing parts set to `null`.
+ */
 export function normalizeFuzzyDate(
   d?: { year?: number | null; month?: number | null; day?: number | null } | null,
 ): FuzzyDate {
@@ -105,14 +118,29 @@ export function normalizeFuzzyDate(
   };
 }
 
+/**
+ * Checks whether all three date components are absent or zero.
+ * @param d Date to inspect.
+ * @returns `true` when year, month, and day are all empty/falsy.
+ */
 export function isDateEmpty(d: FuzzyDate | null | undefined): boolean {
   return !d || (!d.year && !d.month && !d.day);
 }
 
+/**
+ * Checks whether year, month, and day are all present.
+ * @param d Date to inspect.
+ * @returns `true` only when all three components are truthy.
+ */
 export function isDateComplete(d: FuzzyDate | null | undefined): boolean {
   return Boolean(d && d.year && d.month && d.day);
 }
 
+/**
+ * Formats a `FuzzyDate` as `YYYY-MM-DD` using `?` placeholders for missing parts.
+ * @param d Date to format.
+ * @returns Formatted date string, or an em dash placeholder when blank.
+ */
 export function formatFuzzyDate(d: FuzzyDate | null | undefined): string {
   if (!d || (!d.year && !d.month && !d.day)) return "—";
   const y = d.year ? String(d.year).padStart(4, "0") : "????";
@@ -121,6 +149,11 @@ export function formatFuzzyDate(d: FuzzyDate | null | undefined): string {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Converts Unix epoch seconds into a local-calendar `FuzzyDate`.
+ * @param unixSeconds Timestamp in seconds since the Unix epoch.
+ * @returns Local-timezone `FuzzyDate`.
+ */
 export function fuzzyDateFromTimestamp(unixSeconds: number): FuzzyDate {
   const dt = new Date(unixSeconds * 1000);
   return {
@@ -130,6 +163,12 @@ export function fuzzyDateFromTimestamp(unixSeconds: number): FuzzyDate {
   };
 }
 
+/**
+ * Total ordering for `FuzzyDate` values, treating missing components as `0`.
+ * @param a First date.
+ * @param b Second date.
+ * @returns Negative, zero, or positive ordering difference.
+ */
 export function compareFuzzyDates(a: FuzzyDate, b: FuzzyDate): number {
   const ay = a.year ?? 0;
   const by = b.year ?? 0;
@@ -140,6 +179,13 @@ export function compareFuzzyDates(a: FuzzyDate, b: FuzzyDate): number {
   return (a.day ?? 0) - (b.day ?? 0);
 }
 
+/**
+ * Compares two `FuzzyDate` values at their coarsest shared precision so partial dates
+ * (e.g. `2022-??-??`) remain compatible with full dates in the same year/month.
+ * @param a First date.
+ * @param b Second date.
+ * @returns Negative, zero, or positive difference, or `0` once either side lacks a component.
+ */
 export function compareFuzzyDatesCompatible(a: FuzzyDate, b: FuzzyDate): number {
   if (a.year == null || b.year == null) return 0;
   if (a.year !== b.year) return a.year - b.year;
@@ -149,11 +195,22 @@ export function compareFuzzyDatesCompatible(a: FuzzyDate, b: FuzzyDate): number 
   return a.day - b.day;
 }
 
+/**
+ * Matches progress strings starting at episode/chapter 1 (e.g. `"1"` or `"1 - 3"`, excluding `"10"`).
+ * @param progress Activity progress string.
+ * @returns `true` when progress begins at `1`.
+ */
 export function isFirstProgress(progress: string | null): boolean {
   if (!progress) return false;
   return /^1(?:\s*-|$)/.test(progress.trim());
 }
 
+/**
+ * Checks whether an entry's start date should be backfilled under the given partial-date policy.
+ * @param entry Candidate list entry.
+ * @param fillPartialDates Whether incomplete dates (missing year/month/day) also qualify.
+ * @returns `true` if `startedAt` needs backfilling.
+ */
 export function entryNeedsStart(
   entry: ListEntryCandidate,
   fillPartialDates: boolean,
@@ -163,6 +220,12 @@ export function entryNeedsStart(
     : isDateEmpty(entry.startedAt);
 }
 
+/**
+ * Checks whether a `COMPLETED` entry's finish date should be backfilled.
+ * @param entry Candidate list entry.
+ * @param fillPartialDates Whether incomplete dates (missing year/month/day) also qualify.
+ * @returns `true` if `completedAt` needs backfilling.
+ */
 export function entryNeedsFinish(
   entry: ListEntryCandidate,
   fillPartialDates: boolean,
@@ -175,6 +238,12 @@ export function entryNeedsFinish(
   );
 }
 
+/**
+ * Produces a short label summarizing which date fields are missing on an unresolved entry.
+ * @param entry Candidate list entry.
+ * @param fillPartialDates Whether incomplete dates count as missing.
+ * @returns `'Start & Finish'`, `'Start date'`, `'Finish date'`, or `'None'`.
+ */
 export function describeMissingDates(
   entry: ListEntryCandidate,
   fillPartialDates: boolean,
@@ -187,6 +256,12 @@ export function describeMissingDates(
   return "None";
 }
 
+/**
+ * Splits an ID array into fixed-size chunks for batched GraphQL queries.
+ * @param ids Array of numeric media IDs.
+ * @param size Maximum chunk length.
+ * @returns Array of ID subarrays.
+ */
 export function chunkIds(ids: number[], size: number): number[][] {
   const chunks: number[][] = [];
   for (let i = 0; i < ids.length; i += size) {
@@ -195,6 +270,15 @@ export function chunkIds(ids: number[], size: number): number[][] {
   return chunks;
 }
 
+/**
+ * Infers missing start and/or finish dates from fetched list activities.
+ * Enforces chronological consistency (`startedAt <= completedAt`) using precision-aware bounds
+ * and suppresses finish inference when rewatch/reread logs precede the earliest completion.
+ * @param entry Candidate list entry.
+ * @param activities Activity records collected for this media entry.
+ * @param fillPartialDates Whether incomplete dates should be replaced.
+ * @returns Proposed update, or `null` if no compatible date could be inferred.
+ */
 export function inferDatesFromActivities(
   entry: ListEntryCandidate,
   activities: ActivityRecord[],
@@ -205,6 +289,7 @@ export function inferDatesFromActivities(
 
   if (!needsStart && !needsFinish) return null;
 
+  // Sort chronologically regardless of whether activities arrived from ASC or DESC scans.
   const sorted = [...activities].sort((a, b) => a.createdAt - b.createdAt);
 
   let earliestProgress: ActivityRecord | null = null;
@@ -228,6 +313,8 @@ export function inferDatesFromActivities(
     }
   }
 
+  // If a rewatch log precedes the earliest "completed" log on a repeated entry, that completion
+  // likely belongs to a rewatch rather than the original watch, so do not trust it.
   if (
     earliestCompleted &&
     entry.repeat > 0 &&
@@ -282,6 +369,13 @@ export function inferDatesFromActivities(
   };
 }
 
+/**
+ * Fallback proposal setting `startedAt = completedAt` (unselected by default) when no earlier
+ * activity logs exist. Skips entries already confirmed as single-day on complete dates.
+ * @param entry Candidate list entry.
+ * @param fillPartialDates Whether incomplete dates qualify for backfilling.
+ * @returns Assumed start-date proposal, or `null` when ineligible.
+ */
 export function assumeStartFromFinish(
   entry: ListEntryCandidate,
   fillPartialDates: boolean,
@@ -308,6 +402,18 @@ export function assumeStartFromFinish(
   };
 }
 
+/**
+ * Recomputes proposed updates and unresolved entries from accumulated scan state,
+ * preserving user checkbox selections across live incremental re-renders.
+ * @param candidates Remaining candidate entries keyed by media ID.
+ * @param activitiesByMedia Collected activity records keyed by media ID.
+ * @param ruledOutReasons Terminal exclusion notes keyed by media ID.
+ * @param noEarlierLogsIds Media IDs proven to have no earlier activity logs.
+ * @param scanDone Whether the full scan has finished.
+ * @param fillPartialDates Whether incomplete dates should be backfilled.
+ * @param selectionState Persisted user checkbox states keyed by media ID.
+ * @returns Updated `proposals` and `unresolved` arrays for rendering.
+ */
 export function buildScanSnapshot(
   candidates: Map<number, ListEntryCandidate>,
   activitiesByMedia: Map<number, ActivityRecord[]>,
@@ -327,6 +433,7 @@ export function buildScanSnapshot(
         ? inferDatesFromActivities(entry, acts, fillPartialDates)
         : null;
 
+    // Defer start-from-finish assumptions until the scan finishes or proves no earlier logs exist.
     if (!proposal && (scanDone || noEarlierLogsIds.has(mid))) {
       proposal = assumeStartFromFinish(entry, fillPartialDates);
     }
@@ -517,6 +624,7 @@ defineModule({
 
     function openModal() {
       let activeScanAbort: AbortController | null = null;
+      // Synchronous lock covering async resolveUserId() before scanState flips to "scanning".
       let scanStarting = false;
       let isApplying = false;
 
@@ -645,6 +753,7 @@ defineModule({
         statusEl.textContent = text;
       };
 
+      // Sleeps for pacing between requests while allowing Pause to wake the timer without aborting the scan.
       const sleepInterruptible = async (ms: number, signal: AbortSignal): Promise<void> => {
         if (signal.aborted) {
           throw createAbortError(signal);
@@ -1027,6 +1136,7 @@ defineModule({
             if (signal.aborted) return;
 
             for (const raw of listRes.allEntries) {
+              // Planning entries have not been started or completed yet.
               if (raw.status === "PLANNING") continue;
               const cand: ListEntryCandidate = {
                 entryId: raw.id,
@@ -1103,6 +1213,7 @@ defineModule({
               const st = act.status.trim().toLowerCase();
 
               if (effectiveOrder === "ASC") {
+                // Once ASC timestamps pass completedAt, no earlier activity can exist for this entry.
                 if (
                   !isDateEmpty(cand.completedAt) &&
                   compareFuzzyDatesCompatible(
@@ -1121,6 +1232,7 @@ defineModule({
                   continue;
                 }
 
+                // Hitting rewatch/reread before any initial progress/completion log means original logs are absent.
                 if (
                   (st === "rewatched episode" || st === "reread chapter") &&
                   !foundStart.has(mid) &&
@@ -1162,6 +1274,8 @@ defineModule({
                   resolvedIds.add(mid);
                 }
               } else {
+                // DESC scans see newest logs first, so require ep/ch 1 for start and repeat === 0 for finish
+                // to avoid mistaking a mid-series or rewatch log for the initial date.
                 const startDone =
                   !entryNeedsStart(cand, fillPartial) ||
                   confirmedFirstEp.has(mid);
@@ -1203,6 +1317,8 @@ defineModule({
                   if (activeIds.length === 0) break;
                 }
 
+                // When narrowed to 1 non-repeat entry that only still needs its finish date,
+                // flip to DESC page 1 to grab the completion log directly without paging all episodes.
                 const singleCand =
                   activeIds.length === 1 ? candidates.get(activeIds[0]) : null;
                 const useFinishShortcut =
@@ -1268,6 +1384,7 @@ defineModule({
                   break;
                 }
 
+                // Reset to page 1 whenever mediaIds shrinks because filtered pagination offsets shift.
                 if (nextActiveIds.length < activeIds.length) {
                   activeIds = nextActiveIds;
                   page = 1;

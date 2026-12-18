@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { CoreHooks } from '../src/core/bus';
 import { createCatalogEngine } from '../src/core/catalog';
 
+// Minimal async IDBFactory mock using microtasks and structuredClone to match IDB transaction isolation.
 function createMockIdbFactory(): IDBFactory {
   const storesByDb = new Map<string, Map<string, Map<any, any>>>();
 
@@ -119,7 +120,6 @@ describe('core/catalog: IndexedDB shared offline catalog', () => {
     const onUpdateA = vi.fn();
     subA.onUpdate(onUpdateA);
 
-    // 1. Rich Search response captured on bus
     CoreHooks.emitGqlFetch({
       phase: 'response',
       url: 'https://graphql.anilist.co',
@@ -153,11 +153,9 @@ describe('core/catalog: IndexedDB shared offline catalog', () => {
       }
     });
 
-    // Wait a tick for async flush + reads
     await new Promise((r) => setTimeout(r, 25));
     expect(onUpdateA).toHaveBeenCalledTimes(1);
 
-    // 2. Sparse list query updates title.native ONLY without wiping genres/tags/isMediaSpoiler
     CoreHooks.emitGqlFetch({
       phase: 'response',
       url: 'https://graphql.anilist.co',
@@ -227,7 +225,6 @@ describe('core/catalog: IndexedDB shared offline catalog', () => {
 
     engine.dispose();
 
-    // 3. Re-open a fresh engine against the same IDBFactory to verify persistence across reloads
     const engine2 = createCatalogEngine({
       idbFactory,
       flushDelayMs: 5,
@@ -310,22 +307,18 @@ describe('core/catalog: IndexedDB shared offline catalog', () => {
       })
     });
 
-    // Subscribe Anime (seedTop: 50) + Character (seedTop: 50)
     const animeSub = engine.subscribe('Media:ANIME', { title: { romaji: true }, genres: true }, { seedTop: 50 });
     const charSub = engine.subscribe('Character', { name: { full: true }, favourites: true }, { seedTop: 50 });
     await new Promise((r) => setTimeout(r, 10));
 
-    // Step 1: maintenance seeds Media:ANIME with POPULARITY_DESC
     await engine.runMaintenanceCycle();
     expect(queryCalls[0].vars).toMatchObject({ page: 1, perPage: 50, sort: 'POPULARITY_DESC', type: 'ANIME' });
     expect(await animeSub.getAll()).toEqual([{ id: 1, title: { romaji: 'Cowboy Bebop' }, genres: ['Action'] }]);
 
-    // Step 2: maintenance seeds Character with FAVOURITES_DESC
     await engine.runMaintenanceCycle();
     expect(queryCalls[1].vars).toMatchObject({ page: 1, perPage: 50, sort: 'FAVOURITES_DESC' });
     expect(await charSub.getAll()).toEqual([{ id: 500, name: { full: 'Lelouch' }, favourites: 50000 }]);
 
-    // Step 3: new subscriber adds nextAiringEpisode.episode -> backfill fetches ONLY missing subfield
     const airingSub = engine.subscribe('Media:ANIME', { nextAiringEpisode: { episode: true } });
     await new Promise((r) => setTimeout(r, 10));
     await engine.runMaintenanceCycle();
@@ -336,19 +329,16 @@ describe('core/catalog: IndexedDB shared offline catalog', () => {
     expect(backfillCall.query).not.toContain('genres');
     expect(await airingSub.getByIds([1])).toEqual([{ id: 1, nextAiringEpisode: { episode: 7 } }]);
 
-    // Step 4: unsubscribe airingSub -> lazy compaction prunes nextAiringEpisode on maintenance
     airingSub.unsubscribe();
     await new Promise((r) => setTimeout(r, 10));
     await engine.runMaintenanceCycle();
 
-    // Resubscribing after compaction sees nextAiringEpisode missing again (completeCount = 0)
     const airingSub2 = engine.subscribe('Media:ANIME', { nextAiringEpisode: { episode: true } });
     await new Promise((r) => setTimeout(r, 10));
     const statsAfterCompact = await airingSub2.getStats();
     expect(statsAfterCompact.count).toBe(1);
     expect(statsAfterCompact.completeCount).toBe(0);
 
-    // On-demand hydrate fetches missing IDs (deduplicating already-complete ID 1)
     airingSub2.unsubscribe();
     const hydrated = await animeSub.hydrate([1, 200]);
     expect(hydrated).toEqual([

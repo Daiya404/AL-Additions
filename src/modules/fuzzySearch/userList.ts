@@ -12,9 +12,11 @@ import {
   type SearchCandidateRecord
 } from './matcher';
 
+// Exclude `/compare` subroutes while matching `/animelist/*` and `/mangalist/*` category URLs.
 const USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
+// Allow 2-char queries only as a single token (for exact acronym lookups like `sg` or `at`).
 const isQueryableNorm = (norm: string): boolean => norm.length >= 3 || (norm.length === 2 && !norm.includes(' '));
 
 function safeCoverUrl(raw: unknown): string {
@@ -128,9 +130,12 @@ const patchedListSectionCtors = new WeakMap<object, PatchedListSectionEntry>();
 
 const getPageWin = (): any => (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
 
+// Under Firefox Xray vision, Vue attaches `__vue__` on the unwrapped page DOM element (`wrappedJSObject`).
 const getVueInstance = (el: Element | null | undefined): any =>
   (el as any)?.wrappedJSObject?.__vue__ ?? (el as any)?.__vue__ ?? null;
 
+// Export hook wrappers into the page compartment via `exportFunction` so page-realm
+// Vue watchers can invoke them without Firefox Xray permission errors.
 const wrapForPage = <T extends (...args: any[]) => any>(fn: T, pageWin: any): T => {
   const exp = (globalThis as any).exportFunction;
   if (typeof exp === 'function') {
@@ -141,6 +146,9 @@ const wrapForPage = <T extends (...args: any[]) => any>(fn: T, pageWin: any): T 
   return fn;
 };
 
+// Keep 2-char Latin native suppression symmetric with `rankCandidates`: only an exact
+// full acronym (not a 2-char substring) counts as a strong native match so visible
+// "Attack on Titan" does not suppress an "at" acronym match like "Anime Tamago".
 function isStrongTitleMatch(
   queryNorm: string,
   queryTokens: string[],
@@ -159,6 +167,13 @@ function isStrongTitleMatch(
   return fallbackTitle ? fuzzyScoreStrings(rawQuery, [fallbackTitle]) >= 0.85 : false;
 }
 
+/**
+ * Installs user anime/manga list fuzzy filter augmentation on list routes.
+ * Integrates with AniList's Vue `<list-section>` `filteredEntries` computed property when
+ * available so native sorting and non-title filters remain intact, with a scoped DOM fallback.
+ * @param ctx Minimal feature context providing `session` and `onRoute`.
+ * @param opts Feature enablement predicate, optional extra synonym lookup, and debug logger.
+ */
 export function setupUserListFuzzySearch(
   ctx: Pick<FeatureContext<any, any>, 'session' | 'onRoute'>,
   opts: {
@@ -212,6 +227,8 @@ export function setupUserListFuzzySearch(
     const sectionOrder: string[] = [];
     const FUZZY_MARKER_ATTR = 'data-ala-fuzzy';
 
+    // AniList's Vuex store may represent `list.entries` either as full entry objects or as
+    // normalized numeric `listEntry` IDs resolved via `$store.getters.entity`.
     const resolveVueListEntry = (entry: any, sectionVm: any): any => {
       if (typeof entry === 'number') {
         const entityFn = sectionVm?.$store?.getters?.entity;
@@ -248,6 +265,8 @@ export function setupUserListFuzzySearch(
       return out;
     };
 
+    // Create a reactive revision token read inside `vueFilterHook` so async candidate loading
+    // triggers `filteredEntries` re-evaluation; fall back to dirtying watchers when `observable` is absent.
     const ensureVueState = (sampleSection: any) => {
       if (fuzzyState) return;
       const RootCtor = sampleSection?.$root?.constructor;
@@ -309,6 +328,9 @@ export function setupUserListFuzzySearch(
       return false;
     };
 
+    // Build a prototype-inheriting proxy VM in the page realm with `filters.title = null` so
+    // AniList's own `filteredEntries` applies all non-title filters (format, country, custom lists)
+    // without Xray wrappers or duplicating filter logic.
     const createNonTitleVmProxy = (sectionVm: any) => {
       const pageWin = getPageWin();
       const Obj = pageWin?.Object || Object;
@@ -323,6 +345,8 @@ export function setupUserListFuzzySearch(
       return Obj.create(sectionVm, descs);
     };
 
+    // Allocate the merged list via page-realm `Array` so Vue's downstream `listEntries` sorter
+    // can sort and iterate it cleanly across Firefox Xrays.
     const mergeVueEntries = (native: any, nonTitleEntries: any, sectionVm: any): any[] => {
       const pageWin = getPageWin();
       const Arr = pageWin?.Array || Array;
@@ -378,6 +402,8 @@ export function setupUserListFuzzySearch(
       return mergeVueEntries(native, nonTitleEntries, sectionVm);
     };
 
+    // Patch `<list-section>`'s `filteredEntries` computed getter once per Vue component
+    // constructor and swap `entry.activeHook` per route so aborting cleanly restores native behavior.
     const bindVueMedialist = (): boolean => {
       const medialistEl = document.querySelector('.medialist');
       const rootVm = getVueInstance(medialistEl);
@@ -578,6 +604,7 @@ export function setupUserListFuzzySearch(
       return el;
     };
 
+    // Guard our own DOM fallback insertions with `mutatingOwnDom` so `onBodyMutation` -> `bindInputs` does not re-enter.
     const removeInjectedDom = () => {
       mutatingOwnDom = true;
       try {

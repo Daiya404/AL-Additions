@@ -39,6 +39,8 @@ import {
   isRpcBlocked
 } from './helpers';
 
+// Supplemental MediaListCollection queries fetch extra fields (genres/tags) without `title`;
+// never let them overwrite `rpc:listTpl:v2`, which must retain full list entry/title fields.
 function isSupplementalMediaListQuery(queryStr: string): boolean {
   const stripped = stripGqlCommentsAndStrings(queryStr);
   return !/\btitle\b/.test(stripped) && /\b(?:genres|countryOfOrigin|tags|startedAt|completedAt)\b/.test(stripped);
@@ -46,6 +48,7 @@ function isSupplementalMediaListQuery(queryStr: string): boolean {
 
 export { lastAuth, clearLastAuth };
 
+/** Tracks pending RPC `fetch` requests per Worker instance so `onIn` can cache and emit hooks. */
 export const workerPending = new WeakMap<
   object,
   Map<
@@ -62,10 +65,15 @@ export const workerPending = new WeakMap<
     }
   >
 >();
+/** Workers that already have our `onIn` message listener attached. */
 export const watched = new WeakSet<object>();
+/** Synthetic RPC message objects dispatched by FastLoad so `onIn` skips re-processing them. */
 export const bypassWorkerMessages = new WeakSet<object>();
+/** Captured URL of AniList's application Web Worker script. */
 export let workerUrl: string | null = null;
+/** `WorkerOptions` captured when AniList instantiates its Web Worker. */
 export let workerOpts: any;
+/** Native page-realm `Worker` constructor saved before hooking. */
 export let WorkerCtor: any = null;
 
 let workerDisposed = false;
@@ -87,6 +95,10 @@ const clone = (v: any) => {
   }
 };
 
+/**
+ * Resolves AniList's worker script URL from runtime capture, PerformanceResourceTiming, or storage.
+ * @returns Resolved worker script URL, or `null` if unknown.
+ */
 export const findWorkerUrl = (): string | null =>
   workerUrl ||
   (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
@@ -95,9 +107,19 @@ export const findWorkerUrl = (): string | null =>
   attempt(() => coreStorage?.get<string | null>('workerUrl', null)) ||
   null;
 
+/**
+ * Checks whether a worker message is an AniList GraphQL `RPC` `fetch` call.
+ * @param d Posted worker message payload.
+ * @returns `true` when `d` matches the RPC `fetch` message shape.
+ */
 export const isRpcFetch = (d: any) =>
   !!d && d.type === 'RPC' && d.method === 'fetch' && Array.isArray(d.params) && typeof d.params[1] === 'string';
 
+/**
+ * Computes the symmetric `rpc:` cache key for a Worker RPC `fetch` `params` tuple.
+ * @param params `[endpoint, query, variables, headers]` tuple from the RPC message.
+ * @returns Canonical cache key string prefixed with `'rpc'`.
+ */
 export const rpcKey = (params: any[]) => {
   const [endpoint, query, variables, headers] = params;
   const auth = String(headers?.Authorization ?? headers?.authorization ?? '');
@@ -113,6 +135,11 @@ function hasMediaListNextChunk(res: any): boolean {
   );
 }
 
+/**
+ * Populates `userMap` from normalized/raw RPC results and forwards `Viewer` identity
+ * to `coreSession.recordHint` (never recording non-Viewer `User` profiles as the viewer).
+ * @param res Raw or normalized RPC response payload to scan.
+ */
 export function extractUsersFromRpcResult(res: any) {
   if (!res || typeof res !== 'object') return;
   attempt(() => {
@@ -153,6 +180,8 @@ function attachWatchedWorker(w: any): void {
   if (!w || typeof w !== 'object' || watched.has(w)) return;
   watched.add(w);
   try {
+    // Re-assign `onmessage` after registering `onIn` so `onIn` runs first in listener order
+    // and can call `stopImmediatePropagation()` when async GQL interceptors rewrite a reply.
     const prevOnMsg = typeof w.onmessage === 'function' ? w.onmessage : null;
     if (prevOnMsg) {
       w.onmessage = null;
@@ -169,6 +198,7 @@ function attachWatchedWorker(w: any): void {
 }
 
 function dispatchWorkerMessage(worker: any, msg: any): void {
+  // Mark synthetic message objects so `onIn` ignores our own re-dispatched replies.
   if (msg && typeof msg === 'object') {
     bypassWorkerMessages.add(msg);
   }
@@ -183,6 +213,16 @@ function dispatchWorkerMessage(worker: any, msg: any): void {
   }
 }
 
+/**
+ * Emits `GqlFetchEvent` response telemetry and, for search-candidate RPC replies when
+ * `CoreHooks` GQL interceptors are registered, halts native listener delivery so async
+ * interceptors can patch the normalized normalizr payload before re-dispatching.
+ * @param worker Target Web Worker instance.
+ * @param replyMsg RPC reply message payload.
+ * @param meta Request metadata (`url`, `query`, `variables`, optional `operationName`).
+ * @param evToStop Incoming `MessageEvent` whose propagation is stopped when intercepting.
+ * @returns `true` if delivery was intercepted for async patching.
+ */
 function deliverWorkerReplyWithHooks(
   worker: any,
   replyMsg: any,
@@ -273,6 +313,10 @@ function deliverWorkerReplyWithHooks(
   return false;
 }
 
+/**
+ * Worker `message` listener that caches non-chunked RPC replies, clears on mutations, and runs hooks.
+ * @param ev Incoming worker `MessageEvent`.
+ */
 export const onIn = function (this: any, ev: MessageEvent) {
   if (isWorkerInactive()) return;
   const d: any = ev.data;
@@ -314,6 +358,7 @@ export const onIn = function (this: any, ev: MessageEvent) {
     attempt(() => {
       const hasNextChunk = hasMediaListNextChunk(d.result);
       const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
+      // Do not cache partial chunked responses under canonical unfiltered keys.
       if (unfilteredMlcMatch && hasNextChunk) {
         return;
       }
@@ -358,6 +403,14 @@ export const onIn = function (this: any, ev: MessageEvent) {
   }
 };
 
+/**
+ * Generates all equivalent `rpc:MediaListCollection` cache keys across `userId` and lowercase `userName` aliases.
+ * @param type Media list type (`'ANIME'` or `'MANGA'`).
+ * @param userId Optional numeric user ID.
+ * @param userName Optional username.
+ * @param selHash Optional selection hash suffix from `hashMediaListSelection`.
+ * @returns Deduplicated array of matching RPC cache keys.
+ */
 export const getMediaListKeys = (
   type: string,
   userId?: number,
@@ -406,6 +459,14 @@ function recordPrefetchedWorkerKeys(keys: string[], now: number): void {
   }
 }
 
+/**
+ * Spawns an ephemeral Web Worker using the captured `rpc:listTpl:v2` template to prefetch
+ * a user's anime or manga list into `rpcCache`, sharing `rpcInflight` across concurrent requests.
+ * @param type Media list type to prefetch (`'ANIME'` or `'MANGA'`).
+ * @param userId Numeric user ID, or `0` if unknown.
+ * @param userName Optional username used when `userId` is unknown or for alias keying.
+ * @param yielded Optional predicate returning `true` when standalone FastLoad has taken over.
+ */
 export function prefetchWorkerList(
   type: 'ANIME' | 'MANGA',
   userId: number,
@@ -491,6 +552,7 @@ export function prefetchWorkerList(
     if (!rpcInflight.has(k)) rpcInflight.set(k, flight);
   }
 
+  // Identity check prevents a timed-out older flight from clearing a newer flight under the same key.
   const clearOwnInflight = () => {
     for (const k of allFlightKeys) {
       if (rpcInflight.get(k) === flight) {
@@ -567,6 +629,7 @@ export function prefetchWorkerList(
 
   w.addEventListener('error', (e: any) => {
     fastLoadRpcLog?.debug('Prefetch worker error', e?.message);
+    // Only clear the stored workerUrl on genuine runtime errors, not during cleanup or yield.
     if (!isWorkerInactive(yielded) && startEpoch === rpcEpoch) {
       attempt(() => {
         coreStorage?.del('workerUrl');
@@ -584,6 +647,13 @@ export function prefetchWorkerList(
   }
 }
 
+/**
+ * Hooks the page's `Worker` constructor and `Worker.prototype.postMessage` to capture
+ * AniList's worker script URL, serve `rpcCache`/`rpcInflight` hits, block suppressed RPCs,
+ * and persist `rpc:listTpl:v2` for background list prefetching.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @returns Cleanup callback that restores `Worker` and terminates active prefetch workers.
+ */
 export function hookWorker(yielded: () => boolean): CleanupFn {
   workerDisposed = false;
   activeYielded = yielded;
@@ -637,6 +707,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
       try {
         if (!isInactive() && isRpcFetch(data)) {
           const id = String(data.id || '');
+          // Let FastLoad's own prefetch worker messages pass through without recursion.
           if (id.startsWith('alfl_prefetch_')) {
             return origPost.apply(this, [data, ...rest] as any);
           }
@@ -645,6 +716,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
             const targetId = data.params[2]?.id || data.params[2]?.userId;
             const pageId = data.params[4]?.page?.id || (targetId ? `listComparison-${targetId}` : 'listComparison');
             const pageNum = data.params[2]?.page || 1;
+            // Return both normalized normalizr `entities.page` and raw `data.Page` so callers stay consistent.
             const dummyResult = {
               entities: {
                 page: {
@@ -798,6 +870,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
                 setTimeout(() => {
                   if (dispatched) return;
                   dispatched = true;
+                  // Re-check activity before dispatching so disposal/yielding falls back cleanly to origPost.
                   if (isInactive()) {
                     origPost.apply(worker, [data, ...rest] as any);
                     return;
@@ -875,7 +948,6 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
           }
         }
       } catch {
-        /* fall through to the real worker */
       }
       return origPost.apply(this, [data, ...rest] as any);
     };

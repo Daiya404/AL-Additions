@@ -431,6 +431,7 @@ describe('Sync Module: Scoped Storage, Schema < 3 Migration, Reset & Lock Unwind
 
       vi.useFakeTimers();
       try {
+        // Advance past acquireLock's 250ms post-write verification sleep.
         const lockPromise = acquireLock();
         await vi.advanceTimersByTimeAsync(260);
         expect(await lockPromise).toBe(true);
@@ -665,14 +666,12 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     (root.querySelector('#ala-ov-btn-scan-orphans') as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 20));
 
-    // Anime #1 is known on AniList, Manga #1 is NOT -> only Manga #1 should be an orphan
     const orphanItems = root.querySelectorAll('#ala-ov-audit-orphans .ala-ov-item');
     expect(orphanItems).toHaveLength(1);
     expect(orphanItems[0].textContent).toContain('Monster');
     const keepBtn = orphanItems[0].querySelector('.ala-ov-btn-keep-mal') as HTMLButtonElement;
     expect(keepBtn.dataset.type).toBe('MANGA');
 
-    // Now test both Anime #1 and Manga #1 as orphans; Keep on Anime #1 must NOT remove Manga #1
     queryMock.mockImplementation(async () => ({
       MediaListCollection: { hasNextChunk: false, lists: [] }
     }));
@@ -685,7 +684,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0].textContent).toContain('Monster');
 
-    // Now simulate alFetchAll failure for ANIME: malFetchList('/animelist') must NOT be called and error is shown
     malLimiter.until = 0;
     malLimiter.tokens = malLimiter.burst;
     const gmSpy = vi.mocked(globalThis.GM_xmlhttpRequest);
@@ -707,7 +705,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     Settings.set('syncMode', 'exact');
     await bootModuleForTest('sync');
 
-    // Hidden dialog vs visible dialog scoping
     document.body.innerHTML = `
       <div class="el-dialog__wrapper" style="display: none;">
         <div class="el-dialog__body">
@@ -730,12 +727,10 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     `;
     expect(extractDialogMedia(document.body)?.mediaId).toBe(123);
 
-    // Click Delete + OK -> must NOT queue before response
     (document.querySelector('.delete-btn') as HTMLElement).click();
     (document.querySelector('.el-message-box .el-button--primary') as HTMLElement).click();
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // Pressing Escape clears activeCandidate; subsequent DeleteMediaListEntry response without visible dialog does not use stale candidate
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     document.querySelectorAll('.el-dialog__wrapper').forEach((el) => el.remove());
     CoreHooks.emitGqlFetch({
@@ -749,7 +744,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // Failed DeleteMediaListEntry response does NOT queue
     document.body.innerHTML = `
       <div class="el-dialog__wrapper">
         <div class="el-dialog__body">
@@ -771,7 +765,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // Confirmed response DOES queue
     (document.querySelector('.delete-btn') as HTMLElement).click();
     CoreHooks.emitGqlFetch({
       phase: 'response',
@@ -785,7 +778,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(getPendingDeletes()).toHaveLength(1);
     expect(getPendingDeletes()[0].mediaId).toBe(456);
 
-    // Incremental sync (!fullPass): verify absence on AniList before deleting; if still present, cancel deletion
     syncStore.set('last_sync_ANIME', 1000);
     syncStore.set('last_compare_ANIME', Date.now());
     store.set('mal_token', 'tok_ok');
@@ -814,7 +806,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(deleteCalls).toBe(0);
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // Transient MAL 500 retains pending delete instead of dropping it
     addPendingDelete({ mediaId: 789, malId: 1789, type: 'ANIME', title: 'Keep On Transient', deletedAt: Date.now() });
     mockApi.query.mockImplementation(async (q: string) => {
       if (q.includes('mediaList(')) return { Page: { pageInfo: { hasNextPage: false }, mediaList: [] } };
@@ -829,6 +820,7 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
       }
     });
 
+    // Advance fake timers to flush malLimiter cooldown and retry delays on HTTP 500 DELETE.
     vi.useFakeTimers();
     malLimiter.last = Date.now();
     const syncP = syncType('ANIME', 1, false);
@@ -865,7 +857,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
           })
         });
       } else {
-        // searchMalId fails with 403 HTML / transient error -> c.transient++
         opts.onload({ status: 403, responseHeaders: '', responseText: '<html>CF</html>' });
       }
     });
@@ -892,6 +883,7 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
       })
     } as any);
 
+    // Advance fake timers past malLimiter and search retry backoff so all transient lookups settle.
     vi.useFakeTimers();
     malLimiter.last = Date.now();
     const syncP = syncType('ANIME', 1, true);
@@ -906,16 +898,15 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     Settings.set('syncEnabled', true);
     await bootModuleForTest('sync');
 
-    // 1. Mid-acquireLock disposal returns false without leaking heartbeat
     vi.useFakeTimers();
     const lockP = acquireLock();
+    // Dispose mid-250ms acquireLock sleep to verify epoch check prevents lock leak.
     disposeFeature('sync');
     await vi.advanceTimersByTimeAsync(260);
     expect(await lockP).toBe(false);
     expect(store.get(`${SYNC_STORAGE_PREFIX}lock_heartbeat`, null)).toBeNull();
     vi.useRealTimers();
 
-    // 2. Reset all data clears stores without scheduling debounced save {}
     const regSpy = vi.spyOn(menu, 'registerMenuCommand');
     await bootModuleForTest('sync');
     stores.ANIME.ids.data['10'] = { m: 20, t: Date.now() };
@@ -924,13 +915,13 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(resetCall).toBeDefined();
     vi.useFakeTimers();
     (resetCall![1] as () => void)();
+    // Advance past persistent store debounce window to ensure {} is not written back after clear().
     await vi.advanceTimersByTimeAsync(1000);
     expect(store.get(`${SYNC_STORAGE_PREFIX}idmap_ANIME`, null)).toBeNull();
     expect(store.get(`${SYNC_STORAGE_PREFIX}settled_ANIME`, null)).toBeNull();
     vi.useRealTimers();
     regSpy.mockRestore();
 
-    // 3. Hot-reload during in-flight runSync: old finally does not clobber new run
     history.replaceState({}, '', '/user/Tester/animelist');
     store.set('mal_token', 'tok_ok');
     store.set('mal_expires_at', Date.now() + 3600_000);
@@ -949,7 +940,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     await new Promise((r) => setTimeout(r, 10));
     disposeFeature('sync');
     await bootModuleForTest('sync');
-    // Simulate new sync starting
     let resolveNewViewer!: (v: any) => void;
     const newViewerPromise = new Promise((r) => {
       resolveNewViewer = r;
@@ -957,15 +947,13 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     setSyncApi({ hasAuth: () => true, viewer: vi.fn().mockReturnValue(newViewerPromise), clearViewer: vi.fn() } as any);
     const newRun = runSync(['ANIME']);
     await new Promise((r) => setTimeout(r, 300));
-    // Now resolve old run's viewer so old finally runs while newRun is active
+    // Resolving the disposed run's viewer() late must not clear the new run's syncing flag.
     resolveViewer(null);
     await oldRun;
-    // New run must still be syncing
     expect((await import('../src/modules/sync/state')).syncStatus.syncing).toBe(true);
     resolveNewViewer(null);
     await newRun;
 
-    // 4. Double-clicking startManualSync / fullResync during confirmDecimalScores only prompts once
     const windowConfirmSpy = vi.spyOn(window, 'confirm');
     setSyncApi({
       hasAuth: () => true,
@@ -994,7 +982,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
   });
 
   it('BUG-56: disposes modal styles onClose, clears malInput on Audit jump, guards post-await DOM, updates staging after Done, and handles inactive sync', async () => {
-    // 1. Style disposal & inactive sync Audit notice
     const { ec, modals } = createEditorContext();
     openOverridesModal(ec);
     const modalStyleId = `${modals[0].id}-style`;
@@ -1008,7 +995,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(modals[0].signal.aborted).toBe(true);
     expect(document.getElementById(modalStyleId)).toBeNull();
 
-    // 2. Audit jump clears stale malInput.value
     Settings.set('syncEnabled', true);
     await bootModuleForTest('sync');
     stores.ANIME.ids.data['404'] = { m: 0, t: Date.now() };
@@ -1029,7 +1015,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(malInput.value).toBe('');
     ctx2.modals[0].close();
 
-    // 3. Staging fast-save updates ec.onApply after Done, and post-await does not mutate detached DOM
     let resolveMeta!: (v: any) => void;
     const metaPromise = new Promise((r) => {
       resolveMeta = r;
@@ -1078,13 +1063,11 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(viewerSpy).toHaveBeenCalledTimes(1);
 
-    // Retry should invoke viewer() again because selfLookup was reset in .finally()
     mountPanel();
     await vi.advanceTimersByTimeAsync(260);
     expect(viewerSpy).toHaveBeenCalledTimes(2);
     expect(document.getElementById('ala-sync-panel')).not.toBeNull();
 
-    // Manual save failure logs at 'error' level
     vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation((opts: any) => {
       opts.onload({ status: 400, responseHeaders: '', responseText: JSON.stringify({ error: 'invalid_grant' }) });
     });
@@ -1095,12 +1078,12 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(logLines[0]).toContain('ERROR');
     expect(logLines[0]).toContain('MAL token exchange failed');
 
-    // Cancel mountSoon on cleanup so it does not mount after dispose
     disposeFeature('sync');
     store.del('al_username');
     await bootModuleForTest('sync');
     mountPanel();
     disposeFeature('sync');
+    // Advance past mountPanel's deferred mount timer to verify disposal cancels pending mounts.
     await vi.advanceTimersByTimeAsync(300);
     expect(document.getElementById('ala-sync-panel')).toBeNull();
     vi.useRealTimers();
@@ -1125,7 +1108,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
   });
 
   it('Batch 10 (IMP-01, IMP-03, IMP-04, IMP-09): migrates overridesModal, sync panel, and sync engine to unified modal/route/debounce/signal APIs', async () => {
-    // 1. IMP-01 + IMP-09 in openQuickOverrideModal: ModalOptions.style, [data-ala-close], modal.signal, late query guard
     let resolveQuick!: (v: any) => void;
     const quickQuery = vi.fn().mockReturnValue(new Promise((r) => { resolveQuick = r; }));
     const quickAc = new AbortController();
@@ -1155,7 +1137,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     await modalPromise;
     expect(qm.backdrop.querySelector('#ala-qo-preview')?.textContent).not.toContain('Late');
 
-    // 2. IMP-01 + IMP-09 in openOverridesModal: modal.timeout timers cleaned on close, ec.signal guard
     vi.useFakeTimers();
     const lookupQuery = vi.fn().mockResolvedValue({ Media: null });
     const { ec, modals } = createEditorContext({
@@ -1176,13 +1157,11 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(abortedCtx.modals).toHaveLength(0);
     vi.useRealTimers();
 
-    // 3. IMP-03 + IMP-04 in sync/panel.ts: route exit cancels rc.onBodyMutation and rc.debounce
     vi.useFakeTimers();
     history.replaceState({}, '', '/user/MatiX/animelist');
     (window as any).__NUXT__ = { state: { auth: { user: { id: 1, name: 'MatiX' } } } };
     Settings.set('syncEnabled', true);
     await bootModuleForTest('sync');
-    // Navigate away before 250ms debounce fires; then attach anchor and mutate body
     history.replaceState({}, '', '/');
     window.dispatchEvent(new PopStateEvent('popstate'));
     document.body.innerHTML = '<div class="sidebar"><div title="Random List Entry"></div></div>';
@@ -1190,7 +1169,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(document.getElementById('ala-sync-panel')).toBeNull();
     vi.useRealTimers();
 
-    // 4. IMP-09 in sync/engine.ts: AbortSignal stops startManualSync and runSync cleanly
     const windowConfirmSpy = vi.spyOn(window, 'confirm');
     let resolveViewer!: (v: any) => void;
     setSyncApi({
@@ -1233,7 +1211,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     const winConfirmSpy = vi.spyOn(window, 'confirm');
     const winAlertSpy = vi.spyOn(window, 'alert');
 
-    // 1. IMP-13: booting sync does not mutate hooks.checkCancel
     history.replaceState({}, '', '/user/MatiX/animelist');
     (window as any).__NUXT__ = { state: { auth: { user: { id: 1, name: 'MatiX' } } } };
     document.body.innerHTML = '<div class="sidebar"><div title="Random List Entry"></div></div>';
@@ -1244,36 +1221,32 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     await bootModuleForTest('sync');
     expect(hooks.checkCancel).toBeUndefined();
 
-    // 2. IMP-10 in sync/panel.ts: resync uses ctx.confirm, guards re-entrant clicks, and closes on module disposal
     mountPanel();
     const panelEl = document.getElementById('ala-sync-panel')!;
     const resyncBtn = panelEl.querySelector('[data-act="resync"]') as HTMLButtonElement;
     const syncBtn = panelEl.querySelector('[data-act="sync"]') as HTMLButtonElement;
     expect(resyncBtn).not.toBeNull();
     resyncBtn.click();
-    resyncBtn.click(); // re-entrant click must be ignored
-    syncBtn.click(); // concurrent sync click while confirm open must be ignored
+    resyncBtn.click();
+    syncBtn.click();
 
     expect(resyncBtn.disabled).toBe(true);
     expect(syncBtn.disabled).toBe(true);
     const resyncModals = document.querySelectorAll('#ala-sync-full-resync-confirm');
     expect(resyncModals).toHaveLength(1);
 
-    // Cancel re-enables buttons without starting sync
     (resyncModals[0].querySelector('.ala-core-confirm-cancel') as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 0));
     expect(document.getElementById('ala-sync-full-resync-confirm')).toBeNull();
     expect(resyncBtn.disabled).toBe(false);
     expect(syncBtn.disabled).toBe(false);
 
-    // Disposal while resync confirm modal is open auto-closes modal cleanly
     resyncBtn.click();
     expect(document.getElementById('ala-sync-full-resync-confirm')).not.toBeNull();
     disposeFeature('sync');
     await new Promise((r) => setTimeout(r, 0));
     expect(document.getElementById('ala-sync-full-resync-confirm')).toBeNull();
 
-    // 3. IMP-08 + IMP-10 in confirmDecimalScores: returns false when unset and aborts cleanly via ctx.confirm signal
     setSyncApi({
       hasAuth: () => true,
       viewer: vi.fn().mockResolvedValue({ id: 1, name: 'MatiX', scoreFormat: 'POINT_10_DECIMAL' }),
@@ -1298,7 +1271,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(document.getElementById('ala-sync-decimal-scores-confirm')).toBeNull();
     disposeFeature('sync');
 
-    // 4. IMP-10 in openQuickOverrideModal: uses ctx.alert and guards Save button against re-entry
     let resolveQuickAlert!: () => void;
     const quickAlert = vi.fn().mockImplementation(
       () => new Promise<void>((r) => { resolveQuickAlert = r; })
@@ -1320,7 +1292,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(qoSave.disabled).toBe(false);
     (document.querySelector('#ala-quick-override .ala-core-close') as HTMLButtonElement).click();
 
-    // 5. IMP-10 & IMP-13 in openOverridesModal: ec.alert / ec.confirm + re-entrant guards + hooks.checkCancel isolation + modal close abort
     hooks.checkCancel = () => {
       throw Object.assign(new Error('Sync cancelled should not affect overridesModal'), { cancelled: true });
     };
@@ -1357,7 +1328,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     openOverridesModal(ec);
     const root = modals[0].backdrop;
 
-    // Validation alerts on Save / Ignore guard against re-entry
     const ovSave = root.querySelector('#ala-ov-btn-save') as HTMLButtonElement;
     const ovIgnore = root.querySelector('#ala-ov-btn-ignore') as HTMLButtonElement;
     ovSave.click();
@@ -1376,7 +1346,6 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(ovIgnore.disabled).toBe(false);
 
-    // Scan orphans succeeds despite global hooks.checkCancel throwing
     (root.querySelector('[data-tab="audit"]') as HTMLButtonElement).click();
     (root.querySelector('#ala-ov-btn-scan-orphans') as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 30));
@@ -1388,12 +1357,10 @@ describe('Sync Batch 7 Bug Fixes (BUG-51..BUG-58)', () => {
     expect(ecConfirm).toHaveBeenCalledTimes(1);
     expect(delMalBtn.disabled).toBe(true);
 
-    // Cancel confirm -> no DELETE call, button re-enabled
     resolveDelConfirm(false);
     await new Promise((r) => setTimeout(r, 0));
     expect(delMalBtn.disabled).toBe(false);
 
-    // Confirm delete -> DELETE fails 500 -> calls ec.alert (wait out malCall retries with fake timers)
     vi.useFakeTimers();
     delMalBtn.click();
     resolveDelConfirm(true);
@@ -1447,7 +1414,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
   });
 
   it('BUG-27: resolveTargets and runPool honor AbortSignal / checkCancel and skip remaining MAL lookups', async () => {
-    // 1. runPool stops claiming items once signal aborts
     const poolAc = new AbortController();
     const visited: number[] = [];
     await expect(
@@ -1463,7 +1429,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     ).rejects.toMatchObject({ cancelled: true });
     expect(visited).toEqual([1]);
 
-    // 2. resolveTargets passes signal/checkCancel to searchMalId and skips queued lookups on abort
     store.set('mal_token', 'tok_ok');
     store.set('mal_expires_at', Date.now() + 3600_000);
     const ac = new AbortController();
@@ -1573,7 +1538,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
       expect(opts?.signal).toBe(engineAc.signal);
     }
 
-    // overridesModal.ts: quick modal, doLookup, fetchMissingMeta, scanOrphansBtn, batchFetchUnmatchedMeta
     const ovQueries: Array<{ q: string; opts: any }> = [];
     const ovViewers: Array<any> = [];
     const quickCtx = {
@@ -1614,7 +1578,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     (root.querySelector('[data-tab="audit"]') as HTMLButtonElement).click();
     (root.querySelector('#ala-ov-btn-scan-orphans') as HTMLButtonElement).click();
     expect(ovViewers[0]?.signal).toBeInstanceOf(AbortSignal);
-    // Closing modal aborts scan cleanly without throwing/logging noise
     modals[0].close();
     await new Promise((r) => setTimeout(r, 10));
     expect(ovViewers[0].signal.aborted).toBe(true);
@@ -1663,7 +1626,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
       }
     });
 
-    // 1. Exact Match fullPass deletes ONLY 9999 and protects 2010 (idMal) and 2011 (cached)
     setSyncApi({
       query: vi.fn().mockResolvedValue({
         MediaListCollection: {
@@ -1683,7 +1645,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     await syncType('ANIME', 1, true);
     expect(deletedMalIds).toEqual([9999]);
 
-    // 2. When c.unmatched > 0, Exact Match orphan auto-delete is skipped completely
     deletedMalIds.length = 0;
     stores.ANIME.ids.data['12'] = { m: 0, t: Date.now() };
     setSyncApi({
@@ -1704,7 +1665,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(deletedMalIds).toEqual([]);
     expect(logLines.some((line) => line.includes('unmatched') && line.includes('auto-delete was skipped'))).toBe(true);
 
-    // 3. scanOrphansBtn excludes ignored entries' idMal (2010) and cached MAL ID (2011) from orphans
     malLimiter.until = 0;
     malLimiter.last = 0;
     malLimiter.tokens = malLimiter.burst;
@@ -1759,7 +1719,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
       </div>
     `;
 
-    // 1. HTTP 200 with GraphQL errors must NOT queue
     (document.querySelector('.delete-btn') as HTMLElement).click();
     CoreHooks.emitGqlFetch({
       phase: 'response',
@@ -1773,7 +1732,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // 2. HTTP 200 with DeleteMediaListEntry: null must NOT queue
     (document.querySelector('.delete-btn') as HTMLElement).click();
     CoreHooks.emitGqlFetch({
       phase: 'response',
@@ -1786,7 +1744,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(0);
 
-    // 3. Confirmed DeleteMediaListEntry: { deleted: true } without errors queues pending delete
     (document.querySelector('.delete-btn') as HTMLElement).click();
     CoreHooks.emitGqlFetch({
       phase: 'response',
@@ -1799,7 +1756,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(1);
 
-    // 4. Failed SaveMediaListEntry (HTTP 200 with errors or SaveMediaListEntry: null) keeps pending delete
     CoreHooks.emitGqlFetch({
       phase: 'response',
       url: '/graphql',
@@ -1823,7 +1779,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     });
     expect(getPendingDeletes()).toHaveLength(1);
 
-    // 5. Confirmed SaveMediaListEntry removes pending delete
     CoreHooks.emitGqlFetch({
       phase: 'response',
       url: '/graphql',
@@ -1848,7 +1803,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     store.set('mal_token', 'tok_ok');
     store.set('mal_expires_at', Date.now() + 3600_000);
 
-    // 1. maybeAutoSync skips while startManualSync / confirmDecimalScores is awaiting confirmation
     let resolveViewer!: (v: any) => void;
     const viewerMock = vi.fn().mockImplementation(
       () => new Promise((r) => { resolveViewer = r; })
@@ -1859,20 +1813,19 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     try {
       const manualP = startManualSync();
       maybeAutoSync();
-      expect(viewerMock).toHaveBeenCalledTimes(1); // auto-sync did not start a second viewer/runSync
+      expect(viewerMock).toHaveBeenCalledTimes(1);
       resolveViewer({ id: 1, name: 'MatiX', scoreFormat: 'POINT_10_DECIMAL' });
       await vi.waitFor(() => {
         expect(document.getElementById('ala-decimal-scores-confirm')).not.toBeNull();
       });
       maybeAutoSync();
-      expect(viewerMock).toHaveBeenCalledTimes(1); // still backed off while confirm dialog is open
+      expect(viewerMock).toHaveBeenCalledTimes(1);
       (document.querySelector('#ala-decimal-scores-confirm .ala-core-confirm-cancel') as HTMLButtonElement).click();
       await manualP;
     } finally {
       setSyncConfirm(null);
     }
 
-    // 2. panel.ts skips maybeAutoSync during pendingConfirm (full-resync-confirm open)
     Settings.set('syncAutoAnime', false);
     Settings.set('syncAutoManga', false);
     vi.useFakeTimers();
@@ -1890,7 +1843,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     vi.useRealTimers();
     disposeFeature('sync');
 
-    // 3. runSync aborts sibling syncType immediately when the other fails with auth error
     Settings.set('syncAutoAnime', false);
     Settings.set('syncAutoManga', false);
     await bootModuleForTest('sync');
@@ -1935,7 +1887,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     store.set('mal_expires_at', Date.now() + 3600_000);
     (window as any).__NUXT__ = { state: { auth: { user: { id: 1, name: 'MatiX' } } } };
 
-    // 1. Regex behavior: mixed-case list routes and category subroutes match; /compare subpaths are excluded
     expect(LIST_PATH_RE.test('/user/MatiX/AnimeList')).toBe(true);
     expect(LIST_PATH_RE.test('/user/MatiX/MangaList/')).toBe(true);
     expect(LIST_PATH_RE.test('/user/MatiX/animelist/Completed')).toBe(true);
@@ -1962,7 +1913,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     mountPanel();
     expect(document.getElementById('ala-sync-panel')).toBeNull();
 
-    // Navigating to mixed-case own list or category subroute mounts the panel
     history.replaceState({}, '', '/user/MatiX/AnimeList/Completed');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await new Promise((r) => setTimeout(r, 270));
@@ -1978,7 +1928,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     await new Promise((r) => setTimeout(r, 270));
     expect(document.getElementById('ala-sync-panel')).not.toBeNull();
 
-    // 2. Hot-reload while ACTIONS.sync is awaiting confirmation does not let old finally clear new instance's pendingConfirm
     disposeFeature('sync');
     let resolveOldViewer!: (v: any) => void;
     await bootModuleForTest('sync');
@@ -1992,7 +1941,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     oldSyncBtn.click();
     await new Promise((r) => setTimeout(r, 0));
 
-    // Hot-reload before old ACTIONS.sync resolves
     disposeFeature('sync');
     await bootModuleForTest('sync');
     mountPanel();
@@ -2002,12 +1950,11 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(newResyncBtn.disabled).toBe(true);
     expect(newSyncBtn.disabled).toBe(true);
 
-    // Resolve old ACTIONS.sync while new instance's confirm is open; old finally must NOT clear pendingConfirm
     resolveOldViewer(null);
     await new Promise((r) => setTimeout(r, 10));
     expect(newResyncBtn.disabled).toBe(true);
     expect(newSyncBtn.disabled).toBe(true);
-    // Re-triggering sync must still be blocked by pendingConfirm
+    // Force-enable the DOM button to verify pendingConfirm still blocks re-entry on the new instance.
     newSyncBtn.disabled = false;
     newSyncBtn.click();
     expect(document.querySelectorAll('#ala-sync-full-resync-confirm')).toHaveLength(1);
@@ -2022,7 +1969,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     store.set('mal_token', 'tok_ok');
     store.set('mal_expires_at', Date.now() + 3600_000);
 
-    // 1. Overlapping doLookup responses for the same ID: older slow response must NOT overwrite newer fast response
     let resolveLookup1!: (v: any) => void;
     let resolveLookup2!: (v: any) => void;
     let lookupCount = 0;
@@ -2090,7 +2036,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(root.querySelector('#ala-ov-preview')!.textContent).toContain('Fresh Title');
     expect(root.querySelector('#ala-ov-preview')!.textContent).not.toContain('Stale Title');
 
-    // 2. Orphan delete button stays disabled ("Deleting...") across re-renders while DELETE is in flight
     (root.querySelector('[data-tab="audit"]') as HTMLButtonElement).click();
     (root.querySelector('#ala-ov-btn-scan-orphans') as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 30));
@@ -2101,7 +2046,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(delBtn1.disabled).toBe(true);
     expect(delBtn1.textContent).toBe('Deleting...');
 
-    // Trigger re-render by clicking Keep on Orphan 102 while DELETE 101 is still in flight
     (root.querySelector('.ala-ov-btn-keep-mal[data-mal-id="102"]') as HTMLButtonElement).click();
     const rerenderedDelBtn1 = root.querySelector('.ala-ov-btn-del-mal[data-mal-id="101"]') as HTMLButtonElement;
     expect(rerenderedDelBtn1).not.toBeNull();
@@ -2115,7 +2059,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
   });
 
   it('Cycle 2 Batch 6 (IMP-08, IMP-14): unifies dialog signals on confirm/alert and mounts/repairs/tears down sync panel via rc.mount', async () => {
-    // 1. IMP-08: openQuickOverrideModal & openOverridesModal forward modal signal to alert/confirm and abort on close
     const quickModals: Array<ReturnType<typeof createModal>> = [];
     let quickAlertOpts: any = null;
     const quickCtx = {
@@ -2186,7 +2129,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(ovAlertOpts.signal.aborted).toBe(true);
     expect(ovConfirmOpts.signal.aborted).toBe(true);
 
-    // 2. IMP-14: rc.mount mounting, mutation repair, _limitCancel cleanup on unmount, and route-exit teardown
     vi.useFakeTimers();
     history.replaceState({}, '', '/user/MatiX/animelist');
     (window as any).__NUXT__ = { state: { auth: { user: { id: 1, name: 'MatiX' } } } };
@@ -2203,14 +2145,13 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     expect(sidebar.nextElementSibling).toBe(firstPanel);
     expect(document.getElementById('ala-sync-panel-style')).not.toBeNull();
 
-    // Schedule _limitCancel via renderRateLimitWarning and verify cleanup on mutation-triggered unmount/remount
     malLimiter.until = Date.now() + 5000;
     renderRateLimitWarning(firstPanel);
     expect(typeof firstPanel!._limitCancel).toBe('function');
     const prevCancelSpy = vi.fn(firstPanel!._limitCancel!);
     firstPanel!._limitCancel = prevCancelSpy;
 
-    // Removing panel triggers Core.onBodyMutation -> rc.mount cleans up old element's _limitCancel & remounts
+    // Simulate Vue tearing out the sidebar panel; rc.mount should repair it and cancel the old rate-limit timer.
     firstPanel!.remove();
     await vi.advanceTimersByTimeAsync(60);
     expect(prevCancelSpy).toHaveBeenCalledTimes(1);
@@ -2223,7 +2164,6 @@ describe('Cycle 2 Batch 3 Sync Bug Fixes (BUG-27..BUG-33)', () => {
     const repairedCancelSpy = vi.fn(repairedPanel!._limitCancel!);
     repairedPanel!._limitCancel = repairedCancelSpy;
 
-    // Navigating away tears down panel, style, and _limitCancel
     history.replaceState({}, '', '/');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await vi.advanceTimersByTimeAsync(0);

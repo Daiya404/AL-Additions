@@ -15,6 +15,7 @@ import type {
 
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
+/** Static schema and UI copy for the Developer Mode card in the Advanced settings section. */
 export const DEV_MODE_DEF = {
   id: 'devMode',
   key: 'devModeEnabled',
@@ -26,6 +27,11 @@ export const DEV_MODE_DEF = {
   coreChannels: CORE_DEBUG_CHANNELS
 } as const;
 
+/**
+ * Builds the default `debug` settings map for `core` and all currently registered debuggable modules.
+ *
+ * @returns Default debug settings map with all scopes disabled and channels enabled.
+ */
 export function getDefaultDebugSettings(): DebugSettingsMap {
   const out: DebugSettingsMap = {
     [CORE_DEBUG_SCOPE]: {
@@ -55,6 +61,13 @@ export function getDefaultDebugSettings(): DebugSettingsMap {
   return out;
 }
 
+/**
+ * Merges a raw `debug` settings map with current defaults while preserving unknown scopes
+ * (for modules loaded conditionally or in a different order) and stripping prototype-polluting keys.
+ *
+ * @param raw Unvalidated debug settings value from storage or backup import.
+ * @returns Normalized debug settings map safe for runtime lookup and persistence.
+ */
 export function normalizeDebugSettings(raw: unknown): DebugSettingsMap {
   const defaults = getDefaultDebugSettings();
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, any>) : {};
@@ -112,6 +125,7 @@ const debugRow = Settings.registerCoreSetting({
   validate: (val) => ({ valid: true, value: normalizeDebugSettings(val) })
 });
 
+// Compute `def` dynamically so modules registered after `devMode.ts` loads are included.
 Object.defineProperty(debugRow, 'def', {
   get: () => getDefaultDebugSettings(),
   enumerable: true,

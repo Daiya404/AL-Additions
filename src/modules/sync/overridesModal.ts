@@ -132,6 +132,7 @@ function matchesSearch(text: string, id: number | string, extraId: number | stri
   return qIdx === q.length;
 }
 
+// Reject non-HTTP(S) schemes (e.g. javascript:, data:) before rendering cover URLs into HTML.
 const safeCoverUrl = (url: string | undefined): string => {
   const trimmed = String(url || '').trim();
   return /^https?:\/\//i.test(trimmed) ? trimmed : '';
@@ -192,6 +193,15 @@ async function batchFetchUnmatchedMeta(
   }
 }
 
+/**
+ * Opens the quick MAL mapping modal for a single AniList media entry (used by the
+ * `manualOverrides:quickEdit` service). Escapes all rendered metadata and aborts
+ * pending queries/dialogs when either the modal or owning feature context closes.
+ * @param mediaId AniList media ID to map or mark AniList-Only.
+ * @param mediaType Fallback media type until AniList metadata loads; defaults to `ANIME`.
+ * @param ctx Feature context providing modal, alert, API, and abort signal bindings.
+ * @param onUpdated Optional callback invoked after saving, ignoring, or resetting the override.
+ */
 export async function openQuickOverrideModal(
   mediaId: number,
   mediaType: SyncMediaType = 'ANIME',
@@ -349,11 +359,18 @@ export async function openQuickOverrideModal(
   }
 }
 
+/**
+ * Opens the full Manual Mappings, Sync Audit, and JSON Import/Export modal.
+ * When `ec.onApply` is provided (settings editor staging mode), edits stay in a local
+ * draft until the user clicks Done; otherwise changes persist immediately.
+ * @param ec JSON editor context providing modal/dialog helpers, optional staging `value`/`onApply`, API, logger, and abort signal.
+ */
 export function openOverridesModal(ec: JsonEditorContext): void {
   if (ec.signal?.aborted) return;
   const api = ec.api ?? syncApi;
   const staging = typeof ec?.onApply === 'function';
   const initCheck = staging ? validateOverrides(ec!.value) : null;
+  // Deep-clone staged overrides so in-modal edits can be discarded by closing without clicking Done.
   let draftOverrides: ManualOverrideStore = staging
     ? JSON.parse(JSON.stringify(initCheck?.valid && initCheck.overrides ? initCheck.overrides : {}))
     : {};
@@ -575,7 +592,6 @@ export function openOverridesModal(ec: JsonEditorContext): void {
     });
   });
 
-  // State
   let activePreview: LoadedPreview | null = null;
   let statusFilter = 'all';
   let typeFilter = 'all';
@@ -620,7 +636,6 @@ export function openOverridesModal(ec: JsonEditorContext): void {
     }
   };
 
-
   let lookupSeq = 0;
 
   const doLookup = async (id: number) => {
@@ -660,6 +675,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
 
     try {
       const res = await api?.query(q, { id }, { signal: malSignal });
+      // Drop stale out-of-order responses if the user changed the input or cleared the form.
       if (seq !== lookupSeq || isClosed() || extractAlId(alInput.value) !== id) return;
 
       const m = res?.Media;
@@ -718,6 +734,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
   listen(clearBtn, 'click', clearForm);
 
   const fetchMissingMeta = (id: number) => {
+    // In staging mode, bind to ec.signal so post-Done metadata enrichment still completes.
     api?.query(
       `query ($id: Int) { Media(id: $id) { id type title { userPreferred english romaji } coverImage { medium } } }`,
       { id },
@@ -1083,6 +1100,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
   }
   let scannedOrphans: OrphanItem[] | null = null;
   let orphanScanErrors: string[] = [];
+  // Keyed by `${type}:${malId}` so disabled Deleting... buttons survive list re-renders.
   const deletingOrphans = new Set<string>();
 
   const orphansControls = backdrop.querySelector('#ala-ov-orphans-controls') as HTMLElement;
@@ -1237,6 +1255,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
         }
 
         const overrides = readOverrides();
+        // Keep Anime and Manga ID sets separate because MAL uses independent ID spaces per type.
         const knownMalIdsByType: Record<SyncMediaType, Set<number>> = {
           ANIME: new Set<number>(),
           MANGA: new Set<number>()
@@ -1255,6 +1274,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
                 if (ov.malId > 0) {
                   known.add(ov.malId);
                 } else if (ov.malId === 0) {
+                  // Protect AniList-Only entries' MAL counterparts so they aren't flagged as orphans.
                   if (e.idMal > 0) known.add(e.idMal);
                   const cached = syncStoresInitialized ? Number(stores[t].ids.data[e.mediaId]?.m) || 0 : 0;
                   if (cached > 0) known.add(cached);
@@ -1274,6 +1294,7 @@ export function openOverridesModal(ec: JsonEditorContext): void {
 
         const foundOrphans: OrphanItem[] = [];
         for (const t of ['ANIME', 'MANGA'] as const) {
+          // Skip MAL scan for any type whose AniList fetch failed to avoid false-positive orphans.
           if (!succeededTypes.has(t)) continue;
           try {
             const malList = await malFetchList(t, { signal: malSignal });

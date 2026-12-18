@@ -7,10 +7,25 @@ const malLog = createCoreLogger('mal');
 export const OVERRIDES_SETTING_KEY = 'syncManualOverrides';
 export const MANUAL_OVERRIDES_ENABLED_KEY = 'manualOverridesEnabled';
 
+/**
+ * Checks whether manual AniList-to-MAL ID overrides are enabled in settings.
+ *
+ * @returns `true` when the `manualOverridesEnabled` toggle is on.
+ */
 export function isManualOverridesEnabled(): boolean {
   return parseToggle(store.get(SETTING_PREFIX + MANUAL_OVERRIDES_ENABLED_KEY, false));
 }
 
+/**
+ * Validates and normalizes a single override record keyed by AniList media ID.
+ * Strict `String(id) === key` rejects prototype keys (`constructor`, `__proto__`), floats, and padded IDs;
+ * `malId === 0` marks an entry as AniList-only (ignored for MAL sync), and `cover` must be `http(s)://`.
+ *
+ * @param key AniList media ID key string.
+ * @param val Raw override record to validate.
+ * @param defaultUpdatedAt Fallback timestamp (ms) when `val.updatedAt` is absent or invalid.
+ * @returns Normalized `{ id, entry }` pair or `{ error }` description.
+ */
 function normalizeOverrideEntry(
   key: string,
   val: unknown,
@@ -63,6 +78,11 @@ function normalizeOverrideEntry(
   return { id, entry };
 }
 
+/**
+ * Reads and sanitizes the persisted manual override map, skipping any corrupted entries.
+ *
+ * @returns Validated override map keyed by stringified AniList media ID.
+ */
 export function getManualOverrides(): ManualOverrideStore {
   let raw = store.get<any>(SETTING_PREFIX + OVERRIDES_SETTING_KEY, {});
   if (typeof raw === 'string') {
@@ -83,16 +103,33 @@ export function getManualOverrides(): ManualOverrideStore {
   return result;
 }
 
+/**
+ * Persists the full manual override map to storage.
+ *
+ * @param overrides Complete override store to save.
+ */
 export function saveManualOverrides(overrides: ManualOverrideStore): void {
   store.set(SETTING_PREFIX + OVERRIDES_SETTING_KEY, overrides);
 }
 
+/**
+ * Looks up the override record for a media ID when manual overrides are enabled.
+ *
+ * @param mediaId Positive integer AniList media ID.
+ * @returns Matching override record, or `undefined` when disabled, invalid, or unmapped.
+ */
 export function getOverride(mediaId: number): ManualOverride | undefined {
   if (!Number.isSafeInteger(mediaId) || mediaId <= 0 || !isManualOverridesEnabled()) return undefined;
   const all = getManualOverrides();
   return Object.prototype.hasOwnProperty.call(all, String(mediaId)) ? all[String(mediaId)] : undefined;
 }
 
+/**
+ * Validates and stores a manual override for `mediaId` (no-op if `mediaId` or payload is invalid).
+ *
+ * @param mediaId Positive integer AniList media ID.
+ * @param data Override fields (`malId: 0` marks the entry as AniList-only).
+ */
 export function setOverride(
   mediaId: number,
   data: Omit<ManualOverride, 'updatedAt'> & { updatedAt?: number }
@@ -117,6 +154,11 @@ export function setOverride(
   saveManualOverrides(all);
 }
 
+/**
+ * Deletes the manual override for `mediaId`, if present.
+ *
+ * @param mediaId Positive integer AniList media ID.
+ */
 export function removeOverride(mediaId: number): void {
   if (!Number.isSafeInteger(mediaId) || mediaId <= 0) return;
   const all = { ...getManualOverrides() };
@@ -124,11 +166,24 @@ export function removeOverride(mediaId: number): void {
   saveManualOverrides(all);
 }
 
+/**
+ * Checks whether `mediaId` is explicitly mapped to `malId: 0` (AniList-only / skip MAL sync).
+ *
+ * @param mediaId Positive integer AniList media ID.
+ * @returns `true` when ignored via an active manual override.
+ */
 export function isIgnored(mediaId: number): boolean {
   const o = getOverride(mediaId);
   return !!o && o.malId === 0;
 }
 
+/**
+ * Resolves the effective MAL ID for an AniList media entry.
+ *
+ * @param mediaId Positive integer AniList media ID.
+ * @param defaultMalId Fallback MAL ID reported by AniList.
+ * @returns Override or fallback MAL ID, or `null` if ignored (`malId: 0`) or unmapped.
+ */
 export function getEffectiveMalId(mediaId: number, defaultMalId?: number | null): number | null {
   const o = getOverride(mediaId);
   if (o) {
@@ -137,6 +192,12 @@ export function getEffectiveMalId(mediaId: number, defaultMalId?: number | null)
   return defaultMalId && defaultMalId > 0 ? defaultMalId : null;
 }
 
+/**
+ * Validates a raw JSON string or object into a sanitized `ManualOverrideStore`.
+ *
+ * @param raw JSON string (empty string yields `{}`) or plain object map.
+ * @returns Validation result containing sanitized `overrides` or an `error` message.
+ */
 export function validateOverrides(raw: unknown): {
   valid: boolean;
   overrides?: ManualOverrideStore;
@@ -173,6 +234,13 @@ export function validateOverrides(raw: unknown): {
   return { valid: true, overrides: result };
 }
 
+/**
+ * Validates and imports manual overrides into storage, either replacing or merging with existing entries.
+ *
+ * @param raw JSON string or plain object map of overrides.
+ * @param mode Whether to `'replace'` existing entries or `'merge'` into them (default `'replace'`).
+ * @returns Import outcome with imported entry `count` on success or `error` on failure.
+ */
 export function importOverrides(
   raw: unknown,
   mode: 'replace' | 'merge' = 'replace'
@@ -189,6 +257,12 @@ export function importOverrides(
 const STALE_MS = 24 * 3600 * 1000;
 let refreshing = false;
 
+/**
+ * Refreshes title, type, and cover metadata for overrides older than 24 hours in batches of 50.
+ * Re-reads storage after each batch so concurrent edits are preserved, and exits quietly on abort.
+ *
+ * @param opts Optional abort signal.
+ */
 export async function refreshStaleOverrides(opts?: { signal?: AbortSignal }): Promise<void> {
   const signal = opts?.signal;
   if (refreshing || signal?.aborted) return;
@@ -223,6 +297,7 @@ export async function refreshStaleOverrides(opts?: { signal?: AbortSignal }): Pr
         const res = await AniList.query(q, { ids: batch }, { signal });
         if (signal?.aborted) break;
         const list = Array.isArray(res?.Page?.media) ? res.Page.media : [];
+        // Re-read storage post-await so user edits made while the query was in flight are not overwritten.
         const current = getManualOverrides();
         let changed = false;
 

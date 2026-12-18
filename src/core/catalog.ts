@@ -52,14 +52,18 @@ const STALE_ACTIVE_TTL_MS = 12 * 60 * 60_000;
 const STALE_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60_000;
 const PAGE_SIZE = 50;
 
+/** IndexedDB row record for a cached AniList entity. */
 export interface StoredCatalogRow {
   id: number;
   data: Record<string, unknown>;
+  /** Hex-encoded bigint bitmask of populated leaf paths indexed by `StoredCatalogMeta.pathToBit`. */
   mask: string;
+  /** Epoch ms timestamp of the last merged write for staleness TTL checks. */
   updatedAt: number;
   status?: string;
 }
 
+/** Per-entity metadata persisted in `_meta` tracking bitmask assignments, seeding progress, and compaction. */
 export interface StoredCatalogMeta {
   entity: CatalogEntity;
   pathToBit: Record<string, number>;
@@ -179,6 +183,7 @@ function createIndexedDbPersistence(idbFactory: IDBFactory): CatalogPersistence 
         req.onsuccess = () => {
           const db = req.result;
           db.onversionchange = () => {
+            // Release connection immediately so schema upgrades in another tab do not block.
             try {
               db.close();
             } catch {}
@@ -309,6 +314,13 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val));
 }
 
+/**
+ * Merges keyed sub-arrays (`tags`, `externalLinks`, connection `nodes`) by identity so partial projections do not clobber fields from richer queries.
+ * @param prevArr Existing array value from the cached row.
+ * @param nextArr Incoming array of object items to merge in.
+ * @param keyFn Extracts a stable merge key per item, or `null` to skip matching.
+ * @returns Merged shallow-cloned array preserving keys from matching prior entries.
+ */
 function mergeKeyedObjectArray(
   prevArr: unknown,
   nextArr: Record<string, unknown>[],
@@ -383,6 +395,7 @@ function mergeNodeData(
   return out;
 }
 
+/** Options for constructing an isolated catalog engine instance (injectable persistence/clock/network for tests). */
 export interface CatalogEngineOptions {
   persistence?: CatalogPersistence;
   idbFactory?: IDBFactory;
@@ -424,6 +437,7 @@ interface BucketRuntime {
   lastRefreshScanAt: number;
 }
 
+/** Extended `CatalogApi` exposing lifecycle control for core bootstrap and unit tests. */
 export interface CatalogEngine extends CatalogApi {
   configure(opts: { getApi?: () => Pick<AniListClient, 'query' | 'resumeAt'> | null }): void;
   runMaintenanceCycle(): Promise<void>;
@@ -432,8 +446,10 @@ export interface CatalogEngine extends CatalogApi {
 }
 
 /**
- * Creates a shared kernel catalog instance encapsulating per-entity IndexedDB stores,
- * GraphQL subscription AST merging, passive `onGqlFetch` harvesting, and idle seeding/compaction.
+ * Creates a shared IndexedDB-backed entity catalog that passively harvests AniList GraphQL responses,
+ * coalesces per-subscriber field selections into per-entity bitmasks, and runs throttled background maintenance.
+ * @param options Injectable persistence, clock, client lookup, and scheduling overrides.
+ * @returns Catalog engine instance with lifecycle controls.
  */
 export function createCatalogEngine(options: CatalogEngineOptions = {}): CatalogEngine {
   const persistence: CatalogPersistence =
@@ -514,6 +530,7 @@ export function createCatalogEngine(options: CatalogEngineOptions = {}): Catalog
         .then((rows) => {
           const map = new Map<number, StoredCatalogRow>();
           for (const row of rows) map.set(row.id, row);
+          // Overlay writes buffered while IndexedDB read was in flight so newer data is not lost.
           for (const [id, pending] of bucket.pendingWrites.entries()) {
             map.set(id, pending);
           }
@@ -706,6 +723,7 @@ export function createCatalogEngine(options: CatalogEngineOptions = {}): Catalog
   }): void => {
     if (disposed || ev.phase !== 'response' || !ev.ok || ev.errors?.length || !ev.data) return;
     if (activeTrees.size === 0) return;
+    // Skip responses from the catalog's own seeding/hydration queries (which apply records directly).
     const sig = `${ev.query}\u0000${JSON.stringify(ev.variables || {})}`;
     if (internalQueries.has(sig)) return;
 
@@ -772,6 +790,7 @@ export function createCatalogEngine(options: CatalogEngineOptions = {}): Catalog
     const sortedKey = `${[...targetIds].sort((a, b) => a - b).join(',')}:${listSelectionLeafPaths(tree).join(',')}`;
     const existingFlight = bucket.inFlightHydrates.get(sortedKey);
     if (existingFlight) {
+      // Waiter-isolated abort: one caller aborting does not cancel the shared hydrate flight.
       await raceWithSignal(existingFlight, opts?.signal);
       return;
     }
@@ -986,6 +1005,7 @@ export function createCatalogEngine(options: CatalogEngineOptions = {}): Catalog
         const ttl = isLiveMedia ? STALE_ACTIVE_TTL_MS : STALE_ARCHIVE_TTL_MS;
         const age = now - row.updatedAt;
         if (age >= ttl) {
+          // Prioritize actively airing/upcoming media over completed archive entries.
           staleCandidates.push({
             row,
             priority: (isLiveMedia ? 1_000_000_000 : 0) + age
@@ -1228,4 +1248,5 @@ export function createCatalogEngine(options: CatalogEngineOptions = {}): Catalog
   };
 }
 
+/** Shared singleton catalog engine used by `ctx.catalog` across all modules. */
 export const CoreCatalog = createCatalogEngine();
