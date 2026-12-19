@@ -27,6 +27,7 @@ import { RateLimiter } from '../utils/limiter';
 
 const anilistLog = createCoreLogger('anilist');
 
+// AniList DOM navbar selectors used to detect logged-in vs. logged-out state before/after Nuxt hydration
 const NAV_SELECTORS = {
   loginNav: 'nav a[href="/login"], .nav a[href="/login"]',
   userNav: 'nav a[href^="/user/"], .nav-wrap a[href^="/user/"], .nav a[href^="/user/"]',
@@ -48,6 +49,7 @@ function navUserName(doc: Document = document): string {
   try {
     return decodeURIComponent(m[1]);
   } catch {
+    // Fall back to raw segment if the href contains malformed percent-encoding.
     return m[1];
   }
 }
@@ -68,12 +70,20 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw createAbortError(signal);
 }
 
+/** Metadata extracted from a cacheable single-root GraphQL query. */
 interface EntityMeta {
   entityKey: string;
   isSuperset: boolean;
   requiredFields: Set<string>;
 }
 
+/**
+ * Strips `#` comments and replaces GraphQL string and block-string literals with `""`
+ * so braces, colons, or keywords inside literals cannot confuse structural parsing.
+ *
+ * @param q Raw GraphQL query text.
+ * @returns Sanitized query text with comments and string contents removed.
+ */
 function stripCommentsAndStrings(q: string): string {
   let out = '';
   let i = 0;
@@ -122,6 +132,13 @@ function stripCommentsAndStrings(q: string): string {
   return out;
 }
 
+/**
+ * Parses a single-root GraphQL query into its root field, arguments, and inner selection.
+ *
+ * @param q Raw GraphQL query text.
+ * @returns Parsed `{ rootField, rootArgs, innerSelection }`, or `null` for mutations, subscriptions,
+ *   fragments, aliases, directives, or multi-root queries so non-trivial shapes bypass entity aliasing.
+ */
 function parseRootSelection(q: string): { rootField: string; rootArgs: string; innerSelection: string } | null {
   const stripped = stripCommentsAndStrings(q);
   const firstBrace = stripped.indexOf('{');
@@ -189,6 +206,7 @@ function parseRootSelection(q: string): { rootField: string; rootArgs: string; i
         let j = end;
         while (j < len && /\s/.test(stripped[j])) j++;
 
+        // Reject root-field aliases so aliased responses cannot overwrite canonical keys.
         if (stripped[j] === ':') {
           return null;
         }
@@ -224,6 +242,12 @@ function parseRootSelection(q: string): { rootField: string; rootArgs: string; i
   return { rootField, rootArgs, innerSelection };
 }
 
+/**
+ * Splits top-level `key: value` GraphQL arguments while preserving nested `{}` / `[]` / `()` delimiters.
+ *
+ * @param args Raw text inside a field's argument parentheses.
+ * @returns Map of argument names to trimmed raw value strings, or `null` if malformed.
+ */
 function parseTopLevelArgs(args: string): Record<string, string> | null {
   if (!args) return {};
   const result: Record<string, string> = {};
@@ -267,6 +291,7 @@ function parseTopLevelArgs(args: string): Record<string, string> | null {
   return result;
 }
 
+// Distinguishes an unsupported/unresolvable argument literal from an omitted `undefined` value.
 const UNRESOLVABLE_ARG = Symbol('unresolvable');
 
 function parsePositiveId(raw: unknown): number | null {
@@ -282,6 +307,12 @@ function parsePositiveId(raw: unknown): number | null {
   return null;
 }
 
+/**
+ * Extracts dotted field paths (e.g. `lists.entries.media.status`) from a plain selection set.
+ *
+ * @param inner Selection set text inside the root field's braces.
+ * @returns Set of dotted field paths, or `null` on empty `{}` blocks or unbalanced braces.
+ */
 function extractSelectionPaths(inner: string): Set<string> | null {
   const paths = new Set<string>();
   const stack: string[] = [];
@@ -311,10 +342,20 @@ function extractSelectionPaths(inner: string): Set<string> | null {
   return stack.length === 0 && paths.size > 0 ? paths : null;
 }
 
+/**
+ * Classifies a GraphQL query into a canonical entity cache key (`MediaListCollection`, `Media`, or `Viewer`)
+ * and computes its required field-path set.
+ *
+ * @param query GraphQL query text.
+ * @param vars Query variables map used to resolve argument values and detect unbound variables.
+ * @returns Entity cache metadata, or `null` if the query uses aliases, fragments, directives,
+ *   subfield arguments, unsupported root arguments, or non-null unbound variables.
+ */
 function parseEntityMeta(query: string, vars: Record<string, any>): EntityMeta | null {
   if (typeof query !== 'string') return null;
   const parsed = parseRootSelection(query);
   if (!parsed) return null;
+  // Subfield arguments, aliases, directives, or fragments alter response shape beyond field-path subset matching.
   if (/[:.@()]/.test(parsed.innerSelection)) return null;
 
   const requiredFields = extractSelectionPaths(parsed.innerSelection);
@@ -325,6 +366,7 @@ function parseEntityMeta(query: string, vars: Record<string, any>): EntityMeta |
   const safeVars = vars && typeof vars === 'object' ? vars : {};
 
   if (parsed.rootField === 'MediaListCollection') {
+    // Only userId/userName/type are modeled in the cache key; status/chunk filters bypass entityCache.
     const allowedArgs = new Set(['userId', 'userName', 'type']);
     for (const k of Object.keys(argMap)) {
       if (!allowedArgs.has(k)) return null;
@@ -354,6 +396,7 @@ function parseEntityMeta(query: string, vars: Record<string, any>): EntityMeta |
       return null;
     }
 
+    // Reject non-null unbound variables so unused parameters cannot alias another query's cache entry.
     for (const k of Object.keys(safeVars)) {
       if (!boundVars.has(k) && safeVars[k] !== undefined && safeVars[k] !== null) {
         return null;
@@ -424,6 +467,7 @@ function parseEntityMeta(query: string, vars: Record<string, any>): EntityMeta |
     }
 
     return {
+      // Keep typed (ANIME/MANGA) and untyped (*) Media lookups isolated because AniList IDs can differ by type.
       entityKey: `Media:${mediaId}:${resolvedType || '*'}`,
       isSuperset: requiredFields.size > 10,
       requiredFields
@@ -538,6 +582,12 @@ function hasOnlySimpleSelectionTokens(snippet: string): boolean {
   return /^[\s,]*$/.test(snippet.slice(pos));
 }
 
+/**
+ * Validates caller-supplied `mediaFields` and builds the GraphQL query and cacheability spec for `getMediaList`.
+ *
+ * @param mediaFields Additional GraphQL selection snippet or list of snippets under `entry.media`.
+ * @returns Built query, required field paths, extracted extra paths, and cache eligibility flag.
+ */
 function resolveMediaListQuerySpec(mediaFields?: string | readonly string[]): MediaListQuerySpec {
   const rawList = mediaFields == null ? [] : Array.isArray(mediaFields) ? mediaFields : [mediaFields];
   const seen = new Set<string>();
@@ -569,6 +619,7 @@ function resolveMediaListQuerySpec(mediaFields?: string | readonly string[]): Me
 
   const query = `${MEDIA_LIST_QUERY_PREFIX}\n              ${extraSelection}${MEDIA_LIST_QUERY_SUFFIX}`;
 
+  // Custom subfield arguments/aliases/directives bypass caches because stored lists only reflect default fields.
   if (/[:.@()]/.test(extraSelection)) {
     if (!/[a-zA-Z_]/.test(extraSelection)) {
       throw new Error('Invalid mediaFields selection for getMediaList');
@@ -601,6 +652,13 @@ function resolveMediaListQuerySpec(mediaFields?: string | readonly string[]): Me
   };
 }
 
+/**
+ * Checks whether cached entries include every extra dotted path requested under `entry.media`.
+ *
+ * @param entries Cached list entries to inspect.
+ * @param extraPaths Dotted field paths expected under each entry's `media` object.
+ * @returns `true` if `entries` is empty or every entry exposes all requested paths (allowing `null` subtrees).
+ */
 function hasRequestedMediaPaths(entries: MediaListEntryItem[], extraPaths: Set<string>): boolean {
   if (entries.length === 0) return true;
   const segmentsList = Array.from(extraPaths, (p) => p.split('.'));
@@ -610,6 +668,7 @@ function hasRequestedMediaPaths(entries: MediaListEntryItem[], extraPaths: Set<s
     for (const segments of segmentsList) {
       let cur: any = media;
       for (let i = 0; i < segments.length; i++) {
+        // A nullable nested field (e.g. `relations: null`) satisfies presence of the path.
         if (cur === null) break;
         if (typeof cur !== 'object' || !(segments[i] in cur)) {
           return false;
@@ -621,7 +680,9 @@ function hasRequestedMediaPaths(entries: MediaListEntryItem[], extraPaths: Set<s
   return true;
 }
 
+/** AniList GraphQL client with rate limiting, subset entity caching, in-flight coalescing, and session reconciliation. */
 export const AniList = (() => {
+  // Start conservatively at 25 req/min; `handle()` adapts upward/downward from `X-RateLimit-Limit`.
   const limiter = new RateLimiter({ rate: 25, max: 90, burst: 1, persistKey: 'ala_anilist_api_resume_at' });
 
   interface CachedRecord {
@@ -646,12 +707,14 @@ export const AniList = (() => {
   const inflightExact = new Map<string, InflightExact>();
   const inflightEntities = new Map<string, InflightEntity>();
   const ENTITY_TTL = 3 * 60_000;
+  // Monotonic epochs prevent pre-invalidation or pre-logout responses from writing stale state back.
   let cacheEpoch = 0;
   let viewerEpoch = 0;
   let unsubGql: (() => void) | null = null;
 
   const pageWin = (): any => (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
 
+  // Isolates cross-script / FastLoad cache bridge reads from Xray or broken page-world objects.
   function safeBridge<T>(fn: () => T): T | undefined {
     try {
       return fn();
@@ -685,6 +748,7 @@ export const AniList = (() => {
     } else {
       const normPrefix = entityKeyPrefix.replace(/:+$/, '');
       if (normPrefix) {
+        // Match on `:` boundaries so `Media:1` does not invalidate `Media:10`.
         const matchesPrefix = (k?: string): boolean =>
           !!k && (k === normPrefix || k.startsWith(`${normPrefix}:`));
         for (const k of entityCache.keys()) {
@@ -703,6 +767,7 @@ export const AniList = (() => {
     maybeUnsubscribeMutationListener();
   }
 
+  // Subscribe lazily to page GraphQL mutations only while local cache or in-flight queries exist.
   function ensureMutationListener(): void {
     if (unsubGql) return;
     try {
@@ -736,6 +801,7 @@ export const AniList = (() => {
 
   const clearViewer = (): void => {
     viewerEpoch++;
+    // Block re-entrant `recordHint` writes while clearing session keys and cache bridge auth.
     CoreHooks.setSessionClearing(true);
     try {
       for (const k of ANILIST_SESSION_KEYS) {
@@ -754,6 +820,12 @@ export const AniList = (() => {
     return { win, doc };
   }
 
+  /**
+   * Reads the active AniList session snapshot from `__NUXT__`, DOM nav, `entityCache`, and stored state.
+   *
+   * @param opts Pass `{ reconcile: true }` to purge mismatched stored session state first.
+   * @returns Read-only snapshot containing `userId`, `username`, and `scoreFormat` (`null` when unavailable).
+   */
   function peek(opts?: { reconcile?: boolean }): import('../types').AniListSessionSnapshot {
     if (opts?.reconcile) syncFromPage();
     const { win, doc } = readPageDoc();
@@ -816,10 +888,15 @@ export const AniList = (() => {
     };
   }
 
+  /**
+   * Reconciles stored session keys and `entityCache` against the live page's logged-in user
+   * (`__NUXT__` state and navbar DOM), clearing stale state only when a mismatch or logout is detected.
+   */
   function syncFromPage(): void {
     const { win, doc } = readPageDoc();
 
     if (doc && isLoggedOutNav(doc)) {
+      // Avoid calling `clearViewer()` / `bridge.clear()` repeatedly when already logged out.
       const hasStoredSession = ANILIST_SESSION_KEYS.some((k) => store.get(k, undefined) !== undefined);
       if (hasStoredSession || entityCache.has('Viewer')) {
         clearViewer();
@@ -922,6 +999,7 @@ export const AniList = (() => {
     if (Number.isFinite(retry) && retry > 0) return Math.max(0, Math.min(retry * 1000, 120000));
     const reset = Number(header(res, 'X-RateLimit-Reset'));
     if (Number.isFinite(reset) && reset > 0) {
+      // Normalize both epoch-seconds and epoch-ms headers, clamping negative clock skew to 0.
       return Math.max(0, Math.min((reset > 1e12 ? reset : reset * 1000) - Date.now(), 120000));
     }
     return 0;
@@ -947,6 +1025,7 @@ export const AniList = (() => {
     const safeRetries = Number.isFinite(retries) ? Math.max(0, Math.floor(retries)) : 3;
     const csrfToken = getCsrfToken();
     const win = pageWin();
+    // Bind page-world fetch so AniList session cookies and origin context are preserved.
     const fetchFn = (typeof win.fetch === 'function' ? win.fetch : fetch).bind(win);
     const backoff = () => sleep(Math.min(30000, 1500 * (attempt + 1)), signal);
 
@@ -974,6 +1053,7 @@ export const AniList = (() => {
         credentials: 'include',
         body: JSON.stringify({ query: q, variables }),
         signal,
+        // Marker lets FastLoad's fetch hook distinguish our own queries from page queries.
         __alfl: 'internal'
       } as RequestInit);
     } catch (e: any) {
@@ -995,6 +1075,7 @@ export const AniList = (() => {
     }
 
     if ((res.status === 429 || res.status >= 500) && safeRetries > 0) {
+      // 429 cooldown is already scheduled on `limiter` by `handle(res)`; only 5xx needs explicit backoff.
       if (res.status >= 500) await backoff();
       throwIfAborted(signal);
       return executeNetworkRequest<T>(q, variables, safeRetries - 1, forceFresh, attempt + 1, signal);
@@ -1020,6 +1101,15 @@ export const AniList = (() => {
     return json.data as T;
   }
 
+  /**
+   * Executes an AniList GraphQL query or mutation with rate limiting, entity subset caching,
+   * and SharedFlight in-flight deduplication.
+   *
+   * @param q GraphQL query or mutation string.
+   * @param variables GraphQL variables map.
+   * @param optionsOrRetries Request options or retry count (defaults to `3` retries).
+   * @returns Parsed GraphQL `data` payload.
+   */
   async function query<T = any>(
     q: string,
     variables: Record<string, any> = {},
@@ -1035,6 +1125,7 @@ export const AniList = (() => {
     const isMutation = isGqlMutation(q);
 
     if (isMutation) {
+      // Invalidate both before and after mutations so concurrent reads neither hit stale state nor cache mid-mutation snapshots.
       invalidate();
       return executeNetworkRequest<T>(q, variables, retries, false, 0, opts.signal).finally(() => {
         invalidate();
@@ -1085,6 +1176,7 @@ export const AniList = (() => {
     const flight = createSharedFlight<T>({
       start: (sharedSignal) =>
         executeNetworkRequest<T>(q, variables, retries, opts.forceFresh, 0, sharedSignal).then((data) => {
+          // Skip caching if invalidated mid-flight, chunked (`hasNextChunk`), or if it would shrink a fresh superset entry.
           if (meta && data && cacheEpoch === reqEpoch && (data as any)?.MediaListCollection?.hasNextChunk !== true) {
             const existing = entityCache.get(meta.entityKey);
             const wouldDowngrade =
@@ -1193,6 +1285,7 @@ export const AniList = (() => {
       return formatMediaListResult(mlc);
     }
 
+    // FastLoad RPC caches may store normalized Normalizr-style entity maps instead of nested `lists`.
     const entities = payload.entities || payload;
     const entriesMap = entities?.listEntry || entities?.mediaListEntry;
     if (entriesMap && typeof entriesMap === 'object') {
@@ -1278,6 +1371,7 @@ export const AniList = (() => {
     if (sep <= 0) return false;
     const who = rest.slice(0, sep);
     const varsSuffix = rest.slice(sep + 1);
+    // Reject filtered/chunked keys (e.g. `{"chunk":1}` or `{"status":"COMPLETED"}`).
     if (varsSuffix !== '{}' && !varsSuffix.startsWith('{}:')) return false;
     if (resolvedId && who === String(resolvedId)) return true;
     if (resolvedName && who.toLowerCase() === resolvedName.toLowerCase()) return true;
@@ -1476,6 +1570,15 @@ export const AniList = (() => {
     return null;
   }
 
+  /**
+   * Fetches a user's anime or manga list, consulting local `entityCache`, FastLoad's `gqlStore` /
+   * `rpcCache`, and in-flight FastLoad RPC prefetches before falling back to GraphQL.
+   *
+   * @param target AniList user ID or username.
+   * @param type List media type (`'ANIME'` or `'MANGA'`).
+   * @param options Cache bypass, explicit user identifiers, abort signal, and extra `mediaFields`.
+   * @returns Normalized collection, list groups, flattened entries, and user metadata.
+   */
   async function getMediaList(
     target: number | string,
     type: 'ANIME' | 'MANGA' = 'ANIME',
@@ -1557,6 +1660,7 @@ export const AniList = (() => {
         return null;
       };
 
+      // Deduplicate alias keys (e.g. id vs. username) pointing to the same FastLoad flight promise.
       const seenFlights = new Set<unknown>();
 
       for (const k of rpcKeys) {
@@ -1606,6 +1710,14 @@ export const AniList = (() => {
     return formatMediaListResult(mlc);
   }
 
+  /**
+   * Resolves the authenticated AniList viewer, guarding against mid-flight account switches via
+   * `viewerEpoch` and retrying once if `scoreFormat` is missing.
+   *
+   * @param forceFresh Skip stored viewer cache and query AniList directly.
+   * @param opts Optional abort signal.
+   * @returns Viewer `{ id, name, scoreFormat }`, or `null` when logged out, mismatched, or unavailable.
+   */
   async function viewer(forceFresh = false, opts?: { signal?: AbortSignal }): Promise<ViewerInfo | null> {
     throwIfAborted(opts?.signal);
     const doc = (pageWin().document || document) as Document;
@@ -1654,6 +1766,7 @@ export const AniList = (() => {
       return null;
     }
 
+    // Guard against cached Viewer responses from minimal queries that omitted mediaListOptions.
     if (d?.Viewer && !d.Viewer.mediaListOptions?.scoreFormat && !forceFresh) {
       invalidateLocal('Viewer');
       d = await fetchViewer(true);
@@ -1738,6 +1851,7 @@ export const AniList = (() => {
   };
 })();
 
+/** High-level helper for reading and mutating a single AniList media entry and its list status. */
 export const MediaData = (() => {
   async function get(
     id: number | string,

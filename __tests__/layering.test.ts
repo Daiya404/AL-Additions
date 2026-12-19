@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 const SRC_ROOT = path.resolve(process.cwd(), 'src');
 
+// Keep empty; any new or stale edge violation should fail CI rather than linger in an allowlist.
 const KNOWN_VIOLATIONS: string[] = [];
 
 type Layer = 'types' | 'main' | 'utils' | 'core' | 'settings' | 'api' | 'module';
@@ -105,12 +106,13 @@ function findRegexEnd(source: string, start: number): number {
   return -1;
 }
 
+// Lexer skips comments, strings, regexes, and template text while descending into `${...}` expressions
+// so doc/example snippets cannot produce false-positive import edges.
 function tokenizeForImports(source: string): ImportToken[] {
   const tokens: ImportToken[] = [];
   const len = source.length;
   let i = 0;
   let line = 1;
-  // Tracks brace nesting inside `${ ... }` template interpolations so closing `}` resumes the template text.
   const templateBraceStack: number[] = [];
   let braceDepth = 0;
 
@@ -535,7 +537,6 @@ describe('Architecture: Zero Import-Time Side Effects', () => {
     .map((abs) => toRelPosix(abs))
     .sort();
 
-  // Pure-memory boot registrations in api/mal.ts and settings/devMode.ts (and transitive importers)
   const ALLOWED_ACCOUNT_IDS = new Set(['mal']);
   const ALLOWED_CORE_SETTING_KEYS = new Set(['devModeEnabled', 'debug']);
 
@@ -651,18 +652,15 @@ describe('Architecture: Zero Import-Time Side Effects', () => {
       const pushRef1 = window.history.pushState;
       const replaceRef1 = window.history.replaceState;
 
-      // Importing observer without subscribers must not start polling or window listeners
       expect(setIntervalSpy).not.toHaveBeenCalled();
       expect(addListenerSpy).not.toHaveBeenCalled();
 
-      // Re-importing after vi.resetModules() must not stack history wrappers
       vi.resetModules();
       const obs2 = await import('../src/core/observer');
       expect(window.history.pushState).toBe(pushRef1);
       expect(window.history.replaceState).toBe(replaceRef1);
       expect(setIntervalSpy).not.toHaveBeenCalled();
 
-      // Subscribing lazily attaches popstate/hashchange and the 400ms interval; unsubscribing cleans them up
       const navCb = vi.fn();
       const unsub1 = obs2.Core.onNavigate(navCb);
       const unsub2 = obs2.Core.onNavigate(() => {});
@@ -678,7 +676,6 @@ describe('Architecture: Zero Import-Time Side Effects', () => {
       expect(removeListenerSpy).toHaveBeenCalledWith('popstate', expect.any(Function));
       expect(removeListenerSpy).toHaveBeenCalledWith('hashchange', expect.any(Function));
 
-      // Even if a prior module instance left an active nav watcher before vi.resetModules(), re-importing clears it
       obs2.Core.onNavigate(() => {});
       expect(setIntervalSpy).toHaveBeenCalledTimes(2);
       vi.resetModules();

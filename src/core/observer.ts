@@ -21,6 +21,7 @@ export const Core = (() => {
   let muteDepth = 0;
   const pageWin = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window) as Window;
   const patchedHistories = new WeakSet<History>();
+  // Symbol keys shared on globalThis/History so module reloads update handlers in place instead of stacking wrappers.
   const PATCHED_HISTORY_SYM = Symbol.for('ala.historyPatch');
   const NAV_WATCHER_SYM = Symbol.for('ala.navWatcher');
   let navInterval: ReturnType<typeof setInterval> | 0 = 0;
@@ -87,6 +88,7 @@ export const Core = (() => {
       window.addEventListener('hashchange', notifyNav);
       navListening = true;
     }
+    // Fallback poll catches SPA URL changes that bypass patched History methods (e.g. page-world wrappers).
     navInterval = setInterval(notifyNav, 400);
     try {
       (globalThis as any)[NAV_WATCHER_SYM] = { stop: stopNavWatcher };
@@ -129,10 +131,16 @@ export const Core = (() => {
   }
 
   patchHistory(pageWin?.history);
+  // In userscript sandboxes window.history and unsafeWindow.history can be distinct wrappers.
   if (typeof window !== 'undefined' && window.history !== pageWin?.history) {
     patchHistory(window.history);
   }
 
+  /**
+   * Runs `cb` immediately if `document.body` exists, or once on `DOMContentLoaded`.
+   * @param cb Callback to run when the DOM body is available.
+   * @returns Cleanup that cancels the pending `DOMContentLoaded` listener.
+   */
   function ready(cb: () => void): CleanupFn {
     if (document.body) {
       safe(cb, 'ready');
@@ -163,6 +171,7 @@ export const Core = (() => {
     try {
       return !!t.closest(combinedOwnSelector());
     } catch {
+      // Fall back to individual checks so one invalid dynamic selector does not blind the filter.
       for (const sel of [...BASE_OWN_UI, ...ownSelectors.values()]) {
         try {
           if (t.closest(sel)) return true;
@@ -214,6 +223,11 @@ export const Core = (() => {
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   }
 
+  /**
+   * Excludes mutations inside `selector` from `onBodyMutation` callbacks to prevent self-trigger loops.
+   * @param selector CSS selector matching injected UI root elements.
+   * @returns Idempotent cleanup that removes the exclusion.
+   */
   function registerOwnUi(selector: string): CleanupFn {
     const cleanSel = String(selector || '').trim();
     if (!cleanSel) return () => {};
@@ -227,6 +241,11 @@ export const Core = (() => {
     };
   }
 
+  /**
+   * Subscribes to SPA URL changes; starts history/hash/interval listeners lazily while subscribers exist.
+   * @param cb Callback invoked when `location.href` changes.
+   * @returns Idempotent unsubscribe cleanup.
+   */
   function onNavigate(cb: () => void): CleanupFn {
     const entry: ObserverEntry<() => void> = { cb, active: true };
     const wasEmpty = navCbs.size === 0;
@@ -240,6 +259,11 @@ export const Core = (() => {
     };
   }
 
+  /**
+   * Subscribes to 50ms-debounced `document.body` mutations, excluding registered own-UI subtrees.
+   * @param cb Callback invoked with each debounced batch of `MutationRecord` entries.
+   * @returns Idempotent unsubscribe cleanup.
+   */
   function onBodyMutation(cb: (mutations: MutationRecord[]) => void): CleanupFn {
     const entry: ObserverEntry<(mutations: MutationRecord[]) => void> = { cb, active: true };
     bodyCbs.add(entry);
@@ -262,6 +286,13 @@ export const Core = (() => {
     }
   }
 
+  /**
+   * Waits for the first element matching a CSS selector to appear in the document.
+   * @param selector CSS selector to match.
+   * @param timeoutMs Timeout in ms; defaults to `8000`. Non-positive values check once; `Infinity` disables the timer.
+   * @param signal Optional abort signal that cancels waiting.
+   * @returns Matching element, or `null` on timeout, abort, or invalid selector syntax.
+   */
   function waitForSelector<T extends HTMLElement = HTMLElement>(
     selector: string,
     timeoutMs = 8000,
@@ -311,6 +342,7 @@ export const Core = (() => {
       }
 
       if (Number.isFinite(timeoutMs)) {
+        // Clamp to 32-bit signed int max so large finite timeouts do not overflow to 1ms.
         timer = setTimeout(() => finish(null), Math.min(timeoutMs, 0x7fffffff));
       }
       unsub = onBodyMutation(checkSelector);
@@ -323,6 +355,10 @@ export const Core = (() => {
     });
   }
 
+  /**
+   * Runs `fn` with navigation notifications muted, preserving nesting via `muteDepth`.
+   * @param fn Synchronous callback performing history/URL changes.
+   */
   function silently(fn: () => void): void {
     muteDepth++;
     try {

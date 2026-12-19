@@ -87,6 +87,8 @@ function findRegexEnd(source: string, start: number): number {
   return -1;
 }
 
+// Lexical scanner distinguishing comments, strings, template expressions, and regex literals
+// so convention regex checks inspect only real code (or preserved string literals) without false positives.
 function scanSource(
   source: string,
   options: { preserveStrings: boolean; blankTemplateText?: boolean }
@@ -264,17 +266,14 @@ function hasAnilistValueImport(source: string): boolean {
   const code = stripCommentsPreservingStrings(source);
   const anilistSpecRe = /(?:^|\/)api\/anilist(?:\.ts)?$/;
 
-  // Match static import declarations (type-only vs value/namespace/mixed)
   const importStmtRe = /(?:^|[;\n}])\s*import\s+([\s\S]*?)\s+from\s+(['"])([^'"]+)\2/g;
   for (const m of code.matchAll(importStmtRe)) {
     const clause = m[1].trim();
     const spec = m[3];
     if (!anilistSpecRe.test(spec)) continue;
 
-    // Pure `import type Foo`, `import type { ... }`, `import type * as ns` are allowed
     if (/^type\s+(?:\{|\*|[A-Za-z_$])/.test(clause)) continue;
 
-    // Named import `{ ... }`: allow only if every non-empty specifier starts with `type `
     if (clause.startsWith('{') && clause.endsWith('}')) {
       const inner = clause.slice(1, -1).trim();
       if (!inner) continue;
@@ -289,13 +288,11 @@ function hasAnilistValueImport(source: string): boolean {
     return true;
   }
 
-  // Side-effect `import '.../api/anilist'`
   const sideEffectRe = /(?:^|[;\n}])\s*import\s+(['"])([^'"]+)\1/g;
   for (const m of code.matchAll(sideEffectRe)) {
     if (anilistSpecRe.test(m[2])) return true;
   }
 
-  // Runtime dynamic `import('.../api/anilist')` (skip TS type annotations like `: import('...').Type`)
   const dynamicRe = /(?<![.\w])import\s*\(\s*(['"])([^'"]+)\1\s*\)/g;
   for (const m of code.matchAll(dynamicRe)) {
     if (!anilistSpecRe.test(m[2])) continue;
@@ -342,7 +339,6 @@ function hasLegacyStyleOrMountId(source: string): boolean {
     const closeBrace = findMatchingDelimiter(masked, openBrace, '{', '}');
     if (closeBrace === -1) continue;
 
-    // Extract only depth-1 text of the options object so nested `{}` blocks in callbacks don't hide `id`
     let topLevel = '';
     let depth = 0;
     for (let i = openBrace; i <= closeBrace; i++) {
@@ -454,7 +450,6 @@ function findMigrateDeclarations(source: string): MigrateDecl[] {
     decls.push({ declStart, bodyStart, bodyEnd, line: lineAt(source, declStart) });
   };
 
-  // 1. Named function declarations: `(async) function migrate*(...) { ... }`
   const fnRe = /\b(?:async\s+)?function\s+migrate[A-Za-z0-9_]*\s*\(/g;
   for (const m of masked.matchAll(fnRe)) {
     const start = m.index ?? 0;
@@ -466,7 +461,6 @@ function findMigrateDeclarations(source: string): MigrateDecl[] {
     }
   }
 
-  // 2. Variable function/arrow declarations: `(const|let|var) migrate* = ...`
   const varRe = /\b(?:const|let|var)\s+migrate[A-Za-z0-9_]*\b[^=;\n]*=\s*/g;
   for (const m of masked.matchAll(varRe)) {
     const start = m.index ?? 0;
@@ -513,7 +507,6 @@ function findMigrateDeclarations(source: string): MigrateDecl[] {
     }
   }
 
-  // 3. Method hooks: `(async) migrate(...) { ... }`
   const methodRe = /(?:^|[{,;\n])\s*(?:(?:public|private|protected|static|readonly)\s+)*(?:async\s+)?migrate\s*\(/g;
   for (const m of masked.matchAll(methodRe)) {
     const matchStart = m.index ?? 0;
@@ -527,7 +520,6 @@ function findMigrateDeclarations(source: string): MigrateDecl[] {
     }
   }
 
-  // 4. Property hooks: `migrate: (async) (...) => ...` or `migrate: (async) function(...) { ... }`
   const propRe = /(?:^|[{,\n])\s*migrate\s*:\s*/g;
   for (const m of masked.matchAll(propRe)) {
     const matchStart = m.index ?? 0;
@@ -817,7 +809,6 @@ describe('Conventions: @migration Annotation Validation', () => {
 
     expect(violations, `Missing @migration annotations:\n${violations.join('\n')}`).toEqual([]);
 
-    // Per-function validation checks each declaration independently and allows helper references / private helpers
     const multiHookMissingSecond = `
       const mod1 = {
         migrate(m) {

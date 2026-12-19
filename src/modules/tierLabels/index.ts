@@ -6,6 +6,11 @@ import { openTierEditor } from './tierModal';
 
 export { DEFAULT_TIERS, getTier, validateTiers, type TierConfig };
 
+/**
+ * Validates `raw` tier config and falls back to `DEFAULT_TIERS` when missing or corrupted.
+ * @param raw Candidate tier configuration array.
+ * @returns Validated tier brackets or `DEFAULT_TIERS`.
+ */
 export function getValidTiers(raw?: unknown): TierConfig[] {
   if (raw === undefined) return DEFAULT_TIERS;
   const check = validateTiers(raw);
@@ -44,6 +49,12 @@ function migrateLegacyTierLabels(m: MigrateContext): void {
 
 let probeCache: { at: number; result: Promise<boolean> } | null = null;
 
+/**
+ * Injects a hidden `.score` probe element (ignored by our own scanner via `PROBE_ATTR`) and
+ * polls briefly for `data-tier-modified` to detect the standalone AniList Tier Labels script.
+ * @param timeoutMs Maximum polling duration in milliseconds. Defaults to `600`.
+ * @returns `true` if the standalone script modified the probe element.
+ */
 function probeTierLabels(timeoutMs = 600): Promise<boolean> {
   if (probeCache && Date.now() - probeCache.at < 30_000) return probeCache.result;
   const result = (async () => {
@@ -158,6 +169,11 @@ defineModule({
       return badge;
     }
 
+    /**
+     * Detects the AniList score format for list/table pages from DOM classes, falling back to `viewerScoreFormat`.
+     * @param viewerScoreFormat Viewer's configured AniList score format, if known.
+     * @returns Score format identifier, or `'UNKNOWN'` if undetectable.
+     */
     function getScoreSystem(viewerScoreFormat: string | null): string {
       const container = document.querySelector('.content.container, .medialist');
       if (container) {
@@ -173,6 +189,13 @@ defineModule({
       return 'UNKNOWN';
     }
 
+    /**
+     * Infers and caches per-column scoring formats (`auth` vs `target`) on `.compare` roots.
+     * Both users can have different AniList scoring systems (e.g. POINT_100 vs POINT_10 or POINT_3 vs POINT_5).
+     * @param el Score cell inside a `.compare` table.
+     * @param viewerScoreFormat Viewer's configured AniList score format, if known.
+     * @returns Detected score format for `el`'s column, or `'UNKNOWN'`.
+     */
     function getCompareColumnFormat(el: HTMLElement, viewerScoreFormat: string | null): string {
       const compareRoot = el.closest('.compare') as (HTMLElement & { _colFormats?: Record<string, string> }) | null;
       if (!compareRoot) return 'UNKNOWN';
@@ -274,6 +297,13 @@ defineModule({
       return detected;
     }
 
+    /**
+     * Converts a raw score in any AniList scoring system to the 0–100 scale.
+     * @param score Raw numeric rating.
+     * @param scoreSystem AniList score format identifier.
+     * @param isPercentage Treat `score` as already being on a 0–100 scale. Defaults to `false`.
+     * @returns Normalized 0–100 rating, or `null` for `NaN` or `<= 0`.
+     */
     function normalizeScore(score: number, scoreSystem: string, isPercentage = false): number | null {
       if (isNaN(score) || score <= 0) return null;
       if (isPercentage) return score;
@@ -293,6 +323,11 @@ defineModule({
       }
     }
 
+    /**
+     * Removes an injected `.ala-tier-container` and restores plain text if the score cleared.
+     * @param el Score cell element to reset.
+     * @param fallbackText Replacement text node value when non-empty. Defaults to `''`.
+     */
     function clearProcessedCell(el: HTMLElement, fallbackText = ''): void {
       const container = el.querySelector('.ala-tier-container');
       if (container) {
@@ -306,6 +341,15 @@ defineModule({
       delete el.dataset.tierSource;
     }
 
+    /**
+     * Renders or updates a tier badge inside a `.score` or weighted-score `.value` element.
+     * @param el Target score element.
+     * @param tiers Active tier bracket configuration.
+     * @param colorScore Whether to tint the numeric score text with the matched tier color.
+     * @param viewerScoreFormat Viewer's configured AniList score format, if known.
+     * @param isPercentage Treat the parsed number as a 0–100 percentage. Defaults to `false`.
+     * @param isBlockView Use compact overlay badge styling for card/block views. Defaults to `false`.
+     */
     function processScoreElement(
       el: HTMLElement,
       tiers: TierConfig[],
@@ -316,7 +360,7 @@ defineModule({
     ): void {
       if (el.hasAttribute(PROBE_ATTR)) return;
       if (el.dataset.tierModified) {
-        // Re-process when the page re-rendered the cell (our badge is gone) or its score attribute changed.
+        // Re-process if Vue reused the DOM cell and updated its score attribute in place.
         const attrNow = el.getAttribute('score');
         const changed = attrNow !== null && attrNow !== el.dataset.tierSource;
         if (el.querySelector('.ala-tier-container') && !changed) return;
@@ -379,6 +423,11 @@ defineModule({
       el.appendChild(container);
     }
 
+    /**
+     * Applies tier badges to Top 100 `.row.score .percentage` cells while preserving `.sub-row.popularity`.
+     * @param tiers Active tier bracket configuration.
+     * @param colorScore Whether to tint the percentage text with the matched tier color.
+     */
     function processTop100Elements(tiers: TierConfig[], colorScore: boolean): void {
       document.querySelectorAll<HTMLElement>('.row.score').forEach((row) => {
         const percentageEl = row.querySelector<HTMLElement>('.percentage');
@@ -456,6 +505,7 @@ defineModule({
       processTop100Elements(tiers, colorScore);
     }
 
+    /** Unwraps all injected tier badges back to their original score nodes on cleanup or standalone pause. */
     function cleanupTierDom(): void {
       document.querySelectorAll<HTMLElement>('.ala-tier-container').forEach((container) => {
         const parent = container.parentElement;
@@ -519,6 +569,7 @@ defineModule({
         }, 100);
       });
 
+      // Detect standalone Tier Labels asynchronously and yield to it if present.
       void probeTierLabels().then((found) => {
         if (disposed) return;
         ctx.storage.set(HINT_KEY, found);

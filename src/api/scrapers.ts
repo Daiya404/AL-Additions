@@ -17,6 +17,13 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw createAbortError(signal);
 }
 
+/**
+ * Runs a scraper task, swallowing network/DOM failures as `null` while propagating caller or transport aborts.
+ *
+ * @param fn Async scraper step to run.
+ * @param signal Optional abort signal checked before returning `null`.
+ * @returns Resolved task value, or `null` on non-abort failure.
+ */
 async function tryScraperOrAbort<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T | null> {
   try {
     return await fn();
@@ -28,6 +35,13 @@ async function tryScraperOrAbort<T>(fn: () => Promise<T>, signal?: AbortSignal):
   }
 }
 
+/**
+ * Normalizes a title for fuzzy matching: NFKC-folds Unicode, removes apostrophes without spaces,
+ * strips English articles (`the`, `a`, `an`), and collapses non-alphanumeric runs.
+ *
+ * @param s Raw title string.
+ * @returns Lowercased, normalized comparison string.
+ */
 export const normTitle = (s: string | null | undefined): string =>
   String(s || '')
     .toLowerCase()
@@ -38,6 +52,13 @@ export const normTitle = (s: string | null | undefined): string =>
     .replace(/\s+/g, ' ')
     .trim();
 
+/**
+ * Scores similarity between two titles using Jaccard word overlap and substring containment.
+ *
+ * @param a First title to compare.
+ * @param b Second title to compare.
+ * @returns Similarity score in the range `0..100`.
+ */
 export function titleScore(a: string | null | undefined, b: string | null | undefined): number {
   const x = normTitle(a);
   const y = normTitle(b);
@@ -70,6 +91,15 @@ export function titleScore(a: string | null | undefined, b: string | null | unde
   return Math.round(wordScore);
 }
 
+/**
+ * Selects the highest-scoring item in `list` that meets the minimum similarity threshold.
+ *
+ * @param list Candidate items to rank.
+ * @param title Target title to match against.
+ * @param getTitle Accessor extracting a candidate's title string.
+ * @param min Minimum `titleScore` threshold in `0..100` (default `70`).
+ * @returns Best matching item, or `null` if no candidate meets `min`.
+ */
 export function bestMatch<T>(
   list: T[],
   title: string,
@@ -89,10 +119,18 @@ export function bestMatch<T>(
   return best && bestScore >= min ? best : null;
 }
 
+/**
+ * Extracts the highest chapter number from a release string (e.g. `"v2 c1,234.5"` or `"c10, c12"`).
+ * Strips thousands-separator commas without merging comma-separated chapter lists.
+ *
+ * @param value Raw release string or numeric value from a scraper response.
+ * @returns Highest parsed chapter number, or `null` if none is found.
+ */
 export function parseLatest(value: unknown): number | null {
   if (value == null) return null;
   const s = String(value).trim();
   if (!s || /^(n\/a|unknown|none)$/i.test(s)) return null;
+  // Remove commas only in `d,ddd` thousands groups so lists like `10, 12` stay separate numbers.
   const normalized = s.replace(/(?<=\d),(?=\d{3}(?!\d))/g, '');
   const nums = [...normalized.matchAll(/(?:^|[^\d])(?:v\d+[ ._-]*)?c?\s*(\d+(?:\.\d+)?)/gi)]
     .map((m) => Number(m[1]))
@@ -101,6 +139,14 @@ export function parseLatest(value: unknown): number | null {
   return Number(normalized.replace(/,/g, '').match(/\d+(?:\.\d+)?/)?.[0]) || null;
 }
 
+/**
+ * Queries MangaUpdates for the latest chapter number of a series (anonymous, rate-limited).
+ * Falls back from search `latest_chapter` to the series detail endpoint, then the series HTML page.
+ *
+ * @param title Series title to search for.
+ * @param opts Optional HTTP client override and abort signal.
+ * @returns Floored latest chapter number, or `null` when unmatched or unavailable.
+ */
 export async function mangaUpdates(title: string, opts: ScraperOptions = {}): Promise<number | null> {
   const { http = gm, signal } = opts;
   throwIfAborted(signal);
@@ -161,6 +207,14 @@ export async function mangaUpdates(title: string, opts: ScraperOptions = {}): Pr
   return latest == null ? null : Math.floor(latest);
 }
 
+/**
+ * Searches NovelUpdates and scrapes the matched series page for its latest chapter number.
+ * Filters candidate anchors to valid `http(s):` URLs before fetching the series page.
+ *
+ * @param title Series title to search for.
+ * @param opts Optional HTTP client override and abort signal.
+ * @returns Floored latest chapter number, or `null` when unmatched or unavailable.
+ */
 export async function novelUpdates(title: string, opts: ScraperOptions = {}): Promise<number | null> {
   const { http = gm, signal } = opts;
   throwIfAborted(signal);
@@ -226,6 +280,7 @@ const LOOKUP_MAX_ENTRIES = 1000;
 
 const lookupCache = new Map<string, { at: number; value: number | null }>();
 const lookupFlights = new Map<string, SharedFlight<number | null>>();
+// Key in-flight flights by transport identity so distinct `http` clients never coalesce or abort each other.
 const transportIds = new WeakMap<object, number>();
 let nextTransportId = 1;
 
@@ -248,6 +303,7 @@ function setLookupCache(key: string, value: number | null): void {
       lookupCache.delete(lookupCache.keys().next().value as string);
     }
   }
+  // Delete before re-inserting to refresh Map insertion order for LRU eviction.
   lookupCache.delete(key);
   lookupCache.set(key, { at: now, value });
 }
@@ -297,6 +353,14 @@ function lookupRelease(
   return flight.wait({ signal: opts.signal });
 }
 
+/**
+ * Resolves the latest externally released chapter number for an AniList media object,
+ * routing `NOVEL` entries to NovelUpdates and manga/manhwa/one-shots to MangaUpdates.
+ *
+ * @param info AniList media object with `format` and `title` variants.
+ * @param opts Optional HTTP client override and abort signal.
+ * @returns Floored latest chapter number from the first matching title, or `null`.
+ */
 export async function externalReleased(info: any, opts: ScraperOptions = {}): Promise<number | null> {
   throwIfAborted(opts.signal);
   const kind = info?.format === 'NOVEL' ? 'NU' : 'MU';
@@ -305,6 +369,7 @@ export async function externalReleased(info: any, opts: ScraperOptions = {}): Pr
   ];
   for (const t of titles) {
     throwIfAborted(opts.signal);
+    // Fall back to cleaned lowercase when `normTitle` strips an article-only title (e.g. "The", "A") to "".
     const keyTitle = normTitle(t) || clean(t).toLowerCase();
     if (!keyTitle) continue;
     try {

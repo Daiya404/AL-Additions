@@ -20,6 +20,10 @@ import {
   updateStatusCounts
 } from './dom';
 
+/**
+ * Finds the Vue component instance owning AniList's compare view.
+ * @returns Vue instance if mounted, otherwise `null`.
+ */
 function getCompareVue(): any {
   const scrollerEl = document.querySelector('.scroller');
   if (scrollerEl && (scrollerEl as any).__vue__?.$parent) {
@@ -32,6 +36,12 @@ function getCompareVue(): any {
   return null;
 }
 
+/**
+ * Creates the RPC blocker predicate for `compareWithAuthList` queries on compare routes.
+ * Stops blocking once `state.loadFailed` is set so AniList's native scroller can take over as fallback.
+ * @param state Mutable compare view state checked for `loadFailed`.
+ * @returns Predicate returning `true` when an outgoing GraphQL query should be blocked.
+ */
 export function createCompareRpcBlocker(state: CompareState) {
   return (q?: string, vars?: any): boolean =>
     !state.loadFailed &&
@@ -39,6 +49,11 @@ export function createCompareRpcBlocker(state: CompareState) {
     (/\bcompareWithAuthList\b/i.test(q || '') || Boolean(vars?.compareWithAuthList));
 }
 
+/**
+ * Extracts target username and list media type from `/user/<name>/(animelist|mangalist)/compare`.
+ * @param pathname URL pathname to parse. Defaults to `location.pathname`.
+ * @returns Decoded target username and media type, or `null` when unmatched.
+ */
 function parseCompareRoute(pathname = location.pathname): { userName: string; type: 'ANIME' | 'MANGA' } | null {
   const m = pathname.match(/^\/user\/([^/]+)\/(animelist|mangalist)\/compare(?:\/|$)/i);
   if (!m) return null;
@@ -53,6 +68,13 @@ function parseCompareRoute(pathname = location.pathname): { userName: string; ty
   };
 }
 
+/**
+ * Resolves the authenticated viewer and target comparison user (IDs and names) using
+ * route params, query string, Vue component state, cache bridge maps, and `rc.api.viewer`.
+ * @param ctx Feature context providing session and cache bridge hooks.
+ * @param rc Route context providing API access and abort signal.
+ * @returns Resolved viewer/target identifiers and media type.
+ */
 async function resolveCompareUsers(
   ctx: FeatureContext<true>,
   rc: RouteContext
@@ -112,6 +134,11 @@ async function resolveCompareUsers(
   return { viewerId, viewerName, otherId, otherName, type };
 }
 
+/**
+ * Rejects non-HTTP(S) cover URLs before assigning `img.src`.
+ * @param url Candidate cover image URL.
+ * @returns Trimmed HTTP(S) URL, or an empty string if invalid.
+ */
 function safeCoverUrl(url: string | undefined): string {
   const trimmed = String(url || '').trim();
   return /^https?:\/\//i.test(trimmed) ? trimmed : '';
@@ -128,6 +155,17 @@ function resolveCompareCoverUrl(otherEntry: MediaListEntryItem, myEntry: MediaLi
   );
 }
 
+/**
+ * Builds a single `.entry` row mirroring AniList's Vue scoped attributes (`data-v-*`) so
+ * native compare styling and tier-label selectors apply seamlessly.
+ * @param otherEntry Target user's media list entry.
+ * @param myEntry Viewer's media list entry.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param safeOtherName HTML-escaped display name of the other user.
+ * @param scopeAttr Optional Vue scoped CSS attribute (`data-v-*`) to mirror.
+ * @param showCovers Whether to render cover thumbnails. Defaults to `true`.
+ * @returns Constructed row element with pre-seeded `_alaCompareData`.
+ */
 function buildCompareRow(
   otherEntry: MediaListEntryItem,
   myEntry: MediaListEntryItem,
@@ -189,11 +227,22 @@ function buildCompareRow(
     titleCell.insertBefore(img, link);
   }
 
+  // Pre-seed cached EntryData so subsequent filter/sort passes skip DOM parsing.
   const data: EntryData = { el: row, title, yourScore, otherScore, yourStatus, otherStatus };
   (row as any)._alaCompareData = data;
   return row;
 }
 
+/**
+ * Creates or updates `#ala-compare-table` with sorted matched rows and empty-state handling.
+ * @param state Mutable compare view state.
+ * @param compareRoot Native `.compare` root used to locate `.ala-compare-main`.
+ * @param type Media list type (`ANIME` or `MANGA`).
+ * @param safeOtherName HTML-escaped display name of the other user.
+ * @param scopeAttr Optional Vue scoped CSS attribute (`data-v-*`) to mirror.
+ * @param matchedNodes Row elements present in both users' lists.
+ * @returns Mounted `#ala-compare-table` element, or `null` if no parent container exists.
+ */
 function mountCompareTable(
   state: CompareState,
   compareRoot: HTMLElement,
@@ -283,6 +332,16 @@ function mountCompareTable(
   return customTable;
 }
 
+/**
+ * Fetches both users' full `MediaListCollection` in parallel, intersects shared media IDs,
+ * mounts `#ala-compare-table`, and disables AniList's native paginated scroller on success.
+ * @param ctx Feature context providing logging and prefetch-pause hooks.
+ * @param rc Route context providing API access, timers, cleanup, and abort signal.
+ * @param state Mutable compare view state.
+ * @param compareRoot Native `.compare` table element to hide on success.
+ * @param sidebar Sidebar element hosting the status filter and loading indicator.
+ * @param showCovers Whether to render cover thumbnails on matched rows. Defaults to `true`.
+ */
 export async function loadAllEntriesViaMediaList(
   ctx: FeatureContext<true>,
   rc: RouteContext,
@@ -297,11 +356,13 @@ export async function loadAllEntriesViaMediaList(
   state.loadAbortState = abortState;
   setNativeEmptySuppressed(true);
   setMainLoadingState(compareRoot, true);
+  // Pause background list prefetches while we saturate the API for both full lists.
   state.prefetchRelease?.();
   const releasePrefetch = ctx.hooks.setPrefetchPaused(true);
   state.prefetchRelease = releasePrefetch;
   rc.onCleanup(releasePrefetch);
 
+  // Delay the sidebar text indicator slightly to avoid flashing on fast cache hits.
   let cancelIndicatorTimer: CleanupFn | null = rc.timeout(() => {
     cancelIndicatorTimer = null;
     if (!abortState.abort && !rc.signal.aborted && isComparePage()) {
@@ -350,6 +411,7 @@ export async function loadAllEntriesViaMediaList(
       .map((a) => a.name)
       .find((n) => /^data-v-[a-f0-9]+$/i.test(n));
 
+    // AniList custom lists can repeat the same mediaId; deduplicate so each title appears once.
     const seenMediaIds = new Set<number>();
     const matchedNodes: HTMLElement[] = [];
     for (const otherEntry of otherListRes.allEntries) {
@@ -368,6 +430,7 @@ export async function loadAllEntriesViaMediaList(
 
     setMainLoadingState(compareRoot, false);
     setNativeEmptySuppressed(false);
+    // Keep the native .compare node hidden rather than removed so Vue teardown stays clean.
     compareRoot.style.display = 'none';
     disableNativeScrollers(compareRoot);
 
@@ -377,6 +440,7 @@ export async function loadAllEntriesViaMediaList(
     updateStatusCounts(state, sidebar, matchedNodes);
     applyFilter(state, customTable, matchedNodes);
   } catch (err) {
+    // Guard against stale flights from an aborted route overwriting the active route's state.
     if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
       state.loadFailed = true;
       setNativeEmptySuppressed(false);

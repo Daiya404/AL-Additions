@@ -23,6 +23,7 @@ const valueListeners = new Map<number, { key: string; cb: ValueChangeCb }>();
 let nextListenerId = 1;
 
 function notifyValueListeners(key: string, oldVal: any, newVal: any): void {
+  // Iterate over a snapshot so listeners that unregister mid-dispatch do not break iteration.
   for (const entry of [...valueListeners.values()]) {
     if (entry.key === key) {
       entry.cb(key, oldVal, newVal, false);
@@ -79,6 +80,7 @@ globalThis.GM_xmlhttpRequest = gmXmlhttpRequest;
 globalThis.GM_registerMenuCommand = gmRegisterMenuCommand;
 globalThis.GM_download = gmDownload;
 
+// Configure vite-plugin-monkey client lookup key and polyfill Node Web APIs missing in jsdom/happy-dom.
 (globalThis as any).__MONKEY_WINDOW_KEY__ = 'unsafeWindow';
 (globalThis as any).unsafeWindow = globalThis;
 
@@ -157,6 +159,7 @@ beforeEach(() => {
   document.documentElement.removeAttribute('style');
 
   for (const { key, stub, defaultImpl } of gmStubs) {
+    // Re-attach stubs if a test deleted or replaced a GM_* global, and clear call history on both globalThis and window.
     if (typeof (globalThis as any)[key] !== 'function') {
       (globalThis as any)[key] = stub;
     }
@@ -182,6 +185,7 @@ beforeEach(() => {
   }
 });
 
+// Defer importing core modules until GM_* stubs and Web Crypto/Streams polyfills are installed on globalThis/window.
 const [{ configureCoreServices }, { AniList, anilistApiClient }] = await Promise.all([
   import('../src/core/registry'),
   import('../src/api/anilist')

@@ -4,9 +4,11 @@ import { SyncMediaType, typeLabel } from './types';
 import { getOverride } from '../../api/malOverrides';
 import type { FeatureContext } from '../../types';
 
+// Staged media metadata captured from click/request before Element UI tears down the modal.
 let activeCandidate: { mediaId: number; type: SyncMediaType; title: string; malId?: number } | null = null;
 let activeRouteMedia: { id: number; type: SyncMediaType } | null = null;
 
+// Element UI keeps closed dialogs mounted in the DOM with display:none; walk ancestors to skip hidden ones.
 function isDialogVisible(el: Element | null): boolean {
   let cur: Element | null = el;
   while (cur && cur !== document.documentElement) {
@@ -42,6 +44,12 @@ function findVisibleDialogBody(root: Element): Element | null {
   return null;
 }
 
+/**
+ * Extracts media identity from the currently visible AniList list-editor dialog
+ * using Vue `__vue__` bindings, cover URLs, title links, or the active media route.
+ * @param root Element inside or containing the dialog; defaults to `document.body`.
+ * @returns Media metadata, or `null` when no visible dialog exists or the entry is AniList-Only (`malId === 0`).
+ */
 export function extractDialogMedia(root: Element = document.body): { mediaId: number; type: SyncMediaType; title: string; malId?: number } | null {
   const dialog = findVisibleDialogBody(root);
   if (!dialog) return null;
@@ -57,6 +65,7 @@ export function extractDialogMedia(root: Element = document.body): { mediaId: nu
   }
 
   let mediaId = 0;
+  // AniList's Vue 2 list editor mounts mediaId/media on the dialog or its parent wrapper.
   const vue = (dialog as any).__vue__ || (dialog.parentElement as any)?.__vue__;
   if (vue?.mediaId) mediaId = Number(vue.mediaId);
   else if (vue?.media?.id) mediaId = Number(vue.media.id);
@@ -92,6 +101,7 @@ export function extractDialogMedia(root: Element = document.body): { mediaId: nu
 
   if (!mediaId) return null;
 
+  // Never queue MAL deletions for entries explicitly marked AniList-Only.
   const override = getOverride(mediaId);
   if (override && override.malId === 0) {
     return null;
@@ -101,6 +111,11 @@ export function extractDialogMedia(root: Element = document.body): { mediaId: nu
   return { mediaId, type, title: title || `Media #${mediaId}`, malId };
 }
 
+/**
+ * Attaches GraphQL fetch and capture-phase DOM listeners on `anilist.co` to record
+ * Exact Match deletions only after AniList confirms `DeleteMediaListEntry.deleted === true`.
+ * @param ctx Feature context providing route, fetch hook, listener, and cleanup bindings.
+ */
 export function initDeletionInterceptor(ctx: FeatureContext<true>): void {
   if (typeof window === 'undefined' || location.hostname !== 'anilist.co') return;
 
@@ -129,6 +144,7 @@ export function initDeletionInterceptor(ctx: FeatureContext<true>): void {
       }
 
       if (ev.phase === 'response') {
+        // Require HTTP OK, zero GraphQL errors, and deleted === true (AniList can return HTTP 200 with errors).
         const confirmed =
           ev.ok === true &&
           !ev.errors?.length &&
@@ -162,6 +178,7 @@ export function initDeletionInterceptor(ctx: FeatureContext<true>): void {
       return;
     }
 
+    // Re-adding or saving an entry cancels any earlier queued deletion for that media.
     if (
       ev.phase === 'response' &&
       queryStr.includes('SaveMediaListEntry') &&
@@ -188,6 +205,7 @@ export function initDeletionInterceptor(ctx: FeatureContext<true>): void {
     true
   );
 
+  // Capture clicks before Element UI stops propagation or closes the modal DOM.
   ctx.listen(
     document,
     'click',
@@ -196,6 +214,7 @@ export function initDeletionInterceptor(ctx: FeatureContext<true>): void {
       const target = e.target as HTMLElement;
       if (!target) return;
 
+      // Backdrop or close-button clicks dismiss the dialog without deleting.
       if (
         target.classList.contains('el-message-box__wrapper') ||
         target.classList.contains('el-dialog__wrapper') ||

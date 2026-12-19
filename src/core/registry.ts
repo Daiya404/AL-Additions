@@ -54,6 +54,7 @@ import { showToast, toastError, toastSuccess } from './toast';
 
 const coreLog = createCoreLogger('core');
 
+/** Legacy-compatible ordered list of registered module descriptors consumed by bootstrap/inspection. */
 export const modules: ModuleDef[] = [];
 
 const LAYER_ORDER: Record<ModuleLayer, number> = {
@@ -66,6 +67,7 @@ const LAYER_ORDER: Record<ModuleLayer, number> = {
 
 const ID_RE = /^[a-z][A-Za-z0-9]*$/;
 const RESERVED_MODULE_IDS = new Set(['core', 'devMode']);
+// Fires ac.abort() and sets tearingDown before LIFO cleanups drain so handlers see aborted === true.
 const teardownStarters = new WeakMap<Set<CleanupFn>, () => void>();
 
 interface CoreServices {
@@ -75,6 +77,10 @@ interface CoreServices {
 
 let configuredServices: CoreServices | null = null;
 
+/**
+ * Injects AniList API and session services at startup to keep `core/` acyclic with `api/`.
+ * @param services Shared `api` client and `session` service instances.
+ */
 export function configureCoreServices(services: CoreServices): void {
   configuredServices = services;
   CoreCatalog.configure({ getApi: () => configuredServices?.api ?? null });
@@ -162,6 +168,13 @@ interface ResolvedGraph {
   ordered: ModuleRecord[];
 }
 
+/**
+ * Computes activation statuses and deterministic topological boot order across all 5 layers.
+ * When `stagedEnabled` is supplied (settings preview), resolves hypothetical states without
+ * mutating live settings or letting past runtime errors mask staged dependency checks.
+ * @param stagedEnabled Optional hypothetical enablement map keyed by module ID.
+ * @returns Resolved per-module statuses and ordered active records.
+ */
 function resolveAllStates(stagedEnabled?: Record<string, boolean>): ResolvedGraph {
   const host = currentHost();
   const statuses: Record<string, ModuleStatus> = {};
@@ -205,6 +218,7 @@ function resolveAllStates(stagedEnabled?: Record<string, boolean>): ResolvedGrap
     candidates.set(rec.id, rec);
   }
 
+  // Fixed-point elimination: propagate layer conflicts, missing/disabled deps, and cycles.
   let changed = true;
   while (changed) {
     changed = false;
@@ -328,6 +342,7 @@ function resolveAllStates(stagedEnabled?: Record<string, boolean>): ResolvedGrap
     for (const m of layerMods) {
       for (const afterId of m.after) {
         if (!layerSet.has(afterId) || afterId === m.id) continue;
+        // Never let a soft `after` edge invert a hard `dependsOn` ordering path.
         if (hasHardPath(afterId, m.id)) continue;
         allDeps.get(m.id)!.add(afterId);
         dependents.get(afterId)!.add(m.id);
@@ -344,6 +359,7 @@ function resolveAllStates(stagedEnabled?: Record<string, boolean>): ResolvedGrap
       if (ready.length) {
         pick = ready[0];
       } else {
+        // Break soft `after` cycles deterministically by falling back to hard-ready nodes.
         const hardReady = [...remaining]
           .filter((id) => hardDeps.get(id)!.size === 0)
           .sort((a, b) => a.localeCompare(b));
@@ -579,10 +595,12 @@ function createContextForRecord(
       const anchor = typeof spec.anchor === 'string' ? document.querySelector(spec.anchor) : spec.anchor();
       if (!anchor) return;
       const pos = spec.position ?? 'afterend';
+      // Sibling insertion positions require the anchor to already be attached to a parent node.
       if ((pos === 'beforebegin' || pos === 'afterend') && !anchor.parentElement) return;
       const el = spec.create();
       if (!el) return;
       el.id = resolvedId;
+      // Inject style before DOM insertion so the mounted node renders styled on first paint.
       ensureStyle();
       anchor.insertAdjacentElement(pos, el);
       mountedEl = el;
@@ -751,6 +769,7 @@ function createContextForRecord(
         handle = downloadFile(url, name, {
           saveAs: dlOpts.saveAs,
           openTabOnError: () =>
+            // Do not open fallback tabs after scope/caller abort (e.g. module unload).
             !isClosed() && !ac.signal.aborted && !effectiveSignal?.aborted && dlOpts.openTabOnError !== false,
           onComplete: (outcome) => {
             settled = true;
@@ -896,6 +915,7 @@ function createContextForRecord(
               (err) => {
                 if (!localAc.signal.aborted) {
                   coreLog.error(`Module "${rec.id}" route handler failed:`, err);
+                  // Roll back only if this route activation is still current (ignore superseded navigations).
                   if (routeAc === localAc) {
                     teardownRoute();
                   }
@@ -1329,6 +1349,12 @@ function getFailedDeps(rec: ModuleRecord): string[] {
   });
 }
 
+/**
+ * Stops `seedIds` and all transitive active dependents in reverse dependency/layer order.
+ * @param seedIds Module IDs initiating disposal.
+ * @param opts Optional disposal flags.
+ * @returns Ordered list of disposed module IDs.
+ */
 function cascadeDispose(seedIds: string[], opts: { preserveStandaloneSeeds?: boolean } = {}): string[] {
   const seedSet = new Set(seedIds);
   const toStop = new Set<string>();
@@ -1455,6 +1481,11 @@ function registerRecord(rec: ModuleRecord): void {
   });
 }
 
+/**
+ * Registers a declarative feature/service/preload/intercept module and its settings metadata.
+ * Invalid, reserved (`core`, `devMode`), or duplicate IDs are rejected without registering settings.
+ * @param meta Module descriptor, metadata, and `setup` function.
+ */
 export function defineModule<
   TId extends string = string,
   const TDebug extends ModuleDebugDef<any> | undefined = undefined,
@@ -1527,6 +1558,12 @@ export function defineModule<
   });
 }
 
+/**
+ * Registers a shell-layer UI module (no toggle setting, `requiresReload: true`).
+ * @param name Unique camelCase module ID.
+ * @param init Shell initializer; may return a cleanup function.
+ * @param hosts Allowed hostnames; defaults to `['anilist.co']`.
+ */
 export function registerShellModule(
   name: string,
   init: () => void | Promise<void> | CleanupFn,
@@ -1580,6 +1617,10 @@ export function registerShellModule(
   });
 }
 
+/**
+ * Runs core `Settings.migrate()` followed by every module's `migrate()` hook in layer order,
+ * isolating errors per module and locking the `MigrateContext` against post-return writes.
+ */
 export function runMigrations(): void {
   Settings.migrate();
 
@@ -1635,6 +1676,11 @@ export function runMigrations(): void {
   }
 }
 
+/**
+ * Resolves the module dependency graph and boots either `early` (`intercept`/`preload`)
+ * or deferred (`service`/`feature`/`shell`) modules.
+ * @param early `true` to boot intercept/preload modules; `false` for service/feature/shell modules.
+ */
 export function startModules(early: boolean): void {
   if (!early) deferredStarted = true;
   const graph = resolveAllStates();
@@ -1651,6 +1697,10 @@ export function startModules(early: boolean): void {
   }
 }
 
+/**
+ * Disposes a running module and cascades `dep-unavailable` status to its active dependents.
+ * @param id Module ID to dispose.
+ */
 export function disposeFeature(id: string): void {
   const rec = recordsById.get(id);
   if (!rec) return;
@@ -1671,10 +1721,18 @@ export function disposeFeature(id: string): void {
   }
 }
 
+/**
+ * Convenience wrapper that reloads a single module (and affected dependents) via `createModuleHost()`.
+ * @param id Module ID to reload.
+ */
 export function reloadFeature(id: string): void {
   createModuleHost().reload([id]);
 }
 
+/**
+ * Test helper that tears down any prior instance of `id` and awaits a fresh `bootRecord()`.
+ * @param id Registered module ID to reboot.
+ */
 export async function bootModuleForTest(id: string): Promise<void> {
   const rec = recordsById.get(id);
   if (!rec) throw new Error(`Unknown module: ${id}`);
@@ -1693,6 +1751,11 @@ export async function bootModuleForTest(id: string): Promise<void> {
   }
 }
 
+/**
+ * Creates the `ModuleHost` bridge used by the settings panel and standalone probes to inspect,
+ * preview, reload, and subscribe to module lifecycle states.
+ * @returns Host control interface over registered modules.
+ */
 export function createModuleHost(): ModuleHost {
   return {
     get api(): AniListClient | undefined {
@@ -1745,6 +1808,7 @@ export function createModuleHost(): ModuleHost {
 
       for (const rec of freshGraph.ordered) {
         if (rec.booted) continue;
+        // Before startModules(false) / document.body, keep deferred modules parked until normal boot.
         if (!rec.early && !deferredStarted && !document.body) continue;
         const failedDeps = getFailedDeps(rec);
         if (failedDeps.length > 0) {

@@ -111,6 +111,7 @@ describe('RateLimiter: Token Consumption & Acquisition', () => {
     const assertion = expect(pending).rejects.toThrow('Cancelled mid-wait');
 
     cancelled = true;
+    // Limiter caps sleep slices at 1000 ms, so check() runs without waiting the full 60s token refill.
     await vi.advanceTimersByTimeAsync(1000);
     await assertion;
   });
@@ -137,12 +138,10 @@ describe('RateLimiter: Token Consumption & Acquisition', () => {
     const limiter = new RateLimiter({ rate: 1, burst: 1 });
     await limiter.acquire();
 
-    // Already-aborted signal rejects immediately without queueing
     const preAc = new AbortController();
     preAc.abort();
     await expect(limiter.acquire({ signal: preAc.signal })).rejects.toMatchObject({ name: 'AbortError' });
 
-    // Waiter A is sleeping for 1000ms chunks; Waiter B is queued behind A
     const acA = new AbortController();
     const pA = limiter.acquire({ signal: acA.signal });
     let acquiredB = false;
@@ -150,24 +149,20 @@ describe('RateLimiter: Token Consumption & Acquisition', () => {
       acquiredB = true;
     });
 
-    // Advance 50ms so A is sleeping in _take, then abort A -> A rejects immediately without waiting 950ms
     await vi.advanceTimersByTimeAsync(50);
     acA.abort();
     await expect(pA).rejects.toMatchObject({ name: 'AbortError' });
 
-    // Also test a waiter C aborted while queued behind B: rejects immediately and leaves tokens intact
     const acC = new AbortController();
     const pC = limiter.acquire({ signal: acC.signal });
     acC.abort();
     await expect(pC).rejects.toMatchObject({ name: 'AbortError' });
 
-    // Let B finish its 60s token refill cleanly (1 token/min at rate: 1)
     expect(acquiredB).toBe(false);
     await vi.advanceTimersByTimeAsync(60_000);
     await pB;
     expect(acquiredB).toBe(true);
 
-    // Aborting during cooldown (resumeAt) also releases queue immediately for the next waiter
     const cooldownLimiter = new RateLimiter({ rate: 600, burst: 1 });
     cooldownLimiter.limit(500);
     const acCooldown = new AbortController();
@@ -181,13 +176,10 @@ describe('RateLimiter: Token Consumption & Acquisition', () => {
     acCooldown.abort();
     await expect(pAbortedCooldown).rejects.toMatchObject({ name: 'AbortError' });
 
-    // Only ~490ms remain on cooldown + 100ms for 1 token at rate: 600;
-    // if the aborted waiter stalled the queue for 1000ms this would still be false at 600ms
     await vi.advanceTimersByTimeAsync(600);
     await pNext;
     expect(nextOk).toBe(true);
 
-    // { check, signal } removes abort listener when check() throws before abort
     const checkAc = new AbortController();
     const removeCheckSpy = vi.spyOn(checkAc.signal, 'removeEventListener');
     await expect(
@@ -438,6 +430,7 @@ describe('RateLimiter: Cross-Tab Cooldown Integrity & Bounds Safety (B1-24)', ()
     const p2 = limiter.acquire().then(() => {
       acquiredAfterSkew = true;
     });
+    // Flush microtasks at t=0 after backward clock jump to assert tokens stayed non-negative before refill.
     await vi.advanceTimersByTimeAsync(0);
     expect(limiter.tokens).toBeGreaterThanOrEqual(0);
     await vi.advanceTimersByTimeAsync(1000);

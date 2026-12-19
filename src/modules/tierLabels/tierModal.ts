@@ -2,6 +2,11 @@ import { esc } from '../../utils/helpers';
 import { DEFAULT_TIERS, validateTiers, cssColorToHex, type TierConfig } from './tiers';
 import type { JsonEditorContext } from '../../types';
 
+/**
+ * Builds the scoped modal stylesheet for the tier configuration editor.
+ * @param sel Root CSS selector scoping the modal rules.
+ * @returns Scoped CSS text.
+ */
 const buildTierModalCss = (sel: string): string => `
   ${sel} .ala-tier-desc{font-size:13px;color:rgb(var(--color-text-lighter));margin:0 0 14px;line-height:1.4}
   ${sel} .ala-tier-table-wrap{overflow-x:auto;max-height:48vh;overflow-y:auto;border:1px solid rgba(var(--color-text-lighter),.15);border-radius:8px;padding:4px}
@@ -24,6 +29,10 @@ const buildTierModalCss = (sel: string): string => `
   }
 `;
 
+/**
+ * Opens the interactive tier-brackets and colors editor modal.
+ * @param ctx JSON editor modal context and callbacks.
+ */
 export function openTierEditor(ctx: JsonEditorContext): void {
   const checkInit = validateTiers(ctx.value);
   const tiers: TierConfig[] =
@@ -83,6 +92,7 @@ export function openTierEditor(ctx: JsonEditorContext): void {
     status.className = `ala-tier-status ${isError ? 'is-error' : ''}`;
   };
 
+  // Preserve exotic CSS colors (e.g. "gold", "rgba(...)") unless the user changes the <input type="color"> value.
   const getColorInputValue = (input: HTMLInputElement | null, fallback: string): string => {
     if (!input) return fallback;
     const rawColor = input.dataset.rawColor;
@@ -126,6 +136,7 @@ export function openTierEditor(ctx: JsonEditorContext): void {
       const label = (tr.querySelector<HTMLInputElement>('.ala-t-label')?.value ?? '').trim();
       const minRaw = (tr.querySelector<HTMLInputElement>('.ala-t-min')?.value ?? '').trim();
       const maxRaw = (tr.querySelector<HTMLInputElement>('.ala-t-max')?.value ?? '').trim();
+      // Keep blank inputs as NaN so validateTiers rejects them rather than Number('') coercing to 0.
       const min = minRaw === '' ? NaN : Number(minRaw);
       const max = maxRaw === '' ? NaN : Number(maxRaw);
       const color = getColorInputValue(tr.querySelector<HTMLInputElement>('.ala-t-color'), '#000000');
@@ -154,6 +165,7 @@ export function openTierEditor(ctx: JsonEditorContext): void {
   };
 
   const handleRowColorOrInput = (target: HTMLElement) => {
+    // Once the user edits a color picker directly, drop the preserved raw CSS string.
     if (target instanceof HTMLInputElement && target.matches('.ala-t-color, .ala-t-text-color')) {
       delete target.dataset.rawColor;
       delete target.dataset.pickerHex;

@@ -34,10 +34,21 @@ interface ServiceWatcherEntry {
   gen: number;
 }
 
+/**
+ * Typed singleton service registry for cross-module service discovery.
+ * Uses per-registration ownership symbols and watcher generation counters so
+ * re-entrant `provide()` calls and duplicate `impl` references stay isolated.
+ */
 class ServiceRegistryImpl {
   private readonly services = new Map<string, ServiceRecord>();
   private readonly watchers = new Map<string, Set<ServiceWatcherEntry>>();
 
+  /**
+   * Publishes a service implementation and notifies active watchers.
+   * @param name Service key from `ServiceMap`.
+   * @param impl Implementation instance to expose.
+   * @returns Owner-checked cleanup that withdraws the service only if still current.
+   */
   provide<K extends keyof ServiceMap>(name: K, impl: ServiceMap[K]): CleanupFn {
     const key = String(name);
     const owner = Symbol(key);
@@ -48,6 +59,7 @@ class ServiceRegistryImpl {
       for (const entry of [...subs]) {
         if (!entry.active) continue;
         this.runCleanup(entry);
+        // Stop notifying for this record if cleanup re-entrantly replaced or withdrew the service.
         if (this.services.get(key) !== serviceRecord) break;
         if (!entry.active) continue;
         this.invokeWatcher(entry, impl, key);
@@ -58,6 +70,7 @@ class ServiceRegistryImpl {
     return () => {
       if (!active) return;
       active = false;
+      // Only clear if this handle still owns the current registration (handles overlapping same-impl provides).
       if (this.services.get(key)?.owner !== owner) return;
       this.services.delete(key);
       const currentSubs = this.watchers.get(key);
@@ -71,10 +84,22 @@ class ServiceRegistryImpl {
     };
   }
 
+  /**
+   * Looks up the currently registered service implementation.
+   * @param name Service key from `ServiceMap`.
+   * @returns Current implementation, or `undefined` if not provided.
+   */
   get<K extends keyof ServiceMap>(name: K): ServiceMap[K] | undefined {
     return this.services.get(String(name))?.impl as ServiceMap[K] | undefined;
   }
 
+  /**
+   * Subscribes to service availability; invokes `cb` immediately if already registered.
+   * An optional cleanup returned by `cb` runs before re-invocation, unprovide, or unsubscribe.
+   * @param name Service key from `ServiceMap`.
+   * @param cb Invoked with the service implementation whenever it becomes available.
+   * @returns Idempotent cleanup that unsubscribes and runs any pending callback cleanup.
+   */
   onAvailable<K extends keyof ServiceMap>(
     name: K,
     cb: (impl: ServiceMap[K]) => void | CleanupFn
@@ -118,6 +143,7 @@ class ServiceRegistryImpl {
           this.runCleanup(entry);
           entry.cleanup = res;
         } else {
+          // Watcher was unsubscribed or superseded re-entrantly during cb(); clean up immediately.
           try {
             res();
           } catch (e) {
@@ -149,6 +175,10 @@ interface EventListenerEntry {
   active: boolean;
 }
 
+/**
+ * Typed singleton pub/sub event bus with optional retained ("sticky") payloads
+ * and owner-scoped retained cleanup on module disposal.
+ */
 class EventBusImpl {
   private readonly listeners = new Map<string, Set<EventListenerEntry>>();
   private readonly retained = new Map<string, { payload: unknown; owner?: symbol }>();
@@ -166,6 +196,11 @@ class EventBusImpl {
     }
   }
 
+  /**
+   * Emits an event and updates any existing retained entry so `onRetained` stays coherent.
+   * @param event Event key from `EventMap`.
+   * @param args Event payload argument when required by the event type.
+   */
   emit<K extends keyof EventMap>(event: K, ...args: EventArgs<EventMap[K]>): void {
     const key = String(event);
     const [payload] = args;
@@ -176,6 +211,11 @@ class EventBusImpl {
     this.dispatch(key, payload);
   }
 
+  /**
+   * Emits an event and retains its payload for future `onRetained` subscribers.
+   * @param event Event key from `EventMap`.
+   * @param args Event payload argument when required by the event type.
+   */
   emitRetained<K extends keyof EventMap>(event: K, ...args: EventArgs<EventMap[K]>): void {
     const key = String(event);
     const [payload] = args;
@@ -183,6 +223,12 @@ class EventBusImpl {
     this.dispatch(key, payload);
   }
 
+  /**
+   * Subscribes to future emissions of an event.
+   * @param event Event key from `EventMap`.
+   * @param cb Handler invoked with each emitted payload.
+   * @returns Idempotent unsubscribe cleanup.
+   */
   on<K extends keyof EventMap>(event: K, cb: (payload: EventMap[K]) => void): CleanupFn {
     const key = String(event);
     const entry: EventListenerEntry = { cb, active: true };
@@ -202,6 +248,12 @@ class EventBusImpl {
     };
   }
 
+  /**
+   * Subscribes to an event and synchronously replays the latest retained payload if present.
+   * @param event Event key from `EventMap`.
+   * @param cb Handler invoked with retained and future payloads.
+   * @returns Idempotent unsubscribe cleanup.
+   */
   onRetained<K extends keyof EventMap>(event: K, cb: (payload: EventMap[K]) => void): CleanupFn {
     const key = String(event);
     const unsub = this.on(event, cb);
@@ -216,7 +268,12 @@ class EventBusImpl {
     return unsub;
   }
 
-  /** @internal */
+  /**
+   * Emits and retains an event tagged with an owner token for teardown via `clearRetainedByOwner`.
+   * @param owner Ownership token identifying the publishing module.
+   * @param event Event key from `EventMap`.
+   * @param args Event payload argument when required by the event type.
+   */
   emitRetainedOwned<K extends keyof EventMap>(owner: symbol, event: K, ...args: EventArgs<EventMap[K]>): void {
     const key = String(event);
     const [payload] = args;
@@ -224,7 +281,10 @@ class EventBusImpl {
     this.dispatch(key, payload);
   }
 
-  /** @internal */
+  /**
+   * Removes all retained payloads previously published under an owner token.
+   * @param owner Ownership token passed to `emitRetainedOwned`.
+   */
   clearRetainedByOwner(owner: symbol): void {
     for (const [key, entry] of [...this.retained]) {
       if (entry.owner === owner) {
@@ -237,6 +297,7 @@ class EventBusImpl {
 export const ServiceRegistry = new ServiceRegistryImpl();
 export const EventBus = new EventBusImpl();
 
+// Cross-realm / Xray wrappers from page context fail `instanceof URL` against sandbox globals.
 function isUrlLike(input: unknown, win: any): input is URL | { href: string } {
   if (!input || typeof input !== 'object') return false;
   if (typeof URL !== 'undefined' && input instanceof URL) return true;
@@ -289,6 +350,10 @@ function normalizeBearerHeader(header: unknown): string | null {
   return /^Bearer\s+\S/i.test(trimmed) ? trimmed : null;
 }
 
+/**
+ * Shared runtime hook bus coordinating AniList auth state, fastLoad cache bridge,
+ * RPC blocking, GraphQL fetch/Worker observation, and response interception.
+ */
 export const CoreHooks: CoreHooksApi = (() => {
   let clearingDepth = 0;
   let cacheBridge: FastLoadCacheBridge | null = null;
@@ -351,6 +416,7 @@ export const CoreHooks: CoreHooksApi = (() => {
           return;
         } catch {}
       }
+      // Best-effort diagnostic mirror; page scripts or frozen properties must not break CoreHooks.
       try {
         win.__alaCoreMirror = snapshot;
       } catch {}
@@ -386,6 +452,7 @@ export const CoreHooks: CoreHooksApi = (() => {
     wrappedFetch = async function (this: any, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
       const args = arguments;
       if (!canIntercept()) {
+        // Re-check after awaiting clone().text() in case ownership changed or hooks uninstalled mid-flight.
         return localOrig.apply(this ?? win, args as any);
       }
 
@@ -421,6 +488,7 @@ export const CoreHooks: CoreHooksApi = (() => {
       } catch {}
 
       if (!canIntercept()) {
+        // Re-check after awaiting clone().text() in case ownership changed or hooks uninstalled mid-flight.
         return localOrig.apply(this ?? win, args as any);
       }
 
@@ -478,6 +546,7 @@ export const CoreHooks: CoreHooksApi = (() => {
             const headers = new HeadersCtor();
             try {
               for (const [k, v] of (res.headers as any).entries()) {
+                // Drop hop/encoding/length headers because re-serializing JSON invalidates original byte framing.
                 if (!/^(?:content-encoding|content-length|transfer-encoding)$/i.test(k)) {
                   headers.set(k, v);
                 }
@@ -634,6 +703,7 @@ export const CoreHooks: CoreHooksApi = (() => {
 
           try {
             if (replyMsg && typeof replyMsg === 'object') {
+              // Mark re-dispatched message so this listener passes it straight to page handlers.
               fallbackBypassMessages.add(replyMsg);
             }
             const MessageEventCtor = win.MessageEvent || MessageEvent;
@@ -664,6 +734,7 @@ export const CoreHooks: CoreHooksApi = (() => {
       if (!worker || typeof worker !== 'object' || fallbackWorkerWatched.has(worker)) return;
       fallbackWorkerWatched.add(worker);
       try {
+        // Re-assign worker.onmessage after addEventListener so our interceptor runs before page handlers.
         const prevOnMsg = typeof worker.onmessage === 'function' ? worker.onmessage : null;
         if (prevOnMsg) {
           worker.onmessage = null;
@@ -719,6 +790,7 @@ export const CoreHooks: CoreHooksApi = (() => {
           isAniListGraphqlUrl(String(data.params[0] || ''))
         ) {
           const id = String(data.id ?? '');
+          // Skip fastLoad's internal prefetch RPCs so fallback hooks do not double-track them.
           if (!id.startsWith('alfl_prefetch_')) {
             attachWorkerListener(this);
             const url = String(data.params[0] || '/graphql');

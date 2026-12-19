@@ -1,14 +1,17 @@
 import type { CatalogEntity, CatalogSelectionFor, CatalogSchemaMap } from '../types';
 
+/** Recursive boolean/nested map representing selected GraphQL fields for a catalog entity. */
 export interface SelectionTree {
   [field: string]: true | SelectionTree;
 }
 
+/** Argument value parsed from a GraphQL field call (variable name or scalar literal). */
 export interface ParsedArgValue {
   kind: 'var' | 'literal';
   value: unknown;
 }
 
+/** Minimal GraphQL AST node retaining field name, alias (`responseKey`), arguments, and child selections. */
 export interface ParsedAstNode {
   fieldName: string;
   responseKey: string;
@@ -16,11 +19,13 @@ export interface ParsedAstNode {
   children: ParsedAstNode[];
 }
 
+/** Parsed GraphQL document containing expanded query operations and named fragments. */
 export interface ParsedGqlDocument {
   operations: ParsedAstNode[];
   fragments: Map<string, { typeCondition?: string; children: ParsedAstNode[] }>;
 }
 
+/** Normalized entity record harvested from a GraphQL response payload. */
 export interface ExtractedCatalogRecord {
   entity: CatalogEntity;
   id: number;
@@ -99,6 +104,7 @@ const MEDIA_BASE_SCHEMA: SelectionTree = {
   }
 };
 
+/** Allowlisted field schemas per `CatalogEntity` used to validate and normalize subscriber selections. */
 export const CATALOG_SCHEMAS: Record<CatalogEntity, SelectionTree> = {
   'Media:ANIME': {
     ...MEDIA_BASE_SCHEMA,
@@ -217,7 +223,11 @@ function normalizeNode(
 }
 
 /**
- * Validates and expands `true` wildcards into a canonical SelectionTree for the given catalog entity.
+ * Validates a catalog selection against `CATALOG_SCHEMAS[entity]`.
+ * Expands `true` on nested objects to their full sub-schema, strips `id` (always implied), and throws on invalid fields.
+ * @param entity Catalog entity type whose schema validates the selection.
+ * @param selection Subscriber field selection object.
+ * @returns Normalized selection tree without `id`.
  */
 export function normalizeCatalogSelection<K extends CatalogEntity>(
   entity: K,
@@ -239,7 +249,10 @@ export function normalizeCatalogSelection<K extends CatalogEntity>(
 }
 
 /**
- * Lists canonical sorted leaf field paths (`"title.romaji"`, `"tags.name"`, etc.) for bitmask assignment.
+ * Lists sorted dot-delimited leaf field paths for a `SelectionTree` (used as bitmask keys).
+ * @param tree Selection tree to flatten.
+ * @param prefix Dot-path prefix applied during recursion; defaults to `''`.
+ * @returns Sorted array of leaf field paths.
  */
 export function listSelectionLeafPaths(tree: SelectionTree, prefix = ''): string[] {
   const paths: string[] = [];
@@ -256,7 +269,9 @@ export function listSelectionLeafPaths(tree: SelectionTree, prefix = ''): string
 }
 
 /**
- * Merges multiple SelectionTrees into a single deduplicated union tree.
+ * Computes the union of multiple `SelectionTree` instances.
+ * @param trees Selection trees to merge.
+ * @returns Combined selection tree covering all input fields.
  */
 export function mergeSelectionTrees(trees: readonly SelectionTree[]): SelectionTree {
   const merged: SelectionTree = {};
@@ -276,7 +291,10 @@ export function mergeSelectionTrees(trees: readonly SelectionTree[]): SelectionT
 }
 
 /**
- * Returns a SelectionTree containing only the leaves present in `required` that are missing from `covered`.
+ * Computes the subtree of required fields not yet present in `covered` (for delta backfilling).
+ * @param required Desired selection tree.
+ * @param covered Selection tree already populated in cache.
+ * @returns Missing subtree containing only uncovered fields.
  */
 export function diffSelectionTree(required: SelectionTree, covered: SelectionTree): SelectionTree {
   const diff: SelectionTree = {};
@@ -301,7 +319,9 @@ export function diffSelectionTree(required: SelectionTree, covered: SelectionTre
 }
 
 /**
- * Reconstructs a partial SelectionTree from a known list of leaf paths.
+ * Reconstructs a `SelectionTree` from dot-delimited leaf paths.
+ * @param paths Dot-delimited leaf field paths.
+ * @returns Equivalent nested selection tree.
  */
 export function selectionTreeFromLeafPaths(paths: readonly string[]): SelectionTree {
   const root: SelectionTree = {};
@@ -326,7 +346,10 @@ export function selectionTreeFromLeafPaths(paths: readonly string[]): SelectionT
 }
 
 /**
- * Serializes a SelectionTree to a compact GraphQL selection body, optionally prepending fixed root scalar keys.
+ * Serializes a `SelectionTree` into deterministic GraphQL field syntax.
+ * @param tree Selection tree to serialize.
+ * @param alwaysInclude Scalar field names prepended before sorted tree fields; defaults to `[]`.
+ * @returns Space-delimited GraphQL selection set string.
  */
 export function serializeSelectionTree(tree: SelectionTree, alwaysInclude: readonly string[] = []): string {
   const fixed = new Set(alwaysInclude);
@@ -347,6 +370,12 @@ export function serializeSelectionTree(tree: SelectionTree, alwaysInclude: reado
   return parts.join(' ');
 }
 
+/**
+ * Builds a paged AniList GraphQL seeding/delta query; throws for non-seedable entities.
+ * @param entity Seedable catalog entity type.
+ * @param tree Field selection tree to query.
+ * @returns Parameterized GraphQL query string.
+ */
 export function buildCatalogPageQuery(entity: CatalogEntity, tree: SelectionTree): string {
   switch (entity) {
     case 'Media:ANIME':
@@ -367,6 +396,12 @@ export function buildCatalogPageQuery(entity: CatalogEntity, tree: SelectionTree
   }
 }
 
+/**
+ * Builds an `id_in` batch hydration query covering only the fields in `tree`.
+ * @param entity Target catalog entity type.
+ * @param tree Field selection tree to request.
+ * @returns Parameterized GraphQL query string.
+ */
 export function buildCatalogHydrateQuery(entity: CatalogEntity, tree: SelectionTree): string {
   switch (entity) {
     case 'Media:ANIME':
@@ -467,7 +502,10 @@ function tokenizeGraphql(source: string): GqlToken[] {
 }
 
 /**
- * Parses GraphQL operations and fragment definitions into an AST retaining aliases, arguments, and fragments.
+ * Parses a GraphQL document into expanded `query` AST trees and named fragments.
+ * Mutations and subscriptions are ignored so passive catalog harvesting never reads write payloads.
+ * @param query Raw GraphQL document string.
+ * @returns Parsed query root operations and fragment map.
  */
 export function parseGqlDocument(query: string): ParsedGqlDocument {
   const operations: ParsedAstNode[] = [];
@@ -665,6 +703,7 @@ export function parseGqlDocument(query: string): ParsedGqlDocument {
       skipDirectives();
       if (peek()?.type === 'punct' && peek()!.value === '{') {
         const sel = parseSelectionSet();
+        // Only harvest query roots; mutations/subscriptions can return partial or stale projections.
         if (opType === 'query') rawOperations.push(sel);
       }
       continue;
@@ -874,6 +913,7 @@ function visitEntityValue(
   const field = astNode.fieldName;
 
   if (field === 'Media' || field === 'media') {
+    // Relay-style media connections (e.g. Media.relations.nodes) wrap items in `.nodes`.
     if (Array.isArray(rawVal.nodes)) {
       const nodesAst = findChildAst(astNode, 'nodes');
       if (nodesAst) {
@@ -926,8 +966,13 @@ function visitEntityValue(
 }
 
 /**
- * Walks an AniList GraphQL query + response pair and extracts entity updates scoped to active catalog trees.
- * Supports aliases, fragments, nested `MediaListCollection.lists.entries.media`, and parent `type` argument fallback.
+ * Walks a GraphQL query AST and its JSON response together to extract matching entity records
+ * along with the exact schema leaf paths present in the response.
+ * @param query Executed GraphQL query string.
+ * @param variables Query variables used to resolve field arguments such as `type`.
+ * @param data Response `data` payload object.
+ * @param activeTrees Active selection trees keyed by catalog entity.
+ * @returns Extracted records with normalized data and resolved leaf paths.
  */
 export function extractCatalogEntitiesFromGql(
   query: string,
@@ -950,7 +995,11 @@ export function extractCatalogEntitiesFromGql(
 }
 
 /**
- * Projects a stored record to only the fields present in a subscriber's normalized SelectionTree.
+ * Projects a stored row record onto a selection tree, shallow-cloning objects/arrays to isolate subscribers.
+ * @param id Entity numeric ID attached to the projected object.
+ * @param data Full stored entity payload.
+ * @param tree Selection tree defining fields to include.
+ * @returns Projected copy containing `id` and requested fields.
  */
 export function projectRecordToTree<T = Record<string, unknown>>(
   id: number,
@@ -984,7 +1033,10 @@ export function projectRecordToTree<T = Record<string, unknown>>(
 }
 
 /**
- * Recursively strips unsubscribed fields from a stored entity payload according to the active union SelectionTree.
+ * Strips fields outside `activeTree` from stored row data during compaction.
+ * @param data Stored entity payload to prune.
+ * @param activeTree Union of currently subscribed field selections.
+ * @returns Pruned payload and whether any fields were removed.
  */
 export function pruneDataToTree(
   data: Record<string, unknown>,

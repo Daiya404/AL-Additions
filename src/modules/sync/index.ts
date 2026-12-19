@@ -173,6 +173,7 @@ defineModule({
     }
   },
   setup(ctx) {
+    // Advance epoch on setup so any leftover async work from a prior instance cannot touch new state.
     bumpSyncEpoch();
     setSyncLog(ctx.log);
     setSyncGet(ctx.get);
@@ -183,6 +184,7 @@ defineModule({
 
     ctx.menuCommand('🗑️ AL→MAL Sync: Reset all data', () => {
       for (const t of TYPES) {
+        // Cancel debounced saves (persist=false) so cleared caches don't write '{}' back after storage.clear().
         clearCache(stores[t].ids, false);
         clearCache(stores[t].settled, false);
       }
@@ -204,6 +206,7 @@ defineModule({
     }
 
     ctx.onCleanup(() => {
+      // Bump epoch, cancel active sync UI state, and unwind the cross-tab lock cleanly.
       bumpSyncEpoch();
       if (syncStatus.syncing) {
         syncStatus.cancelled = true;

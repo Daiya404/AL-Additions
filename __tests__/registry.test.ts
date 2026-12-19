@@ -1665,6 +1665,7 @@ describe('Batch 10 Wave 1 Kernel API Improvements (IMP-01..04, 06, 08, 09)', () 
       expect(document.getElementById('ala-routeErgonomics-route-dialog-style')).not.toBeNull();
 
       document.getElementById('rc-root')!.appendChild(document.createElement('span'));
+      // Flush MutationObserver microtask, then advance past Core's 50ms mutation batch window.
       await Promise.resolve();
       vi.advanceTimersByTime(60);
       expect(mutCalls.length).toBe(1);
@@ -1935,14 +1936,12 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       const pB = ctxB.api.query(q, { id: 777 });
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
-      // Disposing A aborts A's waiter without aborting B's shared request
       registry.disposeFeature('apiIsoA');
       await expect(pA).rejects.toMatchObject({ name: 'AbortError' });
 
       resolveShared(new Response(JSON.stringify({ data: { Media: { id: 777, title: { romaji: 'Shared OK' } } } }), { status: 200 }));
       await expect(pB).resolves.toEqual({ Media: { id: 777, title: { romaji: 'Shared OK' } } });
 
-      // Post-disposal calls on ctxA.api reject cleanly (or return null for media.get)
       await expect(ctxA.api.query(q, { id: 778 })).rejects.toMatchObject({ name: 'AbortError' });
       await expect(ctxA.api.getMediaList(1, 'ANIME')).rejects.toMatchObject({ name: 'AbortError' });
       await expect(ctxA.api.viewer()).rejects.toMatchObject({ name: 'AbortError' });
@@ -2024,12 +2023,10 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(true);
       expect(window.fetch).toBe(baseFetch);
 
-      // Module A releasing via markFetchOwner(false) keeps Module B's lease active
       ctxA.hooks.markFetchOwner(false);
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(true);
       expect(window.fetch).toBe(baseFetch);
 
-      // Module B unloading without manual markFetchOwner(false) releases its token automatically
       registry.disposeFeature('ownerModB');
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(false);
       expect(window.fetch).not.toBe(baseFetch);
@@ -2158,7 +2155,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
     expect(bootLog).not.toContain('syncStandaloneMod');
     expect(bootLog).not.toContain('syncStandaloneChild');
 
-    // Sync standalone probe still active -> reload keeps standalone-paused and does not boot
     host.reload(['syncStandaloneMod']);
     expect(bootLog).not.toContain('syncStandaloneMod');
     expect(bootLog).not.toContain('syncStandaloneChild');
@@ -2169,7 +2165,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       missingDeps: ['syncStandaloneMod']
     });
 
-    // Async standalone probe resolving true -> post-probe cascadeDispose tears down parent & child
     await host.probeStandalone('asyncStandaloneMod');
     expect(host.getStatus('asyncStandaloneMod')).toEqual({ active: false, reason: 'standalone-paused' });
     cleanupLog.length = 0;
@@ -2184,7 +2179,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       missingDeps: ['asyncStandaloneMod']
     });
 
-    // When standalone conflict clears, reload boots parent and dependent cleanly
     syncProbeActive = false;
     host.reload(['syncStandaloneMod']);
     expect(host.getStatus('syncStandaloneMod')).toEqual({ active: true });
@@ -2301,7 +2295,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       await expect(pMediaGet).rejects.toMatchObject({ name: 'AbortError' });
       await expect(pMediaSave).rejects.toMatchObject({ name: 'AbortError' });
 
-      // Post-teardown mutations reject immediately without reaching anilistApiClient
       querySpy.mockClear();
       mediaSaveSpy.mockClear();
       viewerSpy.mockClear();
@@ -2315,7 +2308,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       expect(querySpy).not.toHaveBeenCalled();
       expect(mediaSaveSpy).not.toHaveBeenCalled();
 
-      // Post-teardown cache/viewer invalidations are no-ops
       const clearViewerSpy = vi.spyOn(anilist.anilistApiClient, 'clearViewer');
       const invSpy = vi.spyOn(anilist.anilistApiClient, 'invalidate');
       const invListSpy = vi.spyOn(anilist.anilistApiClient, 'invalidateMediaList');
@@ -2326,7 +2318,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       expect(invSpy).not.toHaveBeenCalled();
       expect(invListSpy).not.toHaveBeenCalled();
 
-      // Closed rc.api.hasAuth() passes { reconcile: false } so stale session data is not wiped
       helpers.store.set('al_token_auth', 'Bearer valid-tok');
       helpers.store.set('al_user_id', 555);
       helpers.store.set('al_username', 'Alice');
@@ -2338,7 +2329,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       expect(helpers.store.get('al_username', null)).toBe('Alice');
       expect(bus.CoreHooks.getAuthHeader()).toBe('Bearer valid-tok');
 
-      // End-to-end fetch abort check with real anilistApiClient on new route entry
       vi.restoreAllMocks();
       const fetchSignals: Array<AbortSignal | undefined> = [];
       window.fetch = vi.fn((_url, init?: RequestInit) => {
@@ -2356,7 +2346,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
       await vi.waitFor(() => expect(fetchSignals).toHaveLength(1));
       expect(fetchSignals[0]?.aborted).toBe(false);
 
-      // Module ctx.api remains open after route exit, while secondRc.api aborts
       history.pushState({}, '', '/home');
       await liveFetchExpect;
       expect(fetchSignals[0]?.aborted).toBe(true);
@@ -2405,7 +2394,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
     settings.Settings.set('wave1KernelEnabled', true);
     registry.startModules(false);
 
-    // IMP-01: rc.getId namespacing + rc.confirm / rc.alert auto-resolve on route exit
     expect(capturedRc.getId('badge')).toBe('ala-wave1KernelMod-badge');
     expect(capturedRc.getId('ala-custom')).toBe('ala-custom');
     expect(capturedRc.getId()).toMatch(/^ala-wave1KernelMod-\d+$/);
@@ -2415,14 +2403,12 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
     const alertP = capturedRc.alert({ id: 'route-alert', message: 'Alert route!' });
     expect(document.getElementById('ala-wave1KernelMod-route-alert')).not.toBeNull();
 
-    // IMP-04: rc.observe delivers mutations while route is active
     const probeNode = document.createElement('div');
     document.body.appendChild(probeNode);
     await Promise.resolve();
     expect(obsRecords.length).toBeGreaterThanOrEqual(1);
     const countAtExit = obsRecords.length;
 
-    // Route exit dismisses rc.confirm -> false, rc.alert -> undefined, and disconnects rc.observe
     history.pushState({}, '', '/home');
     await expect(confirmP).resolves.toBe(false);
     await expect(alertP).resolves.toBeUndefined();
@@ -2433,29 +2419,26 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
     await Promise.resolve();
     expect(obsRecords).toHaveLength(countAtExit);
 
-    // Post-teardown rc.confirm / rc.alert resolve immediately without mounting
     await expect(capturedRc.confirm({ id: 'post-confirm', message: 'Noop' })).resolves.toBe(false);
     await expect(capturedRc.alert({ id: 'post-alert', message: 'Noop' })).resolves.toBeUndefined();
     expect(document.getElementById('ala-wave1KernelMod-post-confirm')).toBeNull();
     expect(document.getElementById('ala-wave1KernelMod-post-alert')).toBeNull();
 
-    // IMP-09: pagehide flushes pending ctx.persistent writes while active
     vi.useFakeTimers();
     try {
+      // Fake timer keeps deferred persistent() save queued until pagehide flushes it synchronously.
       cacheHandle.data.count = 42;
       cacheHandle.save();
       expect(helpers.jsonGet('ala_mod_wave1KernelMod_wave1Cache', null)).toBeNull();
       window.dispatchEvent(new Event('pagehide'));
       expect(helpers.jsonGet('ala_mod_wave1KernelMod_wave1Cache', null)).toEqual({ count: 42 });
 
-      // Queue another debounced write, then dispose -> pagehide must NOT flush cancelled write
       cacheHandle.data.count = 99;
       cacheHandle.save();
     } finally {
       vi.useRealTimers();
     }
 
-    // IMP-03: ctx.http aborts at teardown start (before ctx.onCleanup runs)
     const abortFn = vi.fn();
     xhrSpy.mockImplementation(() => ({ abort: abortFn }) as any);
     let httpRejectedBeforeCleanup = false;
@@ -2473,7 +2456,6 @@ describe('Batch 11 Wave 1 Kernel Improvements (IMP-05, IMP-10, IMP-16)', () => {
     await expect(pendingHttp).rejects.toThrow('Request aborted');
     expect(httpRejectedBeforeCleanup).toBe(true);
 
-    // Post-disposal pagehide does not flush the cancelled write (count remains 42)
     window.dispatchEvent(new Event('pagehide'));
     expect(helpers.jsonGet('ala_mod_wave1KernelMod_wave1Cache', null)).toEqual({ count: 42 });
     probeNode.remove();

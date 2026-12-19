@@ -2,11 +2,15 @@ import { defineModule } from '../../core/registry';
 import { clean, isAbortError } from '../../utils/helpers';
 import type { CleanupFn } from '../../types';
 
+/** Cached airing schedule state for a single anime media ID. */
 interface AiringCacheEntry {
   status: string | null;
+  /** Epoch milliseconds when this cache entry was last refreshed. */
   updated: number;
+  /** Number of episodes already aired (`nextEpisode - 1`), or null if unscheduled. */
   aired: number | null;
   nextEpisode: number | null;
+  /** Epoch milliseconds after which this entry should be re-fetched. */
   nextCheck: number;
 }
 
@@ -25,17 +29,21 @@ defineModule({
   },
   migrate(m) {
     // @migration(from: "v0.9.1", kind: "cleanup", sunset: "2-3 releases")
+    // Drop pre-registry global cache key now stored under module-scoped ctx.persistent.
     m.legacy.del('daiya-anilist-airing-cache-v5');
   },
   setup(ctx) {
     const CLASS = 'daiya-behind-dot';
     const ORANGE = 'rgb(255, 152, 0)';
     const NO_AIRING_TTL = 6 * 3600e3;
+    // Wait 30s past airingAt so AniList's nextAiringEpisode has rolled over before re-querying.
     const AIRING_GRACE = 30e3;
     const ERROR_RETRY = 5 * 60e3;
     const PRUNE_AGE = 30 * 86400e3;
+    // Matches AniList GraphQL Page(perPage: 25) batch size.
     const BATCH = 25;
     const CONCURRENCY = 4;
+    // Briefly suppress the behind-dot after a +1 click until AniList commits the new progress.
     const OPTIMISTIC_TTL = 2500;
     const QUERY =
       'query ($ids: [Int]) { Page(page: 1, perPage: 25) { media(id_in: $ids, type: ANIME) { id status nextAiringEpisode { episode airingAt timeUntilAiring } } } }';
@@ -55,6 +63,7 @@ defineModule({
     const optimistic = new Map<string, { target: number; expiresAt: number }>();
     let disposed = false;
 
+    // Exclude /animelist/compare, which renders side-by-side comparison columns rather than user list sections.
     const ANIMELIST_RE = /^\/(?:user\/[^/]+\/)?animelist(?:\/(?!compare(?:\/|$)).*)?$/i;
     const onListPage = (): boolean => ANIMELIST_RE.test(location.pathname);
     const idOf = (entry: Element): string | null =>
@@ -67,6 +76,10 @@ defineModule({
     const sectionIsWatching = (wrap: Element | null): boolean =>
       clean(wrap?.querySelector('.section-name')?.textContent) === 'Watching';
 
+    /**
+     * Collects entry row elements belonging to "Watching" list sections.
+     * @returns Matching `.entry` elements across all "Watching" sections.
+     */
     function watchingEntries(): Element[] {
       const out: Element[] = [];
       for (const wrap of document.querySelectorAll('.list-wrap')) {
@@ -75,13 +88,24 @@ defineModule({
       return out;
     }
 
+    /**
+     * Parses the user's watched episode count from a list entry row.
+     * @param entry List entry row element.
+     * @returns Parsed episode count, or `null` when unavailable.
+     */
     function progressOf(entry: Element): number | null {
       const m =
         entry.querySelector('.progress')?.textContent?.match(/^\s*(\d+)/) ||
+        // Fallback for compact/custom list themes where .progress is absent or restructured.
         entry.textContent?.match(/(?:^|\s)(\d+)\s*\/\s*(?:\d+|\?)(?:\s|$)/);
       return m ? Number(m[1]) : null;
     }
 
+    /**
+     * Finds the releasing status indicator element on an entry row, tolerating theme/aria variations.
+     * @param entry List entry row element.
+     * @returns Status dot element, or `null` when not releasing or missing.
+     */
     function releasingDot(entry: Element): HTMLElement | null {
       const fast = entry.querySelector<HTMLElement>('.release-status.RELEASING');
       if (fast) return fast;
@@ -92,6 +116,11 @@ defineModule({
       return null;
     }
 
+    /**
+     * Syncs the behind-dot class for a single list entry.
+     * @param entry List entry row element.
+     * @returns Media ID string if the entry is inspectable, otherwise `null`.
+     */
     function updateEntry(entry: Element): string | null {
       if (!entry || !entry.isConnected) return null;
       const dot = releasingDot(entry);
@@ -104,6 +133,7 @@ defineModule({
         return id;
       }
 
+      // Suppress dot temporarily after +1 click so intermediate Vue mutations don't flash it back.
       const opt = optimistic.get(id);
       if (opt) {
         if (Date.now() >= opt.expiresAt || (watched !== null && watched >= opt.target)) optimistic.delete(id);
@@ -118,6 +148,11 @@ defineModule({
       return id;
     }
 
+    /**
+     * Normalizes a GraphQL Media payload into a cache entry with the next refresh timestamp.
+     * @param media GraphQL Media object containing `status` and optional `nextAiringEpisode`.
+     * @returns Normalized airing cache entry.
+     */
     function makeEntry(media: any): AiringCacheEntry {
       const next = media.nextAiringEpisode;
       const now = Date.now();
@@ -126,6 +161,7 @@ defineModule({
         return { ...base, aired: null, nextEpisode: null, nextCheck: now + NO_AIRING_TTL };
       const timeUntil = Number(next.timeUntilAiring);
       const airingAt = Number(next.airingAt);
+      // Prefer relative timeUntilAiring over absolute airingAt to avoid client clock skew.
       const nextCheck = Number.isFinite(timeUntil)
         ? now + Math.max(0, timeUntil) * 1000 + AIRING_GRACE
         : Number.isFinite(airingAt)
@@ -133,12 +169,14 @@ defineModule({
         : now + NO_AIRING_TTL;
       return {
         ...base,
+        // nextAiringEpisode.episode is 1-based for the upcoming episode, so episode - 1 have aired.
         aired: Math.max(0, Math.floor(Number(next.episode)) - 1),
         nextEpisode: Number(next.episode),
         nextCheck
       };
     }
 
+    // Walk up a few ancestors because clicks often target an inner icon/span inside the + button.
     const isIncrease = (el: Element | null): boolean => {
       for (let n: Element | null = el, i = 0; i < 4 && n; i++, n = n.parentElement) {
         const label = `${n.getAttribute?.('aria-label') || ''} ${n.getAttribute?.('title') || ''}`
@@ -191,10 +229,15 @@ defineModule({
           if (!isRouteAlive()) return;
           queueIDs([id]);
           repaint(new Set([id]));
+        // Clamp to 32-bit signed max so distant airing timestamps don't overflow setTimeout into 0ms.
         }, Math.min(Math.max(0, at - Date.now()), 2147483647));
         timers.set(id, cancel);
       }
 
+      /**
+       * Queries a batch of media IDs and updates cache, refresh timers, and visible dots.
+       * @param ids Media ID strings to query (up to `BATCH`).
+       */
       async function updateBatch(ids: string[]): Promise<void> {
         if (!isRouteAlive()) return;
         const returned = new Set<string>();
@@ -213,6 +256,7 @@ defineModule({
 
         if (!isRouteAlive()) return;
 
+        // Back off missing/errored IDs while keeping any previously known aired count intact.
         const retryAt = Date.now() + ERROR_RETRY;
         for (const id of ids) {
           if (returned.has(id)) continue;
@@ -225,6 +269,10 @@ defineModule({
         if (returned.size) repaint(returned);
       }
 
+      /**
+       * Enqueues stale media IDs and drains up to `CONCURRENCY` batches in parallel.
+       * @param ids Media IDs to schedule for fetching.
+       */
       function queueIDs(ids: Iterable<string>): void {
         if (!isRouteAlive()) return;
         for (const raw of ids) {
@@ -304,6 +352,7 @@ defineModule({
         }
       });
 
+      // Capture-phase listener catches +1 clicks before AniList mutates DOM or stops propagation.
       rc.listen(
         document,
         'pointerdown',
@@ -348,6 +397,7 @@ defineModule({
       const startList = () => {
         if (!isRouteAlive()) return;
         scanAll();
+        // Only schedule timers for entries currently in the DOM (avoid waking up for stale cache keys).
         const visibleIds = new Set<string>();
         for (const el of watchingEntries()) {
           const id = idOf(el);
@@ -359,6 +409,7 @@ defineModule({
             scheduleRefresh(id, entry.nextCheck);
           }
         }
+        // Staggered re-scans catch list rows hydrated asynchronously by Vue after initial route mount.
         rc.timeout(scanAll, 500);
         rc.timeout(scanAll, 1500);
       };

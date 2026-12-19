@@ -4,6 +4,7 @@ import type { JsonEditorContext } from '../../types';
 const DEFAULT_ICON = 'https://www.google.com/s2/favicons?domain=youtube.com&sz=32';
 const VALID_ICON_SCHEME_RE = /^\s*https?:\/\//i;
 
+/** Definition of a music/video search provider shortcut shown on song entries. */
 export interface SongProviderPreset {
   id: string;
   name: string;
@@ -11,11 +12,13 @@ export interface SongProviderPreset {
   url: string;
 }
 
+/** Persisted AniSongs provider configuration (`active` preset IDs in display order). */
 export interface AniSongsConfig {
   active: string[];
   presets: SongProviderPreset[];
 }
 
+/** Normalized song and anime metadata fields available as `{placeholder}` tokens in provider URLs. */
 export interface SongParams {
   title: string;
   title_romaji?: string;
@@ -33,6 +36,7 @@ export interface SongParams {
   eps?: string;
 }
 
+/** Built-in search provider presets shipped with AniSongs. */
 export const DEFAULT_PRESETS: SongProviderPreset[] = [
   {
     id: 'youtube',
@@ -78,11 +82,18 @@ export const DEFAULT_PRESETS: SongProviderPreset[] = [
   }
 ];
 
+/** Default AniSongs provider config (no active shortcuts enabled until configured by the user). */
 export const DEFAULT_ANISONGS_CONFIG: AniSongsConfig = {
   active: [],
   presets: DEFAULT_PRESETS
 };
 
+/**
+ * Validates and sanitizes an AniSongs provider config (object or JSON string).
+ * Enforces HTTP(S) schemes on both URLs and icons, deduplicates preset IDs, and prunes dangling `active` IDs.
+ * @param raw Candidate config object or JSON string.
+ * @returns Validation result with a sanitized `config` or an `error` message.
+ */
 export function validateAniSongsConfig(raw: unknown): {
   valid: boolean;
   config?: AniSongsConfig;
@@ -148,12 +159,25 @@ export function validateAniSongsConfig(raw: unknown): {
   };
 }
 
+/**
+ * Normalizes an AniSongs config, falling back to `DEFAULT_ANISONGS_CONFIG` on invalid input.
+ * @param raw Candidate config object or JSON string.
+ * @returns Deep-cloned valid `AniSongsConfig`.
+ */
 export function getValidAniSongsConfig(raw?: unknown): AniSongsConfig {
   if (raw === undefined) return JSON.parse(JSON.stringify(DEFAULT_ANISONGS_CONFIG));
   const check = validateAniSongsConfig(raw);
   return check.valid && check.config ? check.config : JSON.parse(JSON.stringify(DEFAULT_ANISONGS_CONFIG));
 }
 
+/**
+ * Substitutes `{placeholder}` tokens into a provider URL template.
+ * Uses `+` for spaces when the template already uses `+`-delimited query parameters, and
+ * substitutes more-specific tags (e.g. `{title_romaji}`, `{anime_en}`) before base tags.
+ * @param template Provider search URL template containing `{placeholder}` tokens.
+ * @param params Normalized song and anime metadata values.
+ * @returns Formatted search URL, or `'#'` when `template` is invalid.
+ */
 export function buildProviderUrl(template: string, params: SongParams): string {
   if (!template || typeof template !== 'string') return '#';
   const enc = (s: string) => encodeURIComponent((s || '').trim());
@@ -206,6 +230,11 @@ export function buildProviderUrl(template: string, params: SongParams): string {
     .replace(/\{query\}/gi, format(query));
 }
 
+/**
+ * Builds the scoped modal stylesheet for the AniSongs provider editor.
+ * @param sel Root CSS selector scoping the modal rules.
+ * @returns Scoped CSS text.
+ */
 const buildAniSongsModalCss = (sel: string): string => `
   ${sel} .ala-core-sheet{height:100%}
   ${sel} .ala-as-tabs{display:flex;gap:6px;margin-bottom:16px;border-bottom:1px solid rgba(var(--color-text-lighter),.14);padding-bottom:10px;overflow-x:auto;-webkit-overflow-scrolling:touch}
@@ -280,6 +309,10 @@ const buildAniSongsModalCss = (sel: string): string => `
   }
   `;
 
+/**
+ * Opens the AniSongs provider & shortcut customization modal (`Presets` and `JSON` tabs).
+ * @param ctx JSON editor modal context and callbacks.
+ */
 export function openAniSongsModal(ctx: JsonEditorContext): void {
   const checkInit = validateAniSongsConfig(ctx.value);
   let stateConfig: AniSongsConfig =
@@ -464,6 +497,7 @@ export function openAniSongsModal(ctx: JsonEditorContext): void {
         stateConfig.presets[idx] = { ...stateConfig.presets[idx], name, icon, url };
       }
     } else {
+      // Disambiguate colliding custom IDs so rapid additions or matching names remain unique.
       const base = name.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'preset';
       let id = `${base}_${Math.floor(Math.random() * 1000)}`;
       const candidateBase = id;
@@ -552,6 +586,7 @@ export function openAniSongsModal(ctx: JsonEditorContext): void {
       })
       .join('');
 
+    // Bind icon error fallback via DOM listeners rather than inline onerror attributes.
     for (const container of [activeList, availableChips, presetList]) {
       container.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
         img.addEventListener(
@@ -609,6 +644,7 @@ export function openAniSongsModal(ctx: JsonEditorContext): void {
     }
   });
 
+  // Guard against concurrent edit/delete clicks while an async confirm/alert dialog is open.
   let presetActionPending = false;
   modal.listen(presetList, 'click', async (e) => {
     const target = e.target as HTMLElement;
@@ -675,6 +711,7 @@ export function openAniSongsModal(ctx: JsonEditorContext): void {
         try {
           await navigator.clipboard.writeText(jsonArea.value);
         } catch (_) {
+          // Fallback for non-HTTPS contexts or userscript sandboxes lacking Clipboard API access.
           jsonArea.select();
           document.execCommand?.('copy');
         }

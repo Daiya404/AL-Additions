@@ -96,6 +96,7 @@ describe('B1-01: CoreHooks fallback fetch lifecycle & stacked wrappers', () => {
     const origWinRequest = (window as any).Request;
     const { CoreHooks } = await loadFreshBus();
 
+    // Defer clone().text() resolution to simulate hook uninstallation/ownership change mid-flight.
     class DeferredRequest {
       url: string;
       method = 'POST';
@@ -684,6 +685,7 @@ describe('B1-02: Idempotent cleanups, snapshot dispatch & ServiceRegistry re-ent
 
       const node1 = document.createElement('div');
       document.body.appendChild(node1);
+      // Flush MutationObserver microtask before advancing Core's 50ms batch timer.
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(60);
       expect(bodyCalls).toEqual(['recs:1']);
@@ -990,20 +992,17 @@ describe('IMP-16: Multi-owner CoreHooks.markFetchOwner leases', () => {
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(true);
       expect(window.fetch).toBe(baseFetch);
 
-      // Legacy markFetchOwner(false) must not wipe active leases
       const noopCleanup = CoreHooks.markFetchOwner(false);
       expect(typeof noopCleanup).toBe('function');
       noopCleanup();
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(true);
       expect(window.fetch).toBe(baseFetch);
 
-      // Releasing A twice keeps B active
       releaseA();
       releaseA();
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(true);
       expect(window.fetch).toBe(baseFetch);
 
-      // Releasing B restores fallback fetch when listeners exist
       releaseB();
       expect((window as any).__alaCoreMirror?.fetchOwner).toBe(false);
       expect(window.fetch).not.toBe(baseFetch);
@@ -1083,6 +1082,7 @@ describe('CoreHooks.interceptGql', () => {
     const origWorker = (window as any).Worker;
     const { CoreHooks } = await loadFreshBus();
 
+    // Simulates AniList's Worker RPC normalized entity envelope and onmessage property wiring.
     class MockWorker extends EventTarget {
       private _onMsg: ((ev: MessageEvent) => void) | null = null;
       get onmessage() {
@@ -1165,7 +1165,6 @@ describe('CoreHooks.interceptGql', () => {
       expect(seenByPage[0].result.entities.page['search-anime'].pageInfo.hasNextPage).toBe(false);
       expect(events.filter((e) => e.phase === 'response')[0].data.Page.media).toHaveLength(1);
 
-      // Claiming Worker ownership uninstalls fallback Worker
       releaseOwner = CoreHooks.markWorkerOwner(true);
       expect((window as any).__alaCoreMirror?.workerOwner).toBe(true);
       expect((window as any).Worker).toBe(MockWorker);

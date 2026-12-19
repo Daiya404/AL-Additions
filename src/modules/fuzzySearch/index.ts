@@ -73,6 +73,7 @@ defineModule({
       return;
     }
 
+    // Keep initial IndexedDB/catalog hydration small enough to avoid blocking page startup.
     const MEDIA_SEED_TOP = 3000;
     const PEOPLE_SEED_TOP = 1500;
 
@@ -211,6 +212,8 @@ defineModule({
     }
 
     if (mediaOn || peopleOn) {
+      // Pre-warm lazy catalog indexes as soon as a search query begins so candidates
+      // are ready in RAM by the time the response arrives for interception.
       ctx.hooks.onGqlFetch((ev) => {
         if (ev.phase !== 'request' || typeof ev.variables?.search !== 'string') return;
         const term = ev.variables.search.trim();
@@ -225,6 +228,9 @@ defineModule({
         }
       });
 
+      // Bypass `ctx.api`'s serialized queue for interactive search hydration/probes unless
+      // AniList is in a 429 cooldown window; `__alfl: 'internal'` keeps FastLoad from
+      // learning these synthetic queries as user route templates.
       const fastSearchQuery = async <T = any>(
         query: string,
         variables: Record<string, any>,
@@ -306,6 +312,8 @@ defineModule({
     }
 
     if (userListOn) {
+      // Populate a fallback synonym map when media catalogs are active so user-list
+      // searches can match alternative titles not returned by `getMediaList`.
       let synonymsLoaded = false;
       const warmSynonyms = async () => {
         if (synonymsLoaded) return;

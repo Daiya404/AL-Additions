@@ -15,6 +15,13 @@ export const ROWS: Record<string, SettingRow> = {};
 
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
+/**
+ * Deep-clones plain JSON values and omits own `__proto__` properties so callers never mutate
+ * `ROWS.*.def` in place or propagate prototype-polluting keys.
+ *
+ * @param val JSON-compatible value to clone.
+ * @returns Deep-cloned value without own `__proto__` keys.
+ */
 function cloneJsonValue<T>(val: T): T {
   if (val === null || typeof val !== 'object') return val;
   if (Array.isArray(val)) return val.map((item) => cloneJsonValue(item)) as unknown as T;
@@ -26,6 +33,13 @@ function cloneJsonValue<T>(val: T): T {
   return out as T;
 }
 
+/**
+ * Validates and rounds a numeric input into `[min ?? 0, max ?? 100]`, rejecting booleans/arrays/empty strings.
+ *
+ * @param v Raw numeric or string input.
+ * @param r Optional setting row supplying `min` and `max` bounds.
+ * @returns `{ ok: true, value }` when valid, or `{ ok: false }` otherwise.
+ */
 function parseAndNormalizeNumber(v: any, r?: SettingRow): { ok: true; value: number } | { ok: false } {
   if (typeof v !== 'number' && typeof v !== 'string') return { ok: false };
   if (typeof v === 'string' && v.trim() === '') return { ok: false };
@@ -36,6 +50,14 @@ function parseAndNormalizeNumber(v: any, r?: SettingRow): { ok: true; value: num
   return { ok: true, value: Math.max(min, Math.min(max, n)) };
 }
 
+/**
+ * Parses, sanitizes, and validates JSON setting values via `r.validate` (if present).
+ * Clones both the input and validated output to isolate defaults and caller objects.
+ *
+ * @param v Raw JSON string or object value.
+ * @param r Optional setting row supplying a `validate` callback.
+ * @returns `{ ok: true, value }` when valid, or `{ ok: false }` otherwise.
+ */
 function parseAndValidateJson(v: any, r?: SettingRow): { ok: true; value: any } | { ok: false } {
   if (v == null) return { ok: false };
   let val = v;
@@ -71,6 +93,7 @@ const textIO = {
   }
 };
 
+/** Normalization, HTML template rendering, and DOM I/O adapters per setting type. */
 export const TYPES: Record<
   SettingType,
   {
@@ -150,6 +173,13 @@ export const TYPES: Record<
   }
 };
 
+/**
+ * Registers a feature module's main toggle and option rows into `ROWS` and `features`.
+ * Validates toggle defaults (`false`), reserved debug channels (`"general"`), and key uniqueness
+ * upfront so collisions roll back atomically without partial state.
+ *
+ * @param f Feature metadata and option definitions to register.
+ */
 function register(f: FeatureMeta): void {
   const toggleType = f.type || 'toggle';
   const toggleDef = f.def !== undefined ? f.def : toggleType === 'json' ? {} : false;
@@ -181,6 +211,7 @@ function register(f: FeatureMeta): void {
       }
     }
   }
+  // Validate the whole batch before mutating `ROWS` or `features` so duplicate keys fail atomically.
   const seenKeys = new Set<string>();
   for (const row of batch) {
     if (seenKeys.has(row.key) || hasOwn(ROWS, row.key)) {
@@ -212,6 +243,12 @@ function register(f: FeatureMeta): void {
   });
 }
 
+/**
+ * Registers a standalone core setting row (outside feature modules) into `ROWS`.
+ *
+ * @param o Core setting definition.
+ * @returns Registered setting row descriptor.
+ */
 function registerCoreSetting(o: SettingOption): SettingRow {
   const rowType = o.type || 'toggle';
   const rowDef = o.def !== undefined ? o.def : rowType === 'json' ? {} : false;
@@ -231,17 +268,35 @@ function registerCoreSetting(o: SettingOption): SettingRow {
   return row;
 }
 
+/**
+ * Checks whether a registered setting has an explicitly stored value (throws on unregistered keys).
+ *
+ * @param key Registered setting key.
+ * @returns `true` if a value is persisted in storage for `key`.
+ */
 function has(key: string): boolean {
   if (!hasOwn(ROWS, key)) throw new Error(`Unknown setting: ${key}`);
   return store.get(PREFIX + key, undefined) !== undefined;
 }
 
+/**
+ * Reads and normalizes a registered setting value, falling back to its default.
+ *
+ * @param key Registered setting key.
+ * @returns Normalized setting value.
+ */
 function get(key: string): any {
   if (!hasOwn(ROWS, key)) throw new Error(`Unknown setting: ${key}`);
   const r = ROWS[key];
   return TYPES[r.type].normalize(store.get(PREFIX + key, r.def), r);
 }
 
+/**
+ * Normalizes and persists a registered setting value under `SETTING_PREFIX + key`.
+ *
+ * @param key Registered setting key.
+ * @param raw Raw value to normalize and store.
+ */
 function set(key: string, raw: any): void {
   if (!hasOwn(ROWS, key)) throw new Error(`Unknown setting: ${key}`);
   const r = ROWS[key];
@@ -253,6 +308,7 @@ function readLegacyLocalStorage(name: string): string | null {
   try {
     return localStorage.getItem('ALAdditions:' + name);
   } catch (_) {
+    // Restricted storage contexts may throw SecurityError on localStorage access.
     return null;
   }
 }
@@ -267,6 +323,10 @@ function normalizeMigratedValue(r: SettingRow, v: any): { ok: true; value: any }
   return { ok: true, value: TYPES[r.type].normalize(v, r) };
 }
 
+/**
+ * Migrates legacy prefixed keys and `ALAdditions:*` localStorage entries into current keys,
+ * skipping corrupt legacy values instead of writing invalid defaults over unset keys.
+ */
 function migrate(): void {
   safe(() => {
     // @migration(from: "v0.9.0", kind: "cleanup", sunset: "2-3 releases")

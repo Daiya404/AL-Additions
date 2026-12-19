@@ -209,6 +209,7 @@ describe('Tier Labels: Migration & Session Score Format', () => {
   });
 });
 
+/** Minimal `JsonEditorContext` / `ModalHandle` harness for headless `openTierEditor` tests. */
 function createTierEditorCtx(value: unknown, onApply = vi.fn()): {
   ec: JsonEditorContext;
   closeSpy: ReturnType<typeof vi.fn>;
@@ -322,7 +323,6 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
     const targetA = entries[0].querySelectorAll<HTMLElement>('.score')[1];
     const targetB = entries[1].querySelectorAll<HTMLElement>('.score')[1];
 
-    // POINT_10 target: 8 -> 80 (A), 9 -> 90 (S); if misclassified as POINT_100 they would be F
     expect(targetA.querySelector('.ala-tier-badge')?.textContent).toBe('A');
     expect(targetB.querySelector('.ala-tier-badge')?.textContent).toBe('S');
   });
@@ -378,7 +378,7 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
       </div>
     `;
 
-    // Simulate standalone script marking the hidden probe element when added
+    // Simulate the standalone AniList Tier Labels userscript reacting to the hidden probe element.
     const observer = new MutationObserver((records) => {
       for (const r of records) {
         for (const node of r.addedNodes) {
@@ -393,20 +393,17 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
     try {
       await bootModuleForTest('tierLabels');
 
-      // Initial synchronous runScan injected badges before probe resolved
       const scoreEl = document.querySelector<HTMLElement>('.score')!;
       const pctEl = document.querySelector<HTMLElement>('.row.score .percentage')!;
       expect(scoreEl.querySelector('.ala-tier-container')).not.toBeNull();
       expect(pctEl.querySelector('.ala-tier-container')).not.toBeNull();
 
-      // Trigger extra DOM mutations while probe is running
       const lateScore = document.createElement('div');
       lateScore.className = 'score';
       lateScore.setAttribute('score', '8');
       lateScore.textContent = '8';
       document.body.appendChild(lateScore);
 
-      // Wait for probeTierLabels() (50ms poll) to detect standalone script and yield
       await new Promise((r) => setTimeout(r, 120));
 
       expect(createModuleHost().getStatus('tierLabels')).toEqual({ active: false, reason: 'standalone-paused' });
@@ -419,7 +416,6 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
       expect(pctEl.querySelector('.sub-row.popularity')?.textContent).toBe('#10');
       expect(pctEl.textContent).toContain('85%');
 
-      // Ensure cancelled mutation timer does not re-apply badges later
       await new Promise((r) => setTimeout(r, 140));
       expect(document.querySelectorAll('.ala-tier-container').length).toBe(0);
       expect(lateScore.dataset.tierModified).toBeUndefined();
@@ -456,28 +452,24 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
     expect(colorInput.value).toBe('#ffd700');
     expect(textColorInput.value).toBe('#112233');
 
-    // Blank label must fail validation instead of coercing to "Tier"
     labelInput.value = '   ';
     saveBtn.click();
     expect(onApply).not.toHaveBeenCalled();
     expect(closeSpy).not.toHaveBeenCalled();
     expect(status.classList.contains('is-error')).toBe(true);
 
-    // Blank min must fail validation instead of coercing to 0
     labelInput.value = 'Top';
     minInput.value = '';
     saveBtn.click();
     expect(onApply).not.toHaveBeenCalled();
     expect(status.classList.contains('is-error')).toBe(true);
 
-    // Blank max must fail validation instead of coercing to 100
     minInput.value = '80';
     maxInput.value = '';
     saveBtn.click();
     expect(onApply).not.toHaveBeenCalled();
     expect(status.classList.contains('is-error')).toBe(true);
 
-    // Valid edit without touching color pickers preserves non-hex CSS colors ("gold", "rgb(17, 34, 51)")
     maxInput.value = '100';
     saveBtn.click();
     expect(onApply).toHaveBeenCalledTimes(1);
@@ -501,7 +493,6 @@ describe('Tier Labels: Cycle 1 Regressions (BUG-80..BUG-82)', () => {
     const textColorInput = row.querySelector<HTMLInputElement>('.ala-t-text-color')!;
     const saveBtn = backdrop.querySelector<HTMLButtonElement>('#ala-tier-btn-save')!;
 
-    // Explicitly change badge color via color picker
     colorInput.value = '#334455';
     colorInput.dispatchEvent(new Event('input', { bubbles: true }));
 
@@ -536,6 +527,7 @@ describe('Tier Labels: Cycle 2 Regressions (BUG-48)', () => {
     await bootModuleForTest('tierLabels');
 
     const scoreEl = document.querySelector<HTMLElement>('.score')!;
+    // Trigger ctx.onBodyMutation via a transient node and advance past the 100ms rescan debounce.
     const triggerRescan = async () => {
       const marker = document.createElement('span');
       document.body.appendChild(marker);
@@ -549,7 +541,6 @@ describe('Tier Labels: Cycle 2 Regressions (BUG-48)', () => {
     expect(scoreEl.querySelector('.ala-tier-badge')?.textContent).toBe('S');
 
     for (const nextScore of ['0', '-', ''] as const) {
-      // Re-apply a valid score first when testing '-' and '' so each transition starts from a processed '9' cell
       if (nextScore !== '0') {
         scoreEl.setAttribute('score', '9');
         await triggerRescan();

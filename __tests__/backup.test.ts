@@ -299,11 +299,13 @@ describe('Settings Backup: B1-22 Regression Guards', () => {
 
   it('uses own-property checks on overrides and null-prototype data objects', async () => {
     Settings.set('tagPercentage', 50);
+    // Prototype-inherited override values must be ignored via own-property checks.
     const protoOverrides = Object.create({ tagPercentage: 99 });
     const raw = JSON.parse(createRawBackup(protoOverrides));
     expect(raw.data.tagPercentage).toBe(50);
 
     const bytes = await createBackup(false, undefined, protoOverrides);
+    // Null-prototype payloads must work safely with `Object.prototype.hasOwnProperty.call`.
     const nullProtoData = Object.assign(Object.create(null), {
       syncManualOverrides: {
         '16498': { malId: 16498, type: 'ANIME', title: 'Attack on Titan', updatedAt: 100 }

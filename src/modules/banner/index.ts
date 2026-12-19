@@ -3,8 +3,16 @@ import { icon } from '../../utils/dom';
 import { isAbortError, openTab } from '../../utils/helpers';
 import type { CleanupFn, MountHandle, RouteContext } from '../../types';
 
+// Abort stalled GM_download calls (e.g. Firefox/CSP cross-origin hangs) so blob fallback runs promptly.
 const GM_DOWNLOAD_STALL_MS = 4000;
 
+/**
+ * Fetches the banner image as a blob via `GM_xmlhttpRequest` and triggers a synthetic `<a download>`.
+ * @param rc Route context subset providing `http`, `timeout`, and `signal`.
+ * @param url Banner image URL.
+ * @param filename Target download filename.
+ * @returns `'download'` when the synthetic download is triggered.
+ */
 async function downloadBannerBlob(
   rc: Pick<RouteContext, 'http' | 'timeout' | 'signal'>,
   url: string,
@@ -12,6 +20,7 @@ async function downloadBannerBlob(
 ): Promise<'download'> {
   const res = await rc.http.request(url, { responseType: 'blob', timeout: 15000 });
   if (rc.signal.aborted) throw new Error('Download aborted');
+  // Status 0 occurs on some userscript managers for local/cached GM_xmlhttpRequest responses.
   if (typeof res?.status === 'number' && res.status !== 0 && (res.status < 200 || res.status >= 300)) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -34,6 +43,7 @@ async function downloadBannerBlob(
     a.remove();
     return 'download';
   } finally {
+    // Keep the object URL alive long enough for the browser to stream the initiated download.
     rc.timeout(() => {
       try {
         URL.revokeObjectURL(blobUrl);
@@ -42,6 +52,16 @@ async function downloadBannerBlob(
   }
 }
 
+/**
+ * Downloads the banner via three-tier fallback:
+ * 1. `GM_download` with a stall timeout
+ * 2. CORS-bypassing `GM_xmlhttpRequest` blob + synthetic anchor download
+ * 3. Opening the raw image URL in a new tab
+ * @param rc Route context subset providing `http`, `timeout`, and `signal`.
+ * @param url Banner image URL.
+ * @param filename Target download filename.
+ * @returns `'download'` if saved directly, or `'tab'` if opened in a new tab.
+ */
 async function downloadBannerWithFallback(
   rc: Pick<RouteContext, 'http' | 'timeout' | 'signal'>,
   url: string,
@@ -55,8 +75,10 @@ async function downloadBannerWithFallback(
   }, GM_DOWNLOAD_STALL_MS);
 
   try {
+    // Suppress openTabOnError here so the blob download fallback runs before opening a tab.
     return await rc.http.download(url, filename, { openTabOnError: false, signal: gmAc.signal });
   } catch (err) {
+    // Propagate genuine route/user aborts immediately; only stall timeouts or manager failures fall back.
     if (rc.signal.aborted || (isAbortError(err) && !timedOut)) {
       throw err;
     }
@@ -77,6 +99,11 @@ async function downloadBannerWithFallback(
   return 'tab';
 }
 
+/**
+ * Decodes a URL path segment safely when percent-encoding may be malformed.
+ * @param raw Encoded path segment.
+ * @returns Decoded string, or `raw` unchanged if decoding throws.
+ */
 export function safeDecodeURIComponent(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -85,6 +112,11 @@ export function safeDecodeURIComponent(raw: string): string {
   }
 }
 
+/**
+ * Replaces OS-reserved filename characters and relative dot segments for safe banner downloads.
+ * @param raw Raw slug text derived from media ID or username.
+ * @returns Sanitized filename slug, defaulting to `'anilist'`.
+ */
 export function sanitizeBannerSlug(raw: string): string {
   const sanitized = raw.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
   if (!sanitized || sanitized === '.' || sanitized === '..') return 'anilist';
@@ -128,6 +160,7 @@ defineModule({
 
     const BANNER_SEL = '.banner';
 
+    // Check inline style first to avoid getComputedStyle layout recalc when Vue sets backgroundImage directly.
     const bannerUrl = (banner: HTMLElement): string | null =>
       (banner.style.backgroundImage || getComputedStyle(banner).backgroundImage).match(
         /url\((['"]?)(.*?)\1\)/
@@ -212,6 +245,7 @@ defineModule({
           mountHandle.unmount();
           mountHandle = null;
         }
+        // Remount when either the .banner node or its URL changes so reused Vue elements reset their state.
         if (!mountHandle || currentBanner !== banner || currentBannerUrl !== url) {
           mountHandle?.unmount();
           currentBanner = banner;
@@ -236,6 +270,7 @@ defineModule({
       rc.timeout(sync, 300);
       rc.onBodyMutation(scheduleSync);
 
+      // Watch style/class mutations because AniList swaps banner backgroundImage in place without childList changes.
       rc.ready(() => {
         if (document.body) {
           rc.observe(

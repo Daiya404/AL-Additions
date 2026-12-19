@@ -4,6 +4,11 @@ import { CFG, stats, attempt, idle } from './config';
 
 const patchedCreateFns = new WeakSet<Function>();
 
+/**
+ * Patches `createElement`, `innerHTML`, and `insertAdjacentHTML` so newly created
+ * media elements default to lazy loading without overriding explicit attributes.
+ * @returns Cleanup callback that restores the original descriptors and prototypes.
+ */
 export function installLazyMedia(): CleanupFn {
   const restores: Array<() => void> = [];
   const lazify = (el: any) => {
@@ -22,6 +27,8 @@ export function installLazyMedia(): CleanupFn {
     }
   };
 
+  // Track both visited targets and wrapper functions because page/sandbox realms
+  // and `HTMLDocument.prototype` vs `Document.prototype` can alias the same method.
   const seenTargets = new Set<any>();
   const patchCreate = (target: any) => {
     if (!target || seenTargets.has(target)) return;
@@ -35,7 +42,6 @@ export function installLazyMedia(): CleanupFn {
       try {
         lazify(el);
       } catch {
-        /* ignore */
       }
       return el;
     };
@@ -49,18 +55,17 @@ export function installLazyMedia(): CleanupFn {
         Object.defineProperty(target, 'createElement', { value: patched, writable: true, configurable: true });
         installed = target.createElement === patched;
       } catch {
-        /* ignore */
       }
     }
     if (installed) {
       restores.push(() => {
         if (target.createElement !== patched) return;
+        // Restore prototype inheritance by deleting own property when `target` previously inherited it.
         if (!hadOwn) {
           try {
             delete target.createElement;
             return;
           } catch {
-            /* fall through */
           }
         }
         if (origDesc) {
@@ -68,7 +73,6 @@ export function installLazyMedia(): CleanupFn {
             Object.defineProperty(target, 'createElement', origDesc);
             return;
           } catch {
-            /* fall through */
           }
         }
         try {
@@ -77,7 +81,6 @@ export function installLazyMedia(): CleanupFn {
           try {
             Object.defineProperty(target, 'createElement', { value: orig, writable: true, configurable: true });
           } catch {
-            /* ignore */
           }
         }
       });
@@ -106,6 +109,7 @@ export function installLazyMedia(): CleanupFn {
     const patchedSet = function (this: Element, value: any) {
       desc.set!.call(this, value);
       if (typeof value === 'string' && MEDIA_TAG.test(value)) {
+        // `<template>` parses into `.content` DocumentFragment rather than child elements.
         attempt(() => lazifyTree(this instanceof win.HTMLTemplateElement ? (this as HTMLTemplateElement).content : this));
       }
     };
@@ -147,6 +151,7 @@ export function installLazyMedia(): CleanupFn {
   };
 }
 
+/** Selector and fallback intrinsic height (px) for off-screen `content-visibility` groups. */
 const ROW_GROUPS = [
   { selector: '.medialist .entry.row', h: 56 },
   { selector: '.medialist .entry-card', h: 220 },
@@ -166,7 +171,6 @@ function injectCSS(text: string): CleanupFn {
       };
     }
   } catch {
-    /* fall through */
   }
   const style = doc.createElement('style');
   style.textContent = text;
@@ -176,6 +180,12 @@ function injectCSS(text: string): CleanupFn {
   };
 }
 
+/**
+ * Applies `content-visibility: auto` to long AniList list and activity feeds and measures
+ * above-the-fold rows to calibrate `contain-intrinsic-height` against scroll jumps.
+ * @param deps Optional style injection and event listener overrides.
+ * @returns Cleanup callback that removes injected styles, listeners, and timers.
+ */
 export function installRowSkipping(deps?: {
   addStyle?: AddStyleFn;
   listen?: (t: EventTarget, type: string, fn: any, opts?: any) => CleanupFn;
@@ -222,6 +232,7 @@ export function installRowSkipping(deps?: {
       }
       let total = 0;
       let count = 0;
+      // Only sample visible rows above the fold so we do not force layout on off-screen skipped rows.
       for (const el of nodes as any) {
         const r = el.getBoundingClientRect();
         if (r.top > vh) break;
@@ -288,6 +299,11 @@ export function installRowSkipping(deps?: {
   };
 }
 
+/**
+ * Wraps `window.MutationObserver` to batch zero-argument subtree observers on page roots
+ * over `CFG.observerBatchMs` windows, reducing DOM scan churn during SPA renders.
+ * @returns Cleanup callback that cancels pending flushes and restores the native constructor.
+ */
 export function installObserverCoalescing(): CleanupFn {
   const Native = win.MutationObserver;
   if (typeof Native !== 'function') return () => {};
@@ -296,6 +312,8 @@ export function installObserverCoalescing(): CleanupFn {
   const states = new WeakMap();
   const activeTimers = new Set<any>();
 
+  // Only batch observers that ignore the `records` array and `arguments` so callbacks
+  // depending on exact per-microtask `MutationRecord` sequences are unaffected.
   const ignoresRecords = (fn: any) => {
     if (typeof fn !== 'function' || fn.length !== 0) return false;
     try {
@@ -364,6 +382,7 @@ export function installObserverCoalescing(): CleanupFn {
     override disconnect() {
       const st = states.get(this);
       if (st) {
+        // Cancel pending flush timer and clear queue so a later `observe()` starts clean.
         if (st.timer) {
           clearTimeout(st.timer);
           activeTimers.delete(st.timer);

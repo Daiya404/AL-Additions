@@ -4,11 +4,17 @@ import { openTab } from '../../utils/helpers';
 import { getEffectiveMalId, isIgnored } from '../../api/malOverrides';
 import type { CleanupFn, MediaRoute, MountHandle, ServiceMap } from '../../types';
 
-/** Builds a Nyaa search URL preserving Unicode letters/numbers and text-fragment provider highlights. */
+/**
+ * Builds a Nyaa search URL with Unicode-aware title tokenization and Text Fragment provider highlights.
+ * @param title Raw media title to search for.
+ * @param providers Release group names to highlight via `#:~:text=`. Defaults to `[]`.
+ * @returns Full Nyaa search URL.
+ */
 export function buildNyaaUrl(title: string, providers: readonly string[] = []): string {
   const q = title
     .normalize('NFC')
     .trim()
+    // Split on non-letter/non-number runs so CJK and mixed-script titles stay intact.
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean)
     .map(encodeURIComponent)
@@ -48,6 +54,7 @@ defineModule({
     let activeLink: MountHandle<HTMLAnchorElement> | null = null;
     let activeRoute: MediaRoute | null = null;
 
+    // Refresh the mounted link tooltip immediately when a manual MAL override changes.
     ctx.events.on('manualOverrides:changed', (changedId) => {
       const linkEl = activeLink?.el();
       if (!linkEl || !activeRoute) return;
@@ -65,7 +72,9 @@ defineModule({
         id: Number(rc.match![2])
       };
       activeRoute = route;
+      // Track blank popups opened before async MAL ID resolution so route exit can close them.
       const pendingPopups = new Set<Window>();
+      // Warm media cache on route entry so normal clicks resolve MAL IDs without noticeable delay.
       void rc.api.media.get(route.id, route.type).catch(() => null);
 
       let cancelTouchTimer: CleanupFn | null = null;
@@ -94,6 +103,7 @@ defineModule({
           a.setAttribute('aria-label', 'Open on MAL; long-press to search Nyaa');
           a.innerHTML = ICON;
 
+          // Read only AniList's title nodes inside <h1>, excluding our injected link and edit buttons.
           const titleText = (): string => {
             const h1 = a.parentElement;
             if (!h1) return '';
@@ -113,6 +123,7 @@ defineModule({
             cancelTouchTimer = null;
           };
 
+          // Clear longPressed after 800ms or on the trailing synthetic click to avoid double-triggering.
           a.addEventListener(
             'touchstart',
             (e: TouchEvent) => {
@@ -166,6 +177,8 @@ defineModule({
               return;
             }
 
+            // Open synchronously inside the click gesture to avoid popup blockers while awaiting media.get,
+            // and sever opener immediately for reverse-tabnabbing protection.
             const w = window.open('about:blank', '_blank');
             if (w) {
               w.opener = null;
@@ -194,6 +207,7 @@ defineModule({
                 : `https://myanimelist.net/search/all?q=${encodeURIComponent(title)}&cat=all`;
 
               if (w) {
+                // Untrack before redirecting so later route exits leave the opened MAL tab intact.
                 pendingPopups.delete(w);
                 w.location.href = target;
               } else {
@@ -230,6 +244,7 @@ defineModule({
         }
       });
 
+      // Mount/unmount the MAL quick-edit icon reactively as the manualOverrides service comes online/offline.
       const stopQuickEditWatch = ctx.services.onAvailable('manualOverrides:quickEdit', (quickEditFn) => {
         if (rc.signal.aborted) return;
         currentQuickEdit = quickEditFn;

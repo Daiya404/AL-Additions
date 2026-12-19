@@ -1,4 +1,6 @@
 import { defineModule } from '../../core/registry';
+// Tracks whether this built-in module owns FastLoad so `detectStandaloneFastLoad`
+// can detect an external standalone script even when both run on the same page.
 let builtInRunning = false;
 const detectStandaloneFastLoad = (): boolean =>
   !!(win.__ANILIST_FAST_LOAD__ || win.__ANILIST_FAST_LOAD_V4__) && !builtInRunning;
@@ -86,6 +88,7 @@ defineModule({
     }
   },
   setup(ctx) {
+    // Skip iframes so embedded widgets do not hijack top-level fetch/Worker state.
     if (win.top !== win.self) return;
     if (win.__ANILIST_FAST_LOAD__ || win.__ANILIST_FAST_LOAD_V4__) {
       ctx.setStandalonePaused(true);
@@ -113,6 +116,8 @@ defineModule({
       clearAuth: () => clearLastAuth()
     });
 
+    // Dynamic yield guard: if the standalone script loads after us, immediately unhook
+    // `window.fetch` and release our fetch-owner lease so both scripts do not double-wrap.
     let yieldedToStandalone = false;
     let uninstallFetch: (() => void) | null = null;
     let releaseFetchOwner: (() => void) | null = null;
@@ -133,6 +138,7 @@ defineModule({
     };
 
     attempt(() => {
+      // Warm DNS/TLS early for AniList API, media CDN, and Google Fonts.
       const parent = doc.head || doc.documentElement;
       for (const [href, cors] of [
         [GQL_ORIGIN, true],
@@ -165,6 +171,7 @@ defineModule({
       }
     });
 
+    // After >10 minutes hidden, cached RAM entries may be stale and backgrounded fetches may be hung.
     let hiddenAt = 0;
     ctx.listen(doc, 'visibilitychange', () => {
       if (doc.hidden) {

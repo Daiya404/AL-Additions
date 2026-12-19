@@ -41,6 +41,7 @@ defineModule({
 
     const showCovers = ctx.get<boolean>('compareViewCovers');
     const state = createCompareState();
+    // Registered at preload so AniList's paginated compareWithAuthList query is intercepted before firing.
     ctx.hooks.blockRpc(createCompareRpcBlocker(state));
 
     ctx.onRoute(
@@ -50,6 +51,7 @@ defineModule({
         state.currentRoute = rc.pathname;
         resetCompareFilters(state);
         cleanupCompareView(state);
+        // Suppress AniList's premature "no entries in common" flash while full lists are still loading.
         setNativeEmptySuppressed(true);
 
         const checkView = rc.debounce(() => {
@@ -62,6 +64,7 @@ defineModule({
           const header = compareRoot.querySelector<HTMLElement>('.entry.header');
           const entries = Array.from(compareRoot.querySelectorAll<HTMLElement>('.entry:not(.header)'));
 
+          // Re-run setup when Vue mounts .compare or appends fallback rows before full load completes.
           if (!compareRoot.dataset.alaCompareInit || (!state.isCompareLoaded && entries.length !== state.lastProcessedCount)) {
             state.lastProcessedCount = entries.length;
             setupCompareView(rc, state, compareRoot, header, entries, (root, sidebar) => {

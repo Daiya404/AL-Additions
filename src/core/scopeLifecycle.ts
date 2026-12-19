@@ -6,15 +6,10 @@ const MAX_CLEANUP_ITERATIONS = 10_000;
 const noop: CleanupFn = () => {};
 
 export interface CleanupTrackerOptions {
-  /** Label / prefix used in diagnostic logs. */
   prefix: string;
-  /** Lifetime signal; tracker helpers become no-ops once aborted. */
   signal: AbortSignal;
-  /** Optional external closed/tearing-down predicate checked alongside `signal.aborted`. */
   isClosed?: () => boolean;
-  /** Cleanup set to populate and drain; defaults to a fresh `Set<CleanupFn>()`. */
   cleanups?: Set<CleanupFn>;
-  /** Optional error callback invoked when a cleanup throws. */
   onError?: (err: unknown) => void;
 }
 
@@ -33,8 +28,11 @@ export interface CleanupTracker {
 }
 
 /**
- * Drains a cleanup `Set<CleanupFn>` in reverse insertion order with re-entrant
- * teardown-time cleanup support and an upper iteration bound.
+ * Drains `cleanups` in LIFO order until empty, repeating passes if teardowns
+ * register new cleanups (guarded by `MAX_CLEANUP_ITERATIONS` against loops).
+ * @param label Scope identifier included in error logs.
+ * @param cleanups Mutable set of cleanup callbacks to drain.
+ * @param onError Optional error handler; defaults to `scopeLog.error`.
  */
 export function drainCleanupsReverse(
   label: string,
@@ -66,8 +64,10 @@ export function drainCleanupsReverse(
 }
 
 /**
- * Creates a lifecycle-scoped cleanup tracker supporting reverse teardown,
- * closed-guarded event listeners, and self-pruning timeouts.
+ * Creates a lifecycle-bound cleanup tracker tied to an `AbortSignal` (and optional `isClosed` predicate).
+ * Registrations made after closure execute immediately or return a no-op cleanup.
+ * @param opts Scope prefix, signal, optional existing cleanup set, and error handler.
+ * @returns Tracker providing `track`, `listen`, `timeout`, and `dispose`.
  */
 export function createCleanupTracker(opts: CleanupTrackerOptions): CleanupTracker {
   const {
@@ -95,6 +95,7 @@ export function createCleanupTracker(opts: CleanupTrackerOptions): CleanupTracke
       return fn;
     }
     let ran = false;
+    // Wrap for one-shot idempotency and self-removal so manual teardown does not leak Set entries.
     const wrapped = (() => {
       if (ran) return;
       ran = true;
@@ -116,6 +117,7 @@ export function createCleanupTracker(opts: CleanupTrackerOptions): CleanupTracke
     let trackedRemove: CleanupFn = noop;
     const wrappedListener: EventListener = (ev) => {
       if (isOnce && trackedRemove !== noop) cleanups.delete(trackedRemove);
+      // Drop events dispatched synchronously while teardown is in progress.
       if (checkClosed()) return;
       if (typeof listener === 'function') listener.call(target, ev);
       else listener.handleEvent(ev);
@@ -134,6 +136,7 @@ export function createCleanupTracker(opts: CleanupTrackerOptions): CleanupTracke
       if (cancelTracked !== noop) cleanups.delete(cancelTracked);
       if (!checkClosed()) fn();
     }, ms);
+    // Avoid registering a clearTimeout cleanup if setTimeout invoked its callback synchronously.
     if (fired) return noop;
     cancelTracked = track(() => clearTimeout(id));
     return cancelTracked;
