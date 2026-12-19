@@ -1,0 +1,78 @@
+name: Sync main back to beta
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - closed
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-main-to-beta
+  cancel-in-progress: false
+
+jobs:
+  sync-beta:
+    name: Sync main to beta
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout beta
+        uses: actions/checkout@v5
+        with:
+          ref: beta
+          fetch-depth: 0
+
+      - name: Fast-forward or merge main into beta
+        id: sync
+        run: |
+          git fetch origin main beta
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$(git rev-list --parents -n1 origin/main | wc -w)" -lt 3 ]; then
+            echo "::warning::HEAD of main is not a merge commit; the release PR may have been squashed or rebased (or pushed directly as a hotfix)."
+          fi
+          git checkout -B beta origin/beta
+          if git merge --ff-only origin/main; then
+            echo "Fast-forwarded beta cleanly to origin/main."
+          else
+            echo "beta moved ahead of main; back-merging main into beta."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git merge --no-ff --no-edit -m "chore: sync main into beta" origin/main; then
+              git merge --abort || true
+              echo "::error::Conflict while merging origin/main into beta. Resolve manually and merge main into beta."
+              exit 1
+            fi
+          fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/beta)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "beta is already up to date with origin/main."
+          fi
+
+      - name: Set up Node.js
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        if: steps.sync.outputs.changed == 'true'
+        run: npm ci
+
+      - name: Verify built userscript is intact
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          npm run build
+          git diff --exit-code al-additions.user.js || (echo "::error::al-additions.user.js is out of sync or corrupted after merge (for example via merge=union). Merge main into beta manually and run 'npm run build'." && exit 1)
+
+      - name: Push synced beta
+        if: steps.sync.outputs.changed == 'true'
+        run: git push origin beta

@@ -39,6 +39,7 @@ async function loadFreshKernel() {
   };
 }
 
+// Capture native timer refs so tests that mock or fake timers always restore clean globals.
 const ORIG_SET_TIMEOUT = globalThis.setTimeout;
 const ORIG_CLEAR_TIMEOUT = globalThis.clearTimeout;
 
@@ -464,6 +465,7 @@ describe('Core Microkernel: FeatureContext & Runtime Utilities', () => {
       expect(document.getElementById('ala-ctxSuite-ctx-test-mount')).toBeNull();
       const trigger = document.createElement('span');
       document.body.appendChild(trigger);
+      // Flush MutationObserver microtask, then advance past Core's 50ms mutation debounce.
       await Promise.resolve();
       vi.advanceTimersByTime(60);
       expect(document.getElementById('ala-ctxSuite-ctx-test-mount')).not.toBeNull();
@@ -1000,6 +1002,7 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     const { bus } = await loadFreshKernel();
     const events: any[] = [];
 
+    // Simulate cross-realm/Xray-wrapped URL and Request that fail `instanceof` against sandbox globals.
     class ForeignURL {
       href: string;
       constructor(raw: string) {
@@ -1446,6 +1449,7 @@ describe('Core Microkernel: Settings Panel Integration', () => {
   it('patches both distinct unsafeWindow.history and window.history for synchronous onNavigate (BUG-12)', async () => {
     const origWinPush = window.history.pushState;
     const origWinReplace = window.history.replaceState;
+    // Simulate a userscript sandbox where unsafeWindow.history is a separate object from window.history.
     const distinctHistory: any = {
       pushState: (...args: any[]) => origWinPush.apply(window.history, args as [any, string, string?]),
       replaceState: (...args: any[]) => origWinReplace.apply(window.history, args as [any, string, string?])
@@ -1763,7 +1767,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await loadFreshKernel();
     const { createModal, openConfirmModal, openAlertModal } = await import('../src/core/modal');
 
-    // Confirm click -> true, XSS escaped
     const pYes = openConfirmModal({
       id: 'confirm-yes',
       title: '<b>Title</b>',
@@ -1782,7 +1785,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(pYes).resolves.toBe(true);
     expect(document.getElementById('ala-confirm-yes')).toBeNull();
 
-    // Cancel, backdrop, and stacked Escape -> false without closing underlying modal
     const baseClose = vi.fn();
     const baseModal = createModal({ id: 'base-under-confirm', title: 'Base', onClose: baseClose });
     try {
@@ -1801,7 +1803,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       bg.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await expect(pBackdrop).resolves.toBe(false);
 
-      // Alert modal
       const pAlert = openAlertModal({ id: 'alert-ok', title: '<i>Notice</i>', message: 'Saved <ok>', okText: 'Got it' });
       const alertEl = document.getElementById('ala-alert-ok')!;
       expect(alertEl.querySelector('.ala-core-dialog-msg')?.textContent).toBe('Saved <ok>');
@@ -1812,7 +1813,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       baseModal.close();
     }
 
-    // Null document.body resolves cleanly
     const origBody = document.body;
     Object.defineProperty(document, 'body', { value: null, configurable: true });
     try {
@@ -1886,7 +1886,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     const releaseB = acquireScrollLock();
     expect(document.documentElement.style.overflow).toBe('hidden');
 
-    // Re-entrant/idempotent release of A must not release B's lock
     releaseA();
     releaseA();
     expect(document.documentElement.style.overflow).toBe('hidden');
@@ -1905,7 +1904,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       Object.defineProperty(document, 'documentElement', { value: origDocEl, configurable: true });
     }
 
-    // registerModalOverlay tracks hasActiveModal, top-of-stack, and idempotent out-of-order dispose
     expect(hasActiveModal()).toBe(false);
     const onEsc1 = vi.fn();
     const onEsc2 = vi.fn();
@@ -1918,7 +1916,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     expect(overlay1.isTop()).toBe(false);
     expect(overlay2.isTop()).toBe(true);
 
-    // Disposing lower overlay leaves upper overlay on top; dispose is idempotent
     overlay1.dispose();
     overlay1.dispose();
     expect(overlay1.isTop()).toBe(false);
@@ -1971,7 +1968,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     expect(scoped.hasAuth()).toBe(true);
     expect(fakeClient.hasAuth).toHaveBeenLastCalledWith(undefined);
 
-    // Caller signal abort triggers composed signal while in-flight without aborting scopeAc
     let seenSignal: AbortSignal | undefined;
     let resolveInFlight!: (val: string) => void;
     fakeClient.query.mockImplementationOnce((_q, _v, opts) => {
@@ -1989,7 +1985,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     resolveInFlight('ok');
     await expect(pendingCaller).resolves.toBe('ok');
 
-    // Scope abort propagates to reads even without caller signal
     scopeAc.abort();
     closed = true;
 
@@ -2015,7 +2010,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     const { createContextScope } = await import('../src/core/contextScope');
     const { createModal } = await import('../src/core/modal');
 
-    // 1. observe() ignores callbacks once closed, auto-disconnects on dispose, and guards missing target/MutationObserver
     const ac = new AbortController();
     let closed = false;
     const scope = createContextScope({
@@ -2038,7 +2032,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await Promise.resolve();
     expect(recordsSeen).toHaveLength(1);
 
-    // Closed callback suppression even if a queued microtask delivers after close
     target.appendChild(document.createElement('b'));
     closed = true;
     ac.abort();
@@ -2048,7 +2041,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     scope.dispose();
     expect(disconnectSpy).toHaveBeenCalled();
 
-    // No-op when closed, null/undefined target, or MutationObserver unavailable
     const lateCalls = vi.fn();
     scope.observe(target, { childList: true }, lateCalls)();
     expect(lateCalls).not.toHaveBeenCalled();
@@ -2065,11 +2057,9 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       globalThis.MutationObserver = origMo;
     }
 
-    // 2. Non-once listen() in ContextScope & ModalHandle stays silent during teardown after signal.aborted (BUG-03)
     const sharedTarget = document.createElement('div');
     const scopeListener = vi.fn();
     liveScope.listen(sharedTarget, 'teardown-ev', scopeListener);
-    // Registered AFTER listen, so runs BEFORE listen cleanup during reverse teardown
     liveScope.onCleanup(() => {
       sharedTarget.dispatchEvent(new Event('teardown-ev'));
     });
@@ -2093,7 +2083,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     const { helpers } = await loadFreshKernel();
     const { createSharedFlight, attachFlightWaiter } = await import('../src/utils/flight');
 
-    // isAbortError covers DOMException AbortError plus HttpClient abort Error messages
     expect(helpers.isAbortError(helpers.createAbortError())).toBe(true);
     expect(helpers.isAbortError(new Error('Request aborted'))).toBe(true);
     expect(helpers.isAbortError(new Error('Download aborted'))).toBe(true);
@@ -2102,7 +2091,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
 
     vi.useFakeTimers();
     try {
-      // sleep: pre-aborted rejects immediately without scheduling a timer
       const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
       const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
       const preAc = new AbortController();
@@ -2110,7 +2098,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       await expect(helpers.sleep(1000, preAc.signal)).rejects.toMatchObject({ name: 'AbortError' });
       expect(setTimeoutSpy).not.toHaveBeenCalled();
 
-      // sleep: clamps huge finite positive delays to 0x7fffffff and negative/NaN to 0
       const hugeP = helpers.sleep(1e15);
       expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), 0x7fffffff);
       await vi.advanceTimersByTimeAsync(0x7fffffff);
@@ -2121,7 +2108,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       await vi.advanceTimersByTimeAsync(0);
       await expect(negP).resolves.toBeUndefined();
 
-      // sleep: mid-sleep abort clears timer and rejects immediately; normal settle removes listener
       const midAc = new AbortController();
       const midSleep = helpers.sleep(5000, midAc.signal);
       midAc.abort();
@@ -2140,7 +2126,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
       vi.useRealTimers();
     }
 
-    // raceWithSignal: pre-aborted, mid-flight abort with custom factory, and listener cleanup on settle
     const preRaceAc = new AbortController();
     preRaceAc.abort();
     let rejectLate!: (err: Error) => void;
@@ -2150,7 +2135,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(helpers.raceWithSignal(lateRejecting, preRaceAc.signal)).rejects.toMatchObject({
       name: 'AbortError'
     });
-    // Suppresses unhandled rejection if underlying promise rejects afterwards
     rejectLate(new Error('late boom'));
     await Promise.resolve();
 
@@ -2168,7 +2152,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(helpers.raceWithSignal(Promise.resolve('ok'), settleAc.signal)).resolves.toBe('ok');
     expect(settleRemoveSpy).toHaveBeenCalledWith('abort', expect.any(Function));
 
-    // createSharedFlight / attachFlightWaiter: waiter isolation & synchronous last-waiter eviction
     let resolveFlight!: (v: string) => void;
     let rejectFlight!: (err: Error) => void;
     const events: string[] = [];
@@ -2192,26 +2175,22 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     const w2 = attachFlightWaiter(flight1, { signal: w2Ac.signal });
     expect(flight1.waiters).toBe(2);
 
-    // Aborting w1 leaves flight1 and w2 alive
     w1Ac.abort();
     await expect(w1).rejects.toMatchObject({ message: 'Flight waiter aborted', tag: 'custom' });
     expect(flight1.waiters).toBe(1);
     expect(flight1.controller.signal.aborted).toBe(false);
     expect(events).toEqual([]);
 
-    // Aborting last waiter w2 aborts shared controller and calls onEvict synchronously
     w2Ac.abort();
     expect(events).toEqual(['shared-aborted', 'evicted']);
     expect(flight1.waiters).toBe(0);
     expect(flight1.controller.signal.aborted).toBe(true);
     await expect(w2).rejects.toMatchObject({ message: 'Flight waiter aborted', tag: 'custom' });
 
-    // Late rejection after eviction must not cause unhandled rejection
     rejectFlight(new Error('network aborted'));
     await Promise.resolve();
     expect(events).toEqual(['shared-aborted', 'evicted', 'settled']);
 
-    // Per-waiter check() error does not poison sibling waiters
     const flight2 = createSharedFlight<string>({
       start: () =>
         new Promise<string>((res) => {
@@ -2236,7 +2215,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await loadFreshKernel();
     const { openConfirmModal, openAlertModal } = await import('../src/core/modal');
 
-    // Already-aborted signals resolve immediately without invoking modalFactory
     const preAc = new AbortController();
     preAc.abort();
     const unusedFactory = vi.fn();
@@ -2246,7 +2224,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(openAlertModal({ message: 'Pre-aborted', signal: preAc.signal }, unusedFactory)).resolves.toBeUndefined();
     expect(unusedFactory).not.toHaveBeenCalled();
 
-    // Mid-dialog abort closes Confirm modal and resolves false
     const confirmAc = new AbortController();
     const confirmP = openConfirmModal({ id: 'confirm-abort-mid', message: 'Abort me', signal: confirmAc.signal });
     expect(document.getElementById('ala-confirm-abort-mid')).not.toBeNull();
@@ -2254,7 +2231,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(confirmP).resolves.toBe(false);
     expect(document.getElementById('ala-confirm-abort-mid')).toBeNull();
 
-    // Mid-dialog abort closes Alert modal and resolves undefined
     const alertAc = new AbortController();
     const alertP = openAlertModal({ id: 'alert-abort-mid', message: 'Abort alert', signal: alertAc.signal });
     expect(document.getElementById('ala-alert-abort-mid')).not.toBeNull();
@@ -2262,7 +2238,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     await expect(alertP).resolves.toBeUndefined();
     expect(document.getElementById('ala-alert-abort-mid')).toBeNull();
 
-    // Manual close removes the abort listener on both Confirm and Alert
     const manualConfirmAc = new AbortController();
     const removeConfirmSpy = vi.spyOn(manualConfirmAc.signal, 'removeEventListener');
     const manualConfirmP = openConfirmModal({
@@ -2326,7 +2301,6 @@ describe('Core Microkernel: Settings Panel Integration', () => {
     expect(updates).toHaveBeenCalled();
     expect(await capturedHandle.getByIds([777])).toEqual([{ id: 777, title: { romaji: 'Test Title' } }]);
 
-    // Disposing module must unsubscribe catalog handle cleanly and reject future updates
     registry.disposeFeature('catalogConsumer');
     const prevCalls = updates.mock.calls.length;
     CoreHooks.emitGqlFetch({

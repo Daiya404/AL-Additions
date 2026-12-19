@@ -13,6 +13,7 @@ import { searchMalId, log } from '../src/api/mal';
 import { getOverride } from '../src/api/malOverrides';
 import type { AniListSyncEntry, SyncCounters } from '../src/modules/sync/types';
 
+// Keep pure helpers from src/api/mal intact while stubbing network search and logger calls.
 vi.mock('../src/api/mal', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api/mal')>()),
   searchMalId: vi.fn(),

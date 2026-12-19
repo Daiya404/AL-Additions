@@ -1,5 +1,6 @@
 import { esc } from '../utils/helpers';
 
+/** Attribution entry rendered in the Settings Panel Credits accordion. */
 export interface CreditItem {
   name: string;
   url?: string;
@@ -71,9 +72,22 @@ export const CREDITS: CreditItem[] = [
   { name: 'Claude & ChatGPT', note: 'AI assistance throughout the consolidation and fixes.' }
 ];
 
+/**
+ * Renders an escaped external link that opens in a new tab with `noopener noreferrer`.
+ *
+ * @param url Destination URL.
+ * @param text Visible link label.
+ * @param cls Optional CSS class name.
+ * @returns Escaped HTML `<a>` tag string.
+ */
 export const creditLink = (url: string, text: string, cls = ''): string =>
   `<a${cls ? ` class="${cls}"` : ''} href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`;
 
+/**
+ * Renders the HTML list of contributor credits and source script links.
+ *
+ * @returns HTML markup for the Credits accordion body.
+ */
 export const creditsHtml = (): string =>
   CREDITS.map(
     (c) =>

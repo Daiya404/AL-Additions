@@ -27,25 +27,17 @@ export interface ContextScopeCounters {
 }
 
 export interface ContextScopeOptions {
-  /** Prefix placed after `ala-` for generated element, style, and modal IDs. */
   prefix: string;
-  /** Lifetime signal; scope helpers become no-ops once aborted. */
   signal: AbortSignal;
-  /** Optional external closed/tearing-down predicate checked alongside `signal.aborted`. */
   isClosed?: () => boolean;
-  /** Cleanup set to populate and drain; defaults to a fresh `Set<CleanupFn>()`. */
   cleanups?: Set<CleanupFn>;
-  /** Auto-style ID segment (`'style'` or `'route-style'`). Defaults to `'style'`. */
+  /** Distinguishes root module styles (`style`) from per-route styles (`route-style`) in auto IDs. */
   styleKind?: 'style' | 'route-style';
-  /** Optional shared sequence counters across parent and child scopes. */
+  /** Shared across root and child route scopes so auto-generated IDs stay unique per module. */
   counters?: ContextScopeCounters;
-  /** Optional error callback invoked when a cleanup throws. */
   onError?: (err: unknown) => void;
-  /** Invoked before opening a modal through `scope.modal()`. */
   onModalStart?: () => void;
-  /** Invoked if `createModal` returned a dead/unmounted handle without calling `onClose`. */
   onModalAbort?: () => void;
-  /** Invoked after a modal's `onClose` callback runs. */
   onModalClose?: () => void;
 }
 
@@ -81,7 +73,10 @@ export interface ContextScope {
 }
 
 /**
- * Creates a lifecycle-scoped resource helper factory backed by a self-pruning `Set<CleanupFn>`.
+ * Builds a lifecycle-scoped toolkit (`FeatureContext` / `RouteContext` primitives) bound to `opts.signal`.
+ * All timers, listeners, styles, observers, and modals created through it auto-dispose on scope close.
+ * @param opts Scope prefix, abort signal, shared ID counters, and optional callbacks.
+ * @returns Scoped lifecycle helper API.
  */
 export function createContextScope(opts: ContextScopeOptions): ContextScope {
   const {
@@ -181,6 +176,7 @@ export function createContextScope(opts: ContextScopeOptions): ContextScope {
       }
       pendingArgs = args;
       if (!trackedCancel) {
+        // Track only while a timer is active so idle debounced functions do not pin entries in cleanups.
         trackedCancel = () => cancel();
         cleanups.add(trackedCancel);
       }
@@ -208,6 +204,7 @@ export function createContextScope(opts: ContextScopeOptions): ContextScope {
     const hasRaf = typeof requestAnimationFrame === 'function';
     const hasCancelRaf = typeof cancelAnimationFrame === 'function';
     if (!hasRaf) {
+      // Fallback for headless/Node test environments lacking requestAnimationFrame.
       let fired = false;
       let cancelTracked: CleanupFn = noop;
       const timerId = setTimeout(() => {
@@ -292,6 +289,7 @@ export function createContextScope(opts: ContextScopeOptions): ContextScope {
     }
     if (!untracked && handle.backdrop.isConnected) {
       const trackedClose = track(handle.close);
+      // Allow manual close/backdrop/Escape to prune the tracked close handle from cleanups.
       removeTracked = () => cleanups.delete(trackedClose);
       return {
         ...handle,
@@ -343,8 +341,13 @@ export function createContextScope(opts: ContextScopeOptions): ContextScope {
 }
 
 /**
- * Wraps an AniListClient so queries and reads abort with `scopeSignal`, post-teardown mutations reject,
- * cache/viewer invalidations become no-ops once closed, and `hasAuth()` stays non-reconciling when closed.
+ * Wraps the shared `AniListClient` for a module or route scope:
+ * strips `.session`, composes `scopeSignal` with caller signals, rejects mutations once closed,
+ * and forces non-reconciling `hasAuth()` reads after disposal.
+ * @param getClient Lazy accessor for the shared `AniListClient`.
+ * @param scopeSignal Abort signal tied to the owning module or route scope.
+ * @param isClosed Predicate reporting whether the scope is closed or tearing down.
+ * @returns Scoped client facade without `.session`.
  */
 export function scopeAniListClient(
   getClient: () => AniListClient,
@@ -400,6 +403,7 @@ export function scopeAniListClient(
       if (!isClosed()) getClient().invalidateMediaList(...args);
     },
     hasAuth: (opts) =>
+      // Disposed scopes must remain read-only and never trigger session cache reconciliation.
       getClient().hasAuth(isClosed() ? { ...opts, reconcile: false } : opts),
     resumeAt: () => getClient().resumeAt(),
     media: {

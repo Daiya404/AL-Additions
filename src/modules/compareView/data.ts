@@ -1,3 +1,4 @@
+/** Parsed row model extracted from a compare list DOM `.entry` element. */
 export interface EntryData {
   el: HTMLElement;
   title: string;
@@ -10,26 +11,36 @@ export interface EntryData {
 export type SortCol = 'title' | 'yourScore' | 'otherScore';
 export type SortDir = 'asc' | 'desc';
 
+/** Canonical AniList status labels in display order for sidebar filtering. */
 export const STATUSES = ['Completed', 'Planning', 'Current', 'Paused', 'Dropped'] as const;
 
 import type { CleanupFn } from '../../types';
 
+/** Mutable per-route state shared across compareView DOM, loader, and observer hooks. */
 export interface CompareState {
   activeSortCol: SortCol;
   activeSortDir: SortDir;
   activeStatuses: Set<string>;
+  /** Entry count from the last DOM pass, used to skip redundant setup before full load finishes. */
   lastProcessedCount: number;
   currentRoute: string;
   isLoadingAll: boolean;
   isCompareLoaded: boolean;
+  /** Set when full list fetch fails so the RPC blocker and observer fall back to AniList's native scroller. */
   loadFailed: boolean;
+  /** Re-entrancy guard preventing our own DOM sorts/mounts from re-triggering the body MutationObserver. */
   isMutatingDOM: boolean;
   disposed: boolean;
+  /** Per-flight token checked after awaits so an aborted route load cannot clobber a newer route's state. */
   loadAbortState: { abort: boolean } | null;
   headerCleanup: CleanupFn | null;
   prefetchRelease: (() => void) | null;
 }
 
+/**
+ * Creates an initialized `CompareState` defaulting to descending other-user score sort.
+ * @returns Fresh compare view state object.
+ */
 export function createCompareState(): CompareState {
   return {
     activeSortCol: 'otherScore',
@@ -48,14 +59,27 @@ export function createCompareState(): CompareState {
   };
 }
 
+/**
+ * Resets sort column/direction and re-enables all status filter checkboxes.
+ * @param state Mutable compare view state to reset.
+ */
 export function resetCompareFilters(state: CompareState): void {
   state.activeSortCol = 'otherScore';
   state.activeSortDir = 'desc';
   for (const s of STATUSES) state.activeStatuses.add(s);
 }
 
+/**
+ * Checks whether `location.pathname` is an anime or manga list comparison route.
+ * @returns `true` on `/animelist/compare` or `/mangalist/compare` routes.
+ */
 export const isComparePage = (): boolean => /\/(animelist|mangalist)\/compare/i.test(location.pathname);
 
+/**
+ * Maps AniList API/DOM status variants (e.g., Watching, Reading, On Hold) into canonical `STATUSES` names.
+ * @param raw Raw status string from DOM text or GraphQL data.
+ * @returns Canonical status label (defaults to `'Planning'` when empty).
+ */
 export function normalizeStatus(raw: string): string {
   const s = (raw || '').trim().toLowerCase();
   if (s.includes('plan')) return 'Planning';
@@ -66,6 +90,11 @@ export function normalizeStatus(raw: string): string {
   return raw ? raw.trim() : 'Planning';
 }
 
+/**
+ * Extracts the numeric AniList media ID from a compare row's title link.
+ * @param el Compare table `.entry` element.
+ * @returns Numeric media ID, or `null` if absent.
+ */
 export function getEntryMediaId(el: HTMLElement): number | null {
   const link = el.querySelector<HTMLAnchorElement>('.title a, a.title');
   if (!link) return null;
@@ -74,13 +103,25 @@ export function getEntryMediaId(el: HTMLElement): number | null {
   return m ? parseInt(m[1], 10) : null;
 }
 
+/**
+ * Reads a numeric score from the `score` attribute first, falling back to cleaned text.
+ * @param el Score cell element.
+ * @returns Parsed numeric score, or `0` if missing or unparseable.
+ */
 const readScore = (el?: HTMLElement): number => {
   const attr = el?.getAttribute('score');
   const parsed = attr ? parseFloat(attr) : parseFloat(el?.textContent?.replace(/[^\d.]/g, '') || '0');
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+/**
+ * Extracts and caches parsed `EntryData` on a `.entry` DOM node.
+ * Prefers AniList's `label` attributes to identify the viewer's column and falls back to positional order.
+ * @param el Compare table `.entry` element.
+ * @returns Cached or freshly parsed row model.
+ */
 export function getEntryData(el: HTMLElement): EntryData {
+  // Cache parsed values on the element so repeated sorts/filters avoid re-querying DOM cells.
   const cached = (el as any)._alaCompareData as EntryData | undefined;
   if (cached) return cached;
 
@@ -107,6 +148,14 @@ export function getEntryData(el: HTMLElement): EntryData {
   return data;
 }
 
+/**
+ * Comparator for sorting `EntryData` rows, breaking score ties by ascending natural title order.
+ * @param a First row model.
+ * @param b Second row model.
+ * @param col Column to sort by.
+ * @param dir Sort direction.
+ * @returns Negative, zero, or positive sort order value.
+ */
 export function compareEntries(a: EntryData, b: EntryData, col: SortCol, dir: SortDir): number {
   if (col === 'title') {
     const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
@@ -123,6 +172,11 @@ export function compareEntries(a: EntryData, b: EntryData, col: SortCol, dir: So
   return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+/**
+ * Strips injected sort direction glyphs from a column header label.
+ * @param raw Header text potentially containing `▲` or `▼`.
+ * @returns Trimmed base header label.
+ */
 export function cleanHeaderText(raw: string): string {
   return raw.replace(/[▲▼]/g, '').trim();
 }

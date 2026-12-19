@@ -213,9 +213,6 @@ describe('Scrapers: externalReleased', () => {
       opts.onload({ status: 404, responseText: '' });
     });
 
-    // "The" and "A" both normalize to "" under normTitle, so each must still cache separately.
-    // Note: titleScore("The", "The") is 0 because normTitle strips articles, so mock hit_title won't match bestMatch;
-    // what matters for BUG-33 is that both trigger separate lookup calls instead of colliding on "MU:".
     await externalReleased({ format: 'MANGA', title: { romaji: 'The' } });
     await externalReleased({ format: 'MANGA', title: { romaji: 'A' } });
 
@@ -283,7 +280,6 @@ describe('Scrapers: externalReleased', () => {
       await expect(abortedReq).rejects.toMatchObject({ name: 'AbortError' });
       expect(customHttp.json).not.toHaveBeenCalled();
 
-      // With 0 tokens and rate=30/min (1 token every 2000ms), request waits until token refills
       const delayedReq = mangaUpdates('Rate Limited Title', { http: customHttp });
       await Promise.resolve();
       expect(customHttp.json).not.toHaveBeenCalled();
@@ -315,11 +311,11 @@ describe('Scrapers: externalReleased', () => {
       text: vi.fn()
     };
 
+    // Drain `muLimiter.acquire()` and `SharedFlight` microtasks so the HTTP call is in flight before aborting `ac1`.
     const flushMicrotasks = async (rounds = 8) => {
       for (let i = 0; i < rounds; i++) await Promise.resolve();
     };
 
-    // 1. Pre-aborted signal rejects immediately without calling http
     const preAc = new AbortController();
     preAc.abort();
     await expect(
@@ -327,7 +323,6 @@ describe('Scrapers: externalReleased', () => {
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(customHttp.json).not.toHaveBeenCalled();
 
-    // 2. Two concurrent callers: aborting caller 1 rejects caller 1 with AbortError while caller 2 & cache succeed
     const ac1 = new AbortController();
     const ac2 = new AbortController();
     const p1 = externalReleased(
@@ -350,7 +345,6 @@ describe('Scrapers: externalReleased', () => {
     });
     await expect(p2).resolves.toBe(77);
 
-    // Subsequent caller hits the cached 77 result without a new HTTP call (and pre-aborted doesn't poison cache)
     await expect(
       externalReleased({ format: 'MANGA', title: { romaji: 'IMP12 Isolated Manga' } }, { http: customHttp, signal: preAc.signal })
     ).rejects.toMatchObject({ name: 'AbortError' });
@@ -359,7 +353,6 @@ describe('Scrapers: externalReleased', () => {
     ).resolves.toBe(77);
     expect(customHttp.json).toHaveBeenCalledTimes(1);
 
-    // 3. When the sole caller aborts mid-flight, cache is not poisoned and a retry triggers a fresh request
     let resolveSole!: (val: any) => void;
     const solePending = new Promise<any>((res) => {
       resolveSole = res;
@@ -423,17 +416,14 @@ describe('Scrapers: externalReleased', () => {
       expect(http2.json).toHaveBeenCalledTimes(1);
     });
 
-    // Simulate Caller 1's route-bound http1 aborting with HttpClient's Error('Request aborted').
     rejectHttp1(new Error('Request aborted'));
     await expect(p1).rejects.toThrow('Request aborted');
 
-    // Caller 2 on distinct http2 is completely isolated and resolves normally.
     resolveHttp2({
       results: [{ hit_title: 'BUG17 Distinct Transport', record: { title: 'BUG17 Distinct Transport', latest_chapter: '89' } }]
     });
     await expect(p2).resolves.toBe(89);
 
-    // Concurrent callers sharing the same customHttp still coalesce into one request.
     const s1 = externalReleased({ format: 'MANGA', title: { romaji: 'BUG17 Shared Transport' } }, { http: sharedHttp });
     const s2 = externalReleased({ format: 'MANGA', title: { romaji: 'BUG17 Shared Transport' } }, { http: sharedHttp });
     await expect(Promise.all([s1, s2])).resolves.toEqual([55, 55]);
@@ -447,13 +437,10 @@ describe('Scrapers: externalReleased', () => {
     const customHttp: ScraperHttpClient = {
       json: vi
         .fn()
-        // 1st attempt: search finds record with series_id but no latest_chapter -> enters tryScraperOrAbort detail fetch
         .mockResolvedValueOnce({
           results: [{ hit_title: 'BUG17 Abort Propagate', record: { title: 'BUG17 Abort Propagate', series_id: 777 } }]
         })
-        // Detail fetch inside tryScraperOrAbort rejects with HttpClient's Error('Request aborted')
         .mockRejectedValueOnce(new Error('Request aborted'))
-        // 2nd attempt (retry after abort): search + detail succeed
         .mockResolvedValueOnce({
           results: [{ hit_title: 'BUG17 Abort Propagate', record: { title: 'BUG17 Abort Propagate', series_id: 777 } }]
         })
@@ -461,7 +448,6 @@ describe('Scrapers: externalReleased', () => {
       text: vi.fn()
     };
 
-    // Must reject with Error('Request aborted') rather than swallowing it in tryScraperOrAbort or trying fallback title.
     await expect(
       externalReleased(
         { format: 'MANGA', title: { romaji: 'BUG17 Abort Propagate', english: 'BUG17 Fallback Unused' } },
@@ -470,7 +456,6 @@ describe('Scrapers: externalReleased', () => {
     ).rejects.toThrow('Request aborted');
     expect(customHttp.json).toHaveBeenCalledTimes(2);
 
-    // Must not have cached null from the aborted lookup; retrying succeeds.
     await expect(
       externalReleased({ format: 'MANGA', title: { romaji: 'BUG17 Abort Propagate' } }, { http: customHttp })
     ).resolves.toBe(144);

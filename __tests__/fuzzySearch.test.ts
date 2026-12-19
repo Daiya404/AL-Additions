@@ -102,12 +102,10 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
     expect(fuzzyScoreStrings('bawno', ['Hiroyuki Sawano'])).toBe(0);
     expect(fuzzyScoreStrings('巨人', ['進撃の巨人'])).toBeGreaterThanOrEqual(0.85);
 
-    // Multi-token includes requires word-boundary start and loops past earlier mid-word occurrences
     expect(fuzzyScoreStrings('e of', ['life of'])).toBe(0);
     expect(fuzzyScoreStrings('e of', ['one piece of life of'])).toBe(0);
     expect(fuzzyScoreStrings('e of', ['life of e of'])).toBeGreaterThanOrEqual(0.88);
 
-    // Single-token mid-word includes requires >=5 chars and stays below token-start hits
     expect(fuzzyScoreStrings('rank', ['Frank'])).toBe(0);
     expect(fuzzyScoreStrings('ever', ['Forever'])).toBe(0);
     expect(fuzzyScoreStrings('kill', ['Skill'])).toBe(0);
@@ -134,7 +132,6 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
     const weightedHits = rankCandidates('frei', scored, { minScore: 0.68, maxDrop: 0.1 });
     expect(weightedHits[0].raw).toBe('Frieren');
 
-    // Direct ~0.76 / ~0.70 / ~0.64 maxDrop check (minScore 0.54, maxDrop 0.10 keeps only first two even if 3rd has huge weight)
     const bandCands = [
       { id: 1, raw: 'Hit76', strings: buildPreparedStrings(['concrez']), weight: 0 },
       { id: 2, raw: 'Hit70', strings: buildPreparedStrings(['zzconcretzz']), weight: 0.01 },
@@ -146,7 +143,6 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
     expect(bandHits[1].textScore).toBeGreaterThanOrEqual(0.69);
     expect(bandHits[1].textScore).toBeLessThan(0.74);
 
-    // Noise budgets on adversarial multi-title corpus distilled from popular AniList catalog
     const adversarialCorpus = [
       { id: 154587, title: 'Sousou no Frieren', english: "Frieren: Beyond Journey's End", weight: 0.018 },
       { id: 21273, title: 'Isshuukan Friends.', english: 'One Week Friends', weight: 0.012 },
@@ -176,7 +172,6 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
       weight: x.weight
     }));
 
-    // User-list noise budget: frei <= 3 hits and Frieren in top 3; atack <= 3 hits and AoT #1
     const userFreiHits = rankCandidates('frei', userCorpusCands, { limit: 150, minScore: 0.68, maxDrop: 0.1 });
     expect(userFreiHits.length).toBeLessThanOrEqual(3);
     expect(userFreiHits.slice(0, 3).some((h) => h.id === 154587)).toBe(true);
@@ -185,7 +180,6 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
     expect(userAtackHits.length).toBeLessThanOrEqual(3);
     expect(userAtackHits[0].id).toBe(16498);
 
-    // Global search noise budget: frei <= 5 extra hits under weakHitLimit
     const globalFreiHits = rankCandidates('frei', globalCorpusCands, {
       limit: 30,
       minScore: 0.68,
@@ -196,7 +190,6 @@ describe('fuzzySearch: Matcher & Media Filters', () => {
     expect(globalFreiHits.length).toBeLessThanOrEqual(5);
     expect(globalFreiHits.slice(0, 3).some((h) => h.id === 154587)).toBe(true);
 
-    // Regression: 1 obscure literal "Frei..." show ingested into catalog must NOT wipe out Frieren via maxDrop
     const withObscureLiteral = [
       { id: 999901, raw: { id: 999901, title: 'Freiheit' }, strings: buildPreparedStrings(['Freiheit']), weight: 0.004 },
       ...globalCorpusCands
@@ -618,7 +611,6 @@ describe('fuzzySearch: GraphQL Interceptor (Media, People & Multi-root Quick Sea
     expect(apiQuery).toHaveBeenCalledTimes(1);
     expect(res1?.data.Page.media[0].id).toBe(16498);
 
-    // Subsequent keystroke ("attac") reuses cached hydrated card with zero extra API calls
     const res2 = await intercept({
       url: '/graphql',
       query,
@@ -697,7 +689,6 @@ describe('fuzzySearch: GraphQL Interceptor (Media, People & Multi-root Quick Sea
       }
     }`;
 
-    // 1. Weak textScore (0.60) + large weight (0.17 -> score 0.77 >= 0.72) must still fire probeFallbackIds
     const probeApi = vi.fn(async (q: string) => {
       if (q.includes('__alaProbeSearch')) {
         return { Page: { items: [{ id: 86009, popularity: 150000, title: { userPreferred: 'Oyasumi Punpun' } }] } };
@@ -727,7 +718,6 @@ describe('fuzzySearch: GraphQL Interceptor (Media, People & Multi-root Quick Sea
     expect(probeApi).toHaveBeenCalledTimes(2);
     expect((probeApi.mock.calls[0] as unknown as [string])[0]).toContain('__alaProbeSearch');
 
-    // 2. Strong queries ("gundam", "attack") do NOT fire probeFallbackIds and hydrate up to 30 extras cleanly
     const gundamExtras = Array.from({ length: 28 }, (_, i) => ({
       id: 7000 + i,
       textScore: 0.94 - i * 0.001,
@@ -768,7 +758,6 @@ describe('fuzzySearch: GraphQL Interceptor (Media, People & Multi-root Quick Sea
     expect(mergedRes?.data.Page.media).toHaveLength(33);
     expect(mergedRes?.data.Page.pageInfo.total).toBe(33);
 
-    // 3. Full native page (>=16 items with strong hit >= 0.85) skips catalog/hydration
     const fullNativeApi = vi.fn();
     const fullSearchIdx = vi.fn(async () => []);
     const fullIntercept = createFuzzySearchGqlInterceptor({
@@ -1174,7 +1163,6 @@ describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // Injects "Anime Tamago" (acronym "at") despite visible native "Attack on Titan", ignoring .el-select dropdown inputs
     expect(document.querySelectorAll('[data-ala-fuzzy] a[href="/anime/50001"]')).toHaveLength(1);
     expect(debugLogs.some((args) => args.some((a: unknown) => Array.isArray(a) && String(a[0]).includes('text=')))).toBe(true);
     expect(debugLogs.some((args) => args.includes('Title'))).toBe(false);
@@ -1200,7 +1188,6 @@ describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
     const cEntry = makeEntry(182255, "Frieren: Beyond Journey's End Season 2", 'COMPLETED');
     const pEntry = makeEntry(209939, 'Sousou no Frieren 3rd Season', 'PLANNING');
 
-    // API returns lists out of UI display order (Planning before Watching, Custom B before Custom A)
     const getMediaListMock = vi.fn().mockResolvedValue({
       lists: [
         { name: 'Planning', isCustomList: false, entries: [pEntry] },
@@ -1246,7 +1233,6 @@ describe('fuzzySearch: User List Client-Side Filter Augmentation', () => {
     setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
     hooks.ready?.();
 
-    // Native DOM already renders Planning (with an unrelated entry) and Custom B (missing Watching, Completed, Custom A)
     document.body.innerHTML = `
       <div class="medialist compact">
         <div class="filters">
@@ -1552,6 +1538,7 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
       </div>
     `;
     const medialistEl = document.querySelector<any>('.medialist')!;
+    // Simulate Firefox Xray vision where `__vue__` lives on `wrappedJSObject` rather than the wrapper element.
     if (options?.useXray) {
       medialistEl.wrappedJSObject = { __vue__: rootVm };
     } else {
@@ -1593,10 +1580,8 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // No static DOM injection when Vue <list-section> handling is active
     expect(document.querySelectorAll('[data-ala-fuzzy]').length).toBe(0);
 
-    // Completed contains native match ("Freaking") + fuzzy match ("Frieren"), Planning contains fuzzy match ("Friend")
     const getTitles = (sec: any) => sec.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title);
     expect(getTitles(completedSection)).toEqual([
       "Frieren: Beyond Journey's End",
@@ -1604,7 +1589,6 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     ]);
     expect(getTitles(planningSection)).toEqual(['Rascal Does Not Dream of a Dear Friend']);
 
-    // Switch sort orders natively through Vue's listEntries without fuzzySearch knowing about sort options
     rootVm.entrySort = 'SCORE';
     expect(getTitles(completedSection)).toEqual([
       "Frieren: Beyond Journey's End",
@@ -1617,7 +1601,6 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
       "Frieren: Beyond Journey's End"
     ]);
 
-    // Clearing the filter restores native behavior cleanly
     input.value = '';
     completedSection.filters.title = '';
     planningSection.filters.title = '';
@@ -1655,13 +1638,11 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // TV entries must be excluded when format filter is MOVIE; only MOVIE entry passes
     expect(completedSection.listEntries).toEqual([]);
     expect(planningSection.listEntries.map((e: any) => mediaCatalog.get(e.media)?.title)).toEqual([
       'Rascal Does Not Dream of a Dear Friend'
     ]);
 
-    // Strong native match in Completed ("Attack on Titan" for "attack") suppresses fuzzy augmentation
     completedSection.filters.format = null;
     planningSection.filters.format = null;
     input.value = 'attack';
@@ -1682,6 +1663,7 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     vi.useFakeTimers();
     history.replaceState({}, '', '/user/MatiX221/animelist');
 
+    // Mock Firefox's `exportFunction` global to verify page-realm function wrapping and cleanup.
     const exportCalls: number[] = [];
     (globalThis as any).exportFunction = vi.fn((fn: (...args: any[]) => any) => {
       exportCalls.push(1);
@@ -1714,7 +1696,6 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
         "There's No Freaking Way I'll Be Your Lover! Unless..."
       ]);
 
-      // Aborting route disposes the active hook even if filteredEntries wrapper remains installed on constructor
       ac.abort();
       completedSection._computedWatchers.filteredEntries.dirty = true;
       expect(completedSection.listEntries).toEqual([]);
@@ -1745,6 +1726,8 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     ]);
     const rootVm: any = { entrySort: 'TITLE', $children: [] as any[] };
 
+    // Simulate AniList's normalized Vuex store where `list.entries` holds numeric `listEntry` IDs
+    // resolved via `$store.getters.entity(kind, id)` instead of embedded media objects.
     function NormalizedListSection(this: any, name: string, entryIds: number[]) {
       this.$options = { _componentTag: 'list-section' };
       this.$parent = rootVm;

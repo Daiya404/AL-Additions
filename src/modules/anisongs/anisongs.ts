@@ -14,6 +14,7 @@ import {
 
 export { DEFAULT_ANISONGS_CONFIG, validateAniSongsConfig, getValidAniSongsConfig, buildProviderUrl };
 
+/** Individual video/variant entry within a multi-version OP/ED theme card. */
 export interface ThemeVersionEntry {
   version?: number;
   label: string;
@@ -23,6 +24,7 @@ export interface ThemeVersionEntry {
   url: string | null;
 }
 
+/** Normalized OP or ED theme song entry displayed in the AniSongs section. */
 export interface SongEntry {
   sequence: number;
   name: string;
@@ -40,9 +42,11 @@ export interface SongEntry {
   year?: string | number;
   season?: string;
   eps?: string;
+  /** Verified direct streaming URLs keyed by AnimeThemes resource site (e.g. `SPOTIFY`, `YOUTUBE`). */
   resources?: Record<string, string>;
 }
 
+/** Grouped opening and ending themes for a single anime. */
 export interface ThemesGroup {
   OP: SongEntry[];
   ED: SongEntry[];
@@ -59,6 +63,7 @@ interface AnisongsState {
   busy: boolean;
 }
 
+/** Anime-level title/season metadata passed into theme parsing for provider URL substitution. */
 export interface AnimeMetaInfo {
   animeName: string;
   animeRomaji: string;
@@ -70,6 +75,10 @@ export interface AnimeMetaInfo {
 
 const str = (v: any): string => (typeof v === 'string' ? v.trim() : '');
 
+/**
+ * Exact preset-ID to AnimeThemes resource-site mapping for direct track/video links.
+ * Theme-search presets (`youtube_theme`, `youtube_jp`) are intentionally omitted so they still build search queries.
+ */
 export const DIRECT_SITE_MAP: Record<string, string> = {
   spotify: 'SPOTIFY',
   youtube: 'YOUTUBE',
@@ -77,6 +86,13 @@ export const DIRECT_SITE_MAP: Record<string, string> = {
   apple_music: 'APPLE_MUSIC'
 };
 
+/**
+ * Resolves a provider action link, preferring a verified direct resource URL when the preset ID strictly matches.
+ * @param preset Provider shortcut definition.
+ * @param song Normalized theme song entry.
+ * @param groupType Theme slot category (`OP` or `ED`).
+ * @returns Resolved URL and whether it is a direct streaming link.
+ */
 export function resolveProviderLink(
   preset: SongProviderPreset,
   song: SongEntry,
@@ -92,6 +108,11 @@ export function resolveProviderLink(
   return { url: buildProviderUrl(preset.url, params), isDirect: false };
 }
 
+/**
+ * Picks the best playable HTTP(S) video URL across theme entries, preferring `WEB` encodes over `BD`/other sources.
+ * @param entries Raw AnimeThemes entry objects containing video lists.
+ * @returns Preferred video URL, or `null` if none are valid HTTP(S) links.
+ */
 export function pickVideo(entries: any[]): string | null {
   let fallback: string | null = null;
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -115,6 +136,13 @@ const PERFORMER_ROLES = new Set(['PERFORMANCE', 'FEATURING']);
 const relevanceOf = (v: any): number =>
   v != null && Number.isFinite(Number(v)) ? Number(v) : Number.MAX_SAFE_INTEGER;
 
+/**
+ * Extracts performer credits from AnimeThemes `staff` (filtering out non-performer roles like
+ * Arrangement/Lyrics, ordering by `relevance`, deduplicating repeated band credits across members,
+ * and formatting `feat.` credits) with a fallback to legacy `song.artists`.
+ * @param song Raw AnimeThemes song object.
+ * @returns Deduplicated artist names and formatted display credit string.
+ */
 function extractSongArtists(song: any): { artists: string[]; credit: string } {
   const mainArtists: string[] = [];
   const featArtists: string[] = [];
@@ -154,6 +182,11 @@ function firstEpisodeNum(eps?: string): number {
   return m ? Number(m[0]) : Number.MAX_SAFE_INTEGER;
 }
 
+/**
+ * Deduplicates and numerically sorts comma-separated episode segments (e.g., `"10, 2, 1-3"` -> `"1-3, 2, 10"`).
+ * @param raw Comma-separated episode numbers or ranges.
+ * @returns Deduplicated, sorted episode string.
+ */
 export function sortEpisodes(raw: string): string {
   const seen = new Set<string>();
   const parts = raw
@@ -169,6 +202,11 @@ export function sortEpisodes(raw: string): string {
   return parts.join(', ');
 }
 
+/**
+ * Formats an episode range string as `(ep N)` for single episodes or `(eps ...)` for ranges/lists.
+ * @param eps Episode number or range string.
+ * @returns Formatted parenthetical tag, or an empty string when `eps` is empty.
+ */
 export function formatEpsTag(eps: string): string {
   if (!eps) return '';
   return `(${/[-,]/.test(eps) ? 'eps' : 'ep'} ${eps})`;
@@ -259,6 +297,13 @@ function extractRawTheme(theme: any): RawParsedTheme | null {
   };
 }
 
+/**
+ * Combines a bucket of same-slot themes (e.g. original + dub/language variants) into a single
+ * `SongEntry`, ordering ungrouped entries first and generating version labels when multiple variants exist.
+ * @param bucket Parsed theme variants belonging to the same slot.
+ * @param meta Anime-level title and season metadata for URL substitution.
+ * @returns Combined `SongEntry`.
+ */
 function buildSongEntry(bucket: RawParsedTheme[], meta: AnimeMetaInfo): SongEntry {
   const ordered = [...bucket].sort((a, b) => {
     const ag = a.groupName ? 1 : 0;
@@ -327,11 +372,25 @@ function buildSongEntry(bucket: RawParsedTheme[], meta: AnimeMetaInfo): SongEntr
   };
 }
 
+/**
+ * Parses a single AnimeThemes theme object into a `SongEntry`.
+ * @param theme Raw AnimeThemes theme object.
+ * @param meta Anime-level title and season metadata for URL substitution.
+ * @returns Parsed `SongEntry`, or `null` if it lacks a title.
+ */
 export function parseTheme(theme: any, meta: AnimeMetaInfo): SongEntry | null {
   const raw = extractRawTheme(theme);
   return raw ? buildSongEntry([raw], meta) : null;
 }
 
+/**
+ * Groups raw AnimeThemes entries into sorted `OP` and `ED` lists.
+ * Themes with a numeric `sequence` merge by sequence number; unnumbered (`sequence: null`)
+ * themes only merge when a grouped dub/variant matches an existing unnumbered song title.
+ * @param anime Raw AnimeThemes anime payload.
+ * @param meta Anime-level title and season metadata for URL substitution.
+ * @returns Grouped and sorted opening and ending song entries.
+ */
 export function groupThemes(anime: any, meta: AnimeMetaInfo): ThemesGroup {
   const out: ThemesGroup = { OP: [], ED: [] };
   const themeList = Array.isArray(anime?.themes)
@@ -389,8 +448,14 @@ interface ActivePlayer {
   row: HTMLElement | null;
 }
 
+// Tracks detach callbacks for closing collapsible players so rapid re-clicks can revive them mid-transition.
 const cancelClosingMap = new WeakMap<HTMLElement, () => void>();
 
+/**
+ * Builds the animated grid-collapsible `<video>` wrapper with click propagation stopped on the player.
+ * @param videoUrl Direct video source URL.
+ * @returns Wrapper element and inner `<video>` element.
+ */
 function createCollapsibleVideo(videoUrl: string): { wrap: HTMLDivElement; video: HTMLVideoElement } {
   const wrap = document.createElement('div');
   wrap.className = 'daiya-anisong-collapsible';
@@ -427,6 +492,15 @@ function scheduleFallback(fn: () => void, ms: number, timeout?: TimeoutFn): Clea
   };
 }
 
+/**
+ * Renders a single OP/ED card with optional provider shortcut links and inline collapsible video playback.
+ * Multi-version songs expand per-version rows; single-version songs toggle directly from the card header.
+ * @param song Song entry to render.
+ * @param activePresets Enabled provider shortcut definitions.
+ * @param groupType Theme slot category (`OP` or `ED`).
+ * @param timeout Optional managed timeout scheduler for collapse transitions.
+ * @returns Card element ready to append to a song group.
+ */
 export function createSongCard(
   song: SongEntry,
   activePresets: SongProviderPreset[],
@@ -531,6 +605,7 @@ export function createSongCard(
       next = { wrap, video, row };
       if (row) row.insertAdjacentElement('afterend', next.wrap);
       else el.appendChild(next.wrap);
+      // Force layout before adding is-open so the CSS grid-template-rows transition animates from 0fr.
       if (!reduced) void next.wrap.offsetHeight;
     }
 
@@ -612,6 +687,21 @@ function getDocumentHeight(): number {
   return Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
 }
 
+/**
+ * Adjusts `window.scrollY` frame-by-frame while "Show less" collapses above-the-fold cards so
+ * the toggle button remains under the user's cursor/viewport. Stops on user wheel/touch or disconnect.
+ * @param anchor Button or element to keep anchored in the viewport.
+ * @param collapsible Collapsing container driving the height reduction.
+ * @param startScrollY Initial `window.scrollY` before collapse starts.
+ * @param startDocHeight Initial document height before collapse starts.
+ * @param startAnchorDocTop Initial document-relative top offset of `anchor`.
+ * @param listen Optional managed event listener registrar for wheel/touch cancel hooks.
+ * @param timeout Optional managed timeout scheduler for the collapse fallback.
+ * @param onCleanup Optional cleanup registrar for stopping early on unmount.
+ * @param raf Optional managed animation frame scheduler.
+ * @param onFinish Optional callback invoked once tracking stops.
+ * @returns Stop function to cancel scroll tracking manually.
+ */
 function followElementWhileCollapsing(
   anchor: HTMLElement,
   collapsible: HTMLElement,
@@ -700,6 +790,19 @@ function followElementWhileCollapsing(
   return stop;
 }
 
+/**
+ * Renders an OP or ED section with up to `INITIAL_VISIBLE_SONGS` visible entries and an animated
+ * "Show all / Show less" collapsible drawer for remaining songs.
+ * @param title Section heading text.
+ * @param songs Ordered song entries for the section.
+ * @param activePresets Enabled provider shortcut definitions.
+ * @param groupType Theme slot category (`OP` or `ED`).
+ * @param listen Optional managed event listener registrar.
+ * @param timeout Optional managed timeout scheduler.
+ * @param onCleanup Optional cleanup registrar for scroll-follow loops.
+ * @param raf Optional managed animation frame scheduler.
+ * @returns Rendered song group container.
+ */
 export function createSongGroup(
   title: string,
   songs: SongEntry[],
@@ -790,6 +893,13 @@ export function createSongGroup(
   return g;
 }
 
+/**
+ * Extracts `SongParams` from a `SongEntry` for provider URL substitution.
+ * Includes regex parsing on `song.name` as a fallback for legacy cached entries lacking structured fields.
+ * @param song Song entry to read fields from.
+ * @param groupType Fallback theme slot category when `song.type` is missing. Defaults to `'OP'`.
+ * @returns Normalized placeholder values for `buildProviderUrl`.
+ */
 export function extractSongParams(song: SongEntry, groupType: 'OP' | 'ED' = 'OP'): SongParams {
   let title = (song.title || '').trim();
   if (!title) {
@@ -866,6 +976,7 @@ defineModule({
     const API = 'https://rs.animethemes.moe/graphql';
     const ROOT = ctx.getId('root');
     const TTL = 7 * 86400e3;
+    // Shorter TTL when AnimeThemes returns no songs so newly indexed themes appear within 12 hours.
     const EMPTY_TTL = 12 * 3600e3;
 
     ctx.ownUi(`#${ROOT}`);
@@ -1033,6 +1144,7 @@ defineModule({
             };
 
             const data = groupThemes(rawAnime, meta);
+            // Skip 7-day caching if AniList metadata failed so fallback titles/years aren't persisted long-term.
             if (!disposed && !flightSignal.aborted && alOk) {
               const empty = !data.OP.length && !data.ED.length;
               cache[key] = { expires: Date.now() + (empty ? EMPTY_TTL : TTL), data };
@@ -1083,6 +1195,7 @@ defineModule({
       return root;
     }
 
+    // Per-anime 30s cooldown after fetch errors to avoid hammering AnimeThemes on rapid route re-entry.
     let backoff = { id: null as string | null, until: 0 };
 
     ctx.onRoute(/^\/anime\/(\d+)(?:\/|$)/, async (rc) => {
@@ -1104,6 +1217,7 @@ defineModule({
           position: 'beforeend',
           ownUi: true,
           create: () => {
+            // Run previous mount cleanups (e.g. scroll-follow rAF loops) if rc.mount re-creates the node.
             for (const fn of mountCleanups.splice(0)) fn();
             document.getElementById(ROOT)?.remove();
             return buildRoot(

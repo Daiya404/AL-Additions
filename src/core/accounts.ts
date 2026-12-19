@@ -12,6 +12,7 @@ interface AccountWatcherEntry {
   keyUnsubs: CleanupFn[];
 }
 
+// Watchers are indexed by providerId so callers can subscribe before a provider registers.
 const watchersByProvider = new Map<string, Set<AccountWatcherEntry>>();
 
 function isProviderConnected(providerId: string): boolean {
@@ -31,6 +32,10 @@ function clearEntryKeyUnsubs(entry: AccountWatcherEntry): void {
   entry.keyUnsubs.length = 0;
 }
 
+/**
+ * Fires the watcher only when the boolean connected state flips, ignoring same-state key rotations.
+ * @param entry Watcher registration to check and notify.
+ */
 function notifyWatcherTransition(entry: AccountWatcherEntry): void {
   if (!entry.active) return;
   const next = isProviderConnected(entry.providerId);
@@ -59,6 +64,7 @@ function bindEntryKeys(entry: AccountWatcherEntry): void {
 function reconcileWatchersForProvider(providerId: string): void {
   const set = watchersByProvider.get(providerId);
   if (!set) return;
+  // Snapshot because callbacks may unsubscribe synchronously during transition.
   for (const entry of [...set]) {
     if (!entry.active) continue;
     bindEntryKeys(entry);
@@ -66,6 +72,11 @@ function reconcileWatchersForProvider(providerId: string): void {
   }
 }
 
+/**
+ * Registers an external account provider and reconciles any pre-existing watchers for its ID.
+ * @param provider Provider implementation to register under `provider.id`.
+ * @returns Cleanup that unregisters only if this exact provider instance is still active.
+ */
 export function registerAccountProvider(provider: AccountProvider): CleanupFn {
   providers.set(provider.id, provider);
   reconcileWatchersForProvider(provider.id);
@@ -77,6 +88,13 @@ export function registerAccountProvider(provider: AccountProvider): CleanupFn {
   };
 }
 
+/**
+ * Watches connection state transitions for a provider ID, even before the provider is registered.
+ * Only state flips are emitted; initial state is not pushed synchronously.
+ * @param providerId Account provider ID to observe.
+ * @param cb Callback invoked with the new connected state on each flip.
+ * @returns Cleanup that unsubscribes this watcher.
+ */
 export function watchAccountProvider(providerId: string, cb: (connected: boolean) => void): CleanupFn {
   const entry: AccountWatcherEntry = {
     providerId,
@@ -104,14 +122,28 @@ export function watchAccountProvider(providerId: string, cb: (connected: boolean
   };
 }
 
+/**
+ * Looks up a registered account provider by ID.
+ * @param id Provider ID to retrieve.
+ * @returns Registered provider instance, or `undefined` if not found.
+ */
 export function getAccountProvider(id: string): AccountProvider | undefined {
   return providers.get(id);
 }
 
+/**
+ * Lists currently registered account providers.
+ * @returns Snapshot array of active provider instances.
+ */
 export function listAccountProviders(): AccountProvider[] {
   return [...providers.values()];
 }
 
+/**
+ * Collects deduplicated GM storage secret keys across one or all providers.
+ * @param providerId Target provider ID; omit to include all registered providers.
+ * @returns Deduplicated storage key list.
+ */
 export function getAccountSecretKeys(providerId?: string): string[] {
   if (providerId !== undefined) {
     const p = providers.get(providerId);
@@ -124,12 +156,17 @@ export function getAccountSecretKeys(providerId?: string): string[] {
   return [...keys];
 }
 
+/**
+ * Deletes stored GM secret keys for one or all registered providers.
+ * @param providerId Target provider ID; omit to clear all registered providers.
+ */
 export function clearAccountSecrets(providerId?: string): void {
   for (const key of getAccountSecretKeys(providerId)) {
     store.del(key);
   }
 }
 
+/** Runs every registered provider's OAuth/auth callback in isolation so one failure does not block others. */
 export async function runAccountAuthCallbacks(): Promise<void> {
   for (const p of [...providers.values()]) {
     if (!p.onAuthCallback) continue;

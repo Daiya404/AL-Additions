@@ -430,9 +430,9 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
     store.set('mal_token', 'T1');
     store.set('mal_refresh_token', 'R1');
     store.set('mal_expires_at', Date.now() + 3600_000);
-    vi.spyOn(Math, 'random').mockReturnValue(0.5); // backoff(0) = 1000ms, limiter jitter = 1.05x
+    // Pin Math.random so jittered backoff `(0.8 + 0.4 * r) * 1000` resolves to exactly 1000ms.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
 
-    // 1) retries=0 survives 401 -> refresh -> 500? No, 401 -> refresh -> 200 succeeds with retries=0.
     let apiAttempt = 0;
     vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation((opts: GmRequestOpts) => {
       if (opts.url === MAL_TOKEN_URL) {
@@ -454,8 +454,7 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
     expect(zeroRetryRes.status).toBe(200);
     expect(apiAttempt).toBe(2);
 
-    // 2) retries=1 survives 401 -> refresh -> 500 -> backoff(0) -> 200, proving 401 did not consume retry budget
-    //    and 500 waits backoff(0) = 1000ms before calling malLimiter.acquire() for the retry.
+    // Reset shared module-level limiter state between sub-cases inside the same test.
     malLimiter.until = 0;
     malLimiter.setRate(60);
     malLimiter.tokens = malLimiter.burst;
@@ -484,20 +483,16 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
 
     const p5xx = malCall({ url: `${MAL_API}/anime/1` }, 1);
     await vi.advanceTimersByTimeAsync(0);
-    // 401 -> refresh -> 500 happened immediately without backoff sleep (acquire called twice: initial + post-401)
     expect(calls5xx).toBe(2);
     expect(acquireSpy).toHaveBeenCalledTimes(2);
 
-    // During backoff(0) = 1000ms, retry acquire must NOT be called yet
     await vi.advanceTimersByTimeAsync(900);
     expect(acquireSpy).toHaveBeenCalledTimes(2);
     expect(calls5xx).toBe(2);
 
-    // Once backoff(0) completes (at 1000ms), malCall calls malLimiter.acquire() for the retry
     await vi.advanceTimersByTimeAsync(150);
     expect(acquireSpy).toHaveBeenCalledTimes(3);
 
-    // Advance past malLimiter cooldown + token refill (~3100ms remaining)
     await vi.advanceTimersByTimeAsync(4000);
     const res5xx = await p5xx;
     expect(res5xx.status).toBe(200);
@@ -508,6 +503,7 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
     vi.useFakeTimers();
     store.set('mal_token', 'T1');
     store.set('mal_expires_at', Date.now() + 3600_000);
+    // Pin Math.random so jittered backoff `(0.8 + 0.4 * r) * 1000` resolves to exactly 1000ms.
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
 
     const acquireSpy = vi.spyOn(malLimiter, 'acquire');
@@ -524,7 +520,6 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
     const p429 = malCall({ url: `${MAL_API}/anime/2` }, 1);
     await vi.advanceTimersByTimeAsync(0);
     expect(calls429).toBe(1);
-    // 429 must immediately proceed to malLimiter.acquire() on the next loop without waiting backoff(0)
     expect(acquireSpy).toHaveBeenCalledTimes(2);
 
     await vi.advanceTimersByTimeAsync(5000);
@@ -532,6 +527,7 @@ describe('MAL API: Retry-After, Coalescing, Retry Budget & Logging (BUG-25..BUG-
     expect(r429.status).toBe(200);
     expect(calls429).toBe(2);
 
+    // Reset shared module-level limiter state between sub-cases inside the same test.
     malLimiter.until = 0;
     malLimiter.setRate(60);
     malLimiter.tokens = malLimiter.burst;
@@ -682,10 +678,8 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
       opts.onload?.({ status: 200, responseHeaders: '', responseText: '{"status":"completed"}' });
     });
 
-    // Without opts, malCall falls back to hooks.checkCancel
     await expect(malCall({ url: `${MAL_API}/users/@me` })).rejects.toThrow('Global cancelled');
 
-    // With explicit { signal } or { checkCancel }, hooks.checkCancel is bypassed
     const ac = new AbortController();
     await expect(malWhoAmI({ signal: ac.signal })).resolves.toMatchObject({ id: 9 });
     await expect(malUpdateEntry('ANIME', 42, { status: 'completed' }, { signal: ac.signal })).resolves.toMatchObject({
@@ -709,7 +703,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
   it('aborts cleanly across limiter cooldown, in-flight request, retry backoff, breaker.wait, and malFetchList pages', async () => {
     vi.useFakeTimers();
 
-    // 1. Abort during rate limiter cooldown without waiting for cooldown to expire
     malLimiter.limit(30_000);
     const acLimiter = new AbortController();
     const pLimiter = malCall({ url: `${MAL_API}/users/@me` }, 1, { signal: acLimiter.signal });
@@ -717,23 +710,19 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     await expect(pLimiter).rejects.toMatchObject({ cancelled: true });
     expect(vi.mocked(globalThis.GM_xmlhttpRequest)).not.toHaveBeenCalled();
 
-    // Reset limiter
     malLimiter.until = 0;
     malLimiter.tokens = malLimiter.burst;
     malLimiter.last = Date.now();
     store.del('ala_mal_api_resume_at');
 
-    // 2. Abort during in-flight GM_xmlhttpRequest
     const acFetch = new AbortController();
     vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation(() => {
-      // Never resolves
     });
     const pFetch = malCall({ url: `${MAL_API}/anime/10` }, 0, { signal: acFetch.signal });
     await vi.advanceTimersByTimeAsync(0);
     acFetch.abort();
     await expect(pFetch).rejects.toMatchObject({ name: 'AbortError', cancelled: true });
 
-    // 3. Abort during 5xx retry backoff sleep stops subsequent retries
     let retryReqCount = 0;
     vi.mocked(globalThis.GM_xmlhttpRequest).mockImplementation((opts: GmRequestOpts) => {
       retryReqCount++;
@@ -748,7 +737,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     await vi.advanceTimersByTimeAsync(10_000);
     expect(retryReqCount).toBe(1);
 
-    // 4. Abort during breaker.wait
     for (let i = 0; i < 8; i++) breaker.fail();
     const acBreaker = new AbortController();
     const pBreaker = breaker.wait({ signal: acBreaker.signal });
@@ -756,7 +744,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     await expect(pBreaker).rejects.toMatchObject({ cancelled: true });
     breaker.reset();
 
-    // 5. Abort between malFetchList pagination pages
     malLimiter.until = 0;
     malLimiter.tokens = malLimiter.burst;
     const acPages = new AbortController();
@@ -794,7 +781,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
 
     await vi.waitFor(() => expect(searchCalls).toBe(1));
 
-    // Aborting caller 1 rejects p1 immediately without cancelling caller 2
     ac1.abort();
     await expect(p1).rejects.toMatchObject({ cancelled: true });
 
@@ -829,8 +815,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     const key = 'ANIME:BUG16 CheckCancel Isolation';
     const ac2 = new AbortController();
 
-    // Caller 1 has an explicit checkCancel (which later trips), Caller 3 has no opts (falls back to hooks.checkCancel),
-    // and Caller 2 has an independent AbortSignal.
     const p1 = searchCandidates(key, 'ANIME', 'BUG16 CheckCancel Isolation', {
       checkCancel: () => {
         if (caller1Cancelled) throw caller1Err;
@@ -841,7 +825,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
 
     await vi.waitFor(() => expect(pending).toHaveLength(1));
 
-    // Tripping Caller 1's checkCancel or global hooks.checkCancel must not abort the shared flight for Caller 2.
     caller1Cancelled = true;
     globalCancelled = true;
 
@@ -874,14 +857,12 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     const p1 = searchCandidates(key, 'ANIME', 'BUG16 Sync Reentry', { signal: ac1.signal });
     await vi.waitFor(() => expect(pending).toHaveLength(1));
 
-    // Abort sole waiter and synchronously re-enter before any microtasks drain.
     ac1.abort();
     const p2 = searchCandidates(key, 'ANIME', 'BUG16 Sync Reentry', { signal: ac2.signal });
 
     await expect(p1).rejects.toMatchObject({ cancelled: true });
     await vi.waitFor(() => expect(pending).toHaveLength(2));
 
-    // Even if the stale first flight resolves late, p2 resolves cleanly from the fresh second flight.
     pending[0]({
       status: 200,
       responseHeaders: '',
@@ -910,7 +891,6 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
       if (shouldCancel) throw fallbackErr;
     };
 
-    // Wait starts while uncancelled, then hooks.checkCancel trips during cooldown sleep.
     const waitNoArgs = breaker.wait();
     await vi.advanceTimersByTimeAsync(1000);
     shouldCancel = true;
@@ -918,10 +898,8 @@ describe('MAL API: Per-Call MalCallOptions & AbortSignal Isolation (IMP-13)', ()
     await vi.advanceTimersByTimeAsync(1000);
     await waitAssertion;
 
-    // Empty options object also falls back to hooks.checkCancel immediately.
     await expect(breaker.wait({})).rejects.toThrow('Fallback hook cancelled breaker');
 
-    // Explicit per-call checkCancel still overrides hooks.checkCancel.
     const ac = new AbortController();
     const explicitWait = breaker.wait({ signal: ac.signal });
     ac.abort();

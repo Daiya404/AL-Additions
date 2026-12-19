@@ -265,14 +265,12 @@ describe('MAL Overrides: Sanitization & Validation (B1-18)', () => {
     }
     store.set(SETTING_PREFIX + OVERRIDES_SETTING_KEY, initial);
 
-    // 1. Pre-aborted signal exits immediately without querying
     const preAc = new AbortController();
     preAc.abort();
     const querySpy = vi.spyOn(AniList, 'query');
     await refreshStaleOverrides({ signal: preAc.signal });
     expect(querySpy).not.toHaveBeenCalled();
 
-    // 2. Abort during batch 1 (with 60 stale entries -> 2 batches) skips storage writes, batch 2, and warnings
     const acMid = new AbortController();
     querySpy.mockImplementationOnce(async (_q, _vars, opts) => {
       expect(typeof opts === 'object' ? opts.signal : undefined).toBe(acMid.signal);
@@ -286,7 +284,6 @@ describe('MAL Overrides: Sanitization & Validation (B1-18)', () => {
     expect(getManualOverrides()['1'].title).toBe('Old Title 1');
     expect(getManualOverrides()['1'].updatedAt).toBe(oldTs + 1);
 
-    // 3. Abort after batch 1 completes saves batch 1 and skips batch 2
     const acBetween = new AbortController();
     querySpy.mockReset();
     querySpy.mockImplementationOnce(async (_q, vars, opts) => {
@@ -309,7 +306,7 @@ describe('MAL Overrides: Sanitization & Validation (B1-18)', () => {
     expect(querySpy).toHaveBeenCalledTimes(1);
     expect(getManualOverrides()['1'].title).toBe('Old Title 1');
 
-    // 4. Batch 1 succeeds, then abort fires before batch 2 starts -> batch 1 persists, batch 2 skipped
+    // Abort during batch 1's persistence to verify batch 1 commits while batch 2 is skipped.
     const acAfterBatch1 = new AbortController();
     querySpy.mockReset();
     const setSpy = vi.spyOn(store, 'set').mockImplementationOnce((k, v) => {

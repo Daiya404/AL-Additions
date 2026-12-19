@@ -14,6 +14,7 @@ import {
   type RankedHit
 } from './matcher';
 
+/** Catalog index query functions consumed by the GraphQL search interceptor. */
 export interface SearchIndexProvider {
   searchMedia: (
     type: 'ANIME' | 'MANGA',
@@ -30,6 +31,7 @@ export interface SearchIndexProvider {
   ) => Promise<RankedHit<FuzzyPersonItem>[]>;
 }
 
+/** Configuration for `createFuzzySearchGqlInterceptor`. */
 export interface SearchInterceptorConfig {
   isMediaEnabled: () => boolean;
   isPeopleEnabled: () => boolean;
@@ -63,6 +65,8 @@ interface GqlFieldSpan {
   bodyText: string;
 }
 
+// Lightweight GraphQL scanner helpers below avoid bundling a full GraphQL AST parser
+// while preserving comments, block strings, aliases, directives, variables, and fragments.
 function skipBalanced(source: string, openIdx: number, openChar: string, closeChar: string): number {
   let depth = 0;
   let i = openIdx;
@@ -486,6 +490,8 @@ function inferMediaTypeFallback(pageAlias: string): 'ANIME' | 'MANGA' | null {
   return null;
 }
 
+// Strips search/id/sort args so hydration (`id_in`) keeps all active browse filters
+// (e.g. `genre_in`, `isAdult`, `format_in`) without conflicting search constraints.
 function sanitizeHydrationArgs(argsRaw: string, idVarName: string): string {
   const pairs = parseArgPairs(argsRaw);
   const kept: string[] = [`id_in: $${idVarName}`];
@@ -507,6 +513,8 @@ function sanitizeProbeArgs(argsRaw: string, probeVarName: string, kind: CatalogE
   return kept.join(', ');
 }
 
+// Picks the longest >= 4-char token from a multi-word query so a single-word typo
+// (e.g. "Attack on Ttan") can still probe the remote catalog via an intact word.
 function pickIntactProbeWord(searchQuery: string): string | null {
   const tokens = normalizeSearchText(searchQuery)
     .split(/\s+/)
@@ -558,6 +566,8 @@ function buildReferencedQueryVars(
   };
 }
 
+// Skip augmentation when AniList already returned a near-full page (>= 16 items)
+// containing at least one strong fuzzy match (>= 0.85).
 function hasStrongFullPageMatch(
   searchQuery: string,
   items: readonly any[],
@@ -622,8 +632,17 @@ function dedupeAndRankResults(
 const MAX_HYDRATE_PER_ROOT = 30;
 const MAX_CACHED_CARDS_PER_SHAPE = 250;
 
+/**
+ * Creates a `CoreHooks.interceptGql` handler that inspects Browse and multi-root Quick Search
+ * `Page` queries, merges local catalog fuzzy hits (plus intact-word probe fallbacks) with
+ * native results, and hydrates missing entries via `id_in` using a per-selection-shape LRU cache.
+ * @param config Index providers, GraphQL query client, enablement checks, and debug logger.
+ * @returns Async GraphQL interceptor callback.
+ */
 export function createFuzzySearchGqlInterceptor(config: SearchInterceptorConfig) {
+  // Per `(entityKind, normalized selection body)` LRU cache avoids re-fetching cards across keystrokes.
   const cardCache = new Map<string, Map<number, any>>();
+  // Per-target AbortController map cancels superseded hydrations when the user types faster than network RTT.
   const activeFlights = new Map<string, AbortController>();
 
   const runSearchQuery = <T = any>(
@@ -661,6 +680,7 @@ export function createFuzzySearchGqlInterceptor(config: SearchInterceptorConfig)
   return async (ctx: GqlInterceptContext): Promise<GqlInterceptResult | void> => {
     if (!ctx.ok || ctx.errors?.length || !ctx.data || typeof ctx.data !== 'object') return;
     if (!config.isMediaEnabled() && !config.isPeopleEnabled()) return;
+    // Never re-enter on our own `id_in` hydration queries or direct entity lookups.
     if (ctx.variables?.id_in !== undefined || ctx.variables?.id !== undefined) return;
 
     const parsedOp = parseOperationHeaderAndFragments(ctx.query);
@@ -677,6 +697,7 @@ export function createFuzzySearchGqlInterceptor(config: SearchInterceptorConfig)
       const varPage =
         rawVarPage !== undefined && rawVarPage !== null && rawVarPage !== '' ? Number(rawVarPage) : NaN;
       const pageNum = explicitPage ?? (Number.isFinite(varPage) && varPage > 0 ? varPage : 1);
+      // Only augment page 1 so infinite-scroll page 2+ does not duplicate injected hits.
       if (pageNum !== 1) continue;
 
       const innerFields = parseBlockFields(ctx.query, pageField.bodyStart, pageField.bodyEnd);
@@ -978,6 +999,8 @@ export function createFuzzySearchGqlInterceptor(config: SearchInterceptorConfig)
           const prevTotal = typeof prevInfo.total === 'number' ? prevInfo.total : 0;
           pageCopy[p.target.pageInfoKey] = {
             ...prevInfo,
+            // Force `hasNextPage: false` when native page 1 was empty so AniList's infinite
+            // scroll does not request page 2 of an empty remote search.
             ...(p.nativeItems.length === 0 ? { hasNextPage: false } : {}),
             total: Math.max(prevTotal, merged.length)
           };

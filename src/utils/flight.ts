@@ -1,34 +1,48 @@
 import { createAbortError } from './helpers';
 
+/** Per-caller cancellation and precondition options for awaiting a `SharedFlight`. */
 export interface SharedFlightWaiterOptions {
+  /** Caller-scoped abort signal; aborting only rejects this waiter unless no waiters remain. */
   signal?: AbortSignal;
+  /** Synchronous precondition invoked before subscribing and again on fulfillment before resolving. */
   check?: () => void;
 }
 
+/** Configuration for `createSharedFlight`. */
 export interface SharedFlightOptions<T> {
+  /** Starts the underlying shared async operation using the flight's collective abort signal. */
   start: (signal: AbortSignal) => Promise<T>;
+  /** Invoked when the last active waiter aborts before settlement and the underlying flight is aborted. */
   onEvict?: (flight: SharedFlight<T>) => void;
+  /** Invoked once when the underlying promise fulfills or rejects (regardless of active waiter count). */
   onSettled?: (flight: SharedFlight<T>) => void;
+  /** Custom abort error factory used when rejecting aborted waiters. */
   createAbortError?: (signal?: AbortSignal) => Error;
 }
 
+/** Reference-counted single-flight wrapper allowing multiple callers to share one abortable operation. */
 export interface SharedFlight<T> {
   readonly controller: AbortController;
   readonly promise: Promise<T>;
+  /** Number of currently attached, unsettled waiters; dropping to zero triggers collective abort. */
   waiters: number;
   settled: boolean;
   readonly wait: (opts?: SharedFlightWaiterOptions) => Promise<T>;
 }
 
+// Store internal hooks out-of-band so callers inspecting a SharedFlight only see public state.
 const flightConfigs = new WeakMap<
   SharedFlight<any>,
   { makeAbortError: (signal?: AbortSignal) => Error; onEvict?: (flight: SharedFlight<any>) => void }
 >();
 
 /**
- * Attaches an isolated waiter to a SharedFlight.
- * Each waiter's signal/check cancels only that waiter; the shared controller is aborted
- * (and onEvict invoked synchronously) only when the last live waiter aborts before settlement.
+ * Attaches an independent waiter to an existing `SharedFlight`.
+ * Tracks waiter reference count and aborts the shared controller (plus calls `onEvict`)
+ * only when the final waiter aborts mid-flight.
+ * @param flight Active or settled shared flight instance to join.
+ * @param opts Optional caller abort signal and pre-/post-flight precondition check.
+ * @returns Promise settling with the flight's result or rejecting on abort or failed check.
  */
 export function attachFlightWaiter<T>(
   flight: SharedFlight<T>,
@@ -66,6 +80,7 @@ export function attachFlightWaiter<T>(
 
   return new Promise<T>((resolve, reject) => {
     let done = false;
+    // Guard against double-decrement if `signal` aborts in the same tick as `flight.promise` settling.
     const release = (): boolean => {
       if (done) return true;
       done = true;
@@ -75,6 +90,7 @@ export function attachFlightWaiter<T>(
     };
     const onAbort = () => {
       if (release()) return;
+      // Only abort the shared request when zero waiters remain so other active callers keep waiting.
       if (flight.waiters <= 0 && !flight.settled && !flight.controller.signal.aborted) {
         flight.controller.abort();
         onEvict?.(flight);
@@ -101,8 +117,10 @@ export function attachFlightWaiter<T>(
 }
 
 /**
- * Creates a waiter-isolated shared flight backed by a ref-counted AbortController.
- * Suppresses unhandled rejections on the shared promise when all waiters detach.
+ * Starts a shared single-flight async operation with reference-counted waiter cancellation.
+ * Synchronous errors thrown by `opts.start` are normalized into a rejected `flight.promise`.
+ * @param opts Operation starter and lifecycle callbacks.
+ * @returns Shared flight handle for attaching concurrent waiters.
  */
 export function createSharedFlight<T>(opts: SharedFlightOptions<T>): SharedFlight<T> {
   const controller = new AbortController();
@@ -139,7 +157,7 @@ export function createSharedFlight<T>(opts: SharedFlightOptions<T>): SharedFligh
       throw err;
     }
   );
-  // Prevent unhandled rejection when all waiters abort and detach from the shared flight.
+  // Prevent unhandled-rejection noise if every waiter aborts and detaches before the underlying call rejects.
   promise.catch(() => {});
   (flight as { promise: Promise<T> }).promise = promise;
   return flight;
