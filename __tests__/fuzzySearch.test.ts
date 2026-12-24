@@ -1851,4 +1851,163 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
 
     ac.abort();
   });
+
+  it('augments rootVm.filteredListEntries() for Random List Entry across active sections and restores on abort', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const { ac, hooks, mockCtx, rootVm, completedSection, planningSection, mediaCatalog } = createVueListHarness({
+      useXray: false
+    });
+    const entryFilters = { title: '', format: null as string | null };
+    completedSection.filters = entryFilters;
+    planningSection.filters = entryFilters;
+    completedSection.listId = '1-anime-Completed';
+    planningSection.listId = '1-anime-Planning';
+    rootVm.entryFilters = entryFilters;
+    rootVm.filteredLists = ['1-anime-Planning', '1-anime-Completed'];
+
+    // Simulate AniList's native `filteredListEntries()`: ignores fuzzy matches and samples one section.
+    const nativeRandomFn = vi.fn(function (this: any) {
+      const q = (this.entryFilters?.title || '').toLowerCase();
+      const firstSecEntries = planningSection.list.entries as any[];
+      return firstSecEntries.filter((e: any) => {
+        const title = mediaCatalog.get(e.media)?.title || '';
+        return !q || title.toLowerCase().includes(q);
+      });
+    });
+    rootVm.filteredListEntries = nativeRandomFn;
+
+    setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+    hooks.ready?.();
+
+    const input = document.querySelector<HTMLInputElement>('.filters input')!;
+    // Misspelled title yields 0 native hits; Completed has 2 fuzzy hits, Planning has 0.
+    input.value = 'frei';
+    entryFilters.title = 'frei';
+    input.dispatchEvent(new Event('input'));
+
+    await vi.advanceTimersByTimeAsync(120);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const pool = rootVm.filteredListEntries();
+    // Includes fuzzy hits across both Completed (`154587`, `184591`) and Planning (`199340` "Dear Friend").
+    expect(pool.map((e: any) => e.media)).toEqual([154587, 184591, 199340]);
+
+    // Respects `filteredLists` section filtering (only Planning active -> only `199340`).
+    rootVm.filteredLists = ['1-anime-Planning'];
+    expect(rootVm.filteredListEntries().map((e: any) => e.media)).toEqual([199340]);
+
+    // Respects non-title filters via each section's `filteredEntries` (TV excludes movie `199340`).
+    rootVm.filteredLists = ['1-anime-Planning', '1-anime-Completed'];
+    entryFilters.format = 'TV';
+    completedSection._computedWatchers.filteredEntries.dirty = true;
+    planningSection._computedWatchers.filteredEntries.dirty = true;
+    expect(rootVm.filteredListEntries().map((e: any) => e.media)).toEqual([154587, 184591]);
+    entryFilters.format = null;
+
+    // Strong native match bypasses fuzzy pool and returns native result directly (`199340` "Dear Friend").
+    entryFilters.title = 'frie';
+    input.value = 'frie';
+    expect(rootVm.filteredListEntries().map((e: any) => e.media)).toEqual([199340]);
+    expect(nativeRandomFn).toHaveBeenCalled();
+
+    // Abort cleanly restores native `filteredListEntries()` behavior even for fuzzy query.
+    entryFilters.title = 'frei';
+    input.value = 'frei';
+    ac.abort();
+    expect(rootVm.filteredListEntries()).toEqual([]);
+  });
+
+  it('intercepts .filters .random-btn click in DOM fallback mode when fuzzy matches replace 0 native rows', async () => {
+    vi.useFakeTimers();
+    history.replaceState({}, '', '/user/MatiX221/animelist');
+
+    const ac = new AbortController();
+    const hooks: { ready?: () => void; body?: () => void } = {};
+    const apiEntries = [
+      {
+        id: 1,
+        mediaId: 154587,
+        status: 'COMPLETED',
+        score: 10,
+        progress: 28,
+        media: {
+          id: 154587,
+          format: 'TV',
+          episodes: 28,
+          status: 'FINISHED',
+          title: { userPreferred: "Frieren: Beyond Journey's End" }
+        }
+      }
+    ];
+    const mockCtx: any = {
+      session: { peek: () => ({ userId: 1, username: 'MatiX221' }) },
+      onRoute: (_re: RegExp, fn: (rc: any) => void) => {
+        fn({
+          signal: ac.signal,
+          match: ['/user/MatiX221/animelist', 'MatiX221', 'animelist'],
+          ready: (cb: () => void) => { hooks.ready = cb; },
+          onBodyMutation: (cb: () => void) => { hooks.body = cb; },
+          listen: (t: EventTarget, e: string, fnListener: EventListener, opts?: AddEventListenerOptions | boolean) => {
+            t.addEventListener(e, fnListener, opts);
+            return () => t.removeEventListener(e, fnListener, opts);
+          },
+          debounce: <T extends (...args: any[]) => void>(fnDeb: T, ms = 90) => {
+            let t: any = null;
+            return (...args: Parameters<T>) => {
+              if (t) clearTimeout(t);
+              t = setTimeout(() => fnDeb(...args), ms);
+            };
+          },
+          api: {
+            getMediaList: vi.fn().mockResolvedValue({
+              lists: [{ name: 'Completed', isCustomList: false, entries: apiEntries }],
+              allEntries: apiEntries
+            })
+          },
+          mount: () => ({ el: () => null, refresh: () => {}, unmount: () => {} })
+        });
+      }
+    };
+
+    document.body.innerHTML = `
+      <div class="medialist">
+        <div class="filters">
+          <input type="text" placeholder="Filter" />
+          <div class="el-tooltip random-btn"></div>
+        </div>
+        <div class="lists"></div>
+      </div>
+    `;
+
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      setupUserListFuzzySearch(mockCtx, { isEnabled: () => true });
+      hooks.ready?.();
+
+      const input = document.querySelector<HTMLInputElement>('.filters input')!;
+      input.value = 'frei';
+      input.dispatchEvent(new Event('input'));
+
+      await vi.advanceTimersByTimeAsync(120);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const btn = document.querySelector<HTMLElement>('.filters .random-btn')!;
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+      btn.dispatchEvent(ev);
+
+      expect(ev.defaultPrevented).toBe(true);
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://anilist.co/anime/154587',
+        '_blank',
+        'noopener,noreferrer'
+      );
+      ac.abort();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });
