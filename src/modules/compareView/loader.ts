@@ -2,10 +2,12 @@ import type { CleanupFn, FeatureContext, RouteContext } from '../../types';
 import type { MediaListEntryItem } from '../../api/anilist';
 import { esc, isAbortError } from '../../utils/helpers';
 import {
+  MISSING_STATUS,
   compareEntries,
   getEntryData,
   isComparePage,
   normalizeStatus,
+  resolvePresence,
   type CompareState,
   type EntryData
 } from './data';
@@ -15,6 +17,7 @@ import {
   setLoadIndicator,
   setMainLoadingState,
   setNativeEmptySuppressed,
+  setPresenceFallbackMode,
   triggerSort,
   updateSortArrows,
   updateStatusCounts
@@ -144,22 +147,23 @@ function safeCoverUrl(url: string | undefined): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : '';
 }
 
-function resolveCompareCoverUrl(otherEntry: MediaListEntryItem, myEntry: MediaListEntryItem): string {
+function resolveCompareCoverUrl(otherEntry: MediaListEntryItem | null, myEntry: MediaListEntryItem | null): string {
   return (
-    safeCoverUrl(otherEntry.media?.coverImage?.medium) ||
-    safeCoverUrl(otherEntry.media?.coverImage?.large) ||
-    safeCoverUrl(otherEntry.media?.coverImage?.extraLarge) ||
-    safeCoverUrl(myEntry.media?.coverImage?.medium) ||
-    safeCoverUrl(myEntry.media?.coverImage?.large) ||
-    safeCoverUrl(myEntry.media?.coverImage?.extraLarge)
+    safeCoverUrl(otherEntry?.media?.coverImage?.medium) ||
+    safeCoverUrl(otherEntry?.media?.coverImage?.large) ||
+    safeCoverUrl(otherEntry?.media?.coverImage?.extraLarge) ||
+    safeCoverUrl(myEntry?.media?.coverImage?.medium) ||
+    safeCoverUrl(myEntry?.media?.coverImage?.large) ||
+    safeCoverUrl(myEntry?.media?.coverImage?.extraLarge)
   );
 }
 
 /**
  * Builds a single `.entry` row mirroring AniList's Vue scoped attributes (`data-v-*`) so
  * native compare styling and tier-label selectors apply seamlessly.
- * @param otherEntry Target user's media list entry.
- * @param myEntry Viewer's media list entry.
+ * Either `otherEntry` or `myEntry` may be `null` for one-sided rows.
+ * @param otherEntry Target user's media list entry, or `null` when absent.
+ * @param myEntry Viewer's media list entry, or `null` when absent.
  * @param type Media list type (`ANIME` or `MANGA`).
  * @param safeOtherName HTML-escaped display name of the other user.
  * @param scopeAttr Optional Vue scoped CSS attribute (`data-v-*`) to mirror.
@@ -167,25 +171,36 @@ function resolveCompareCoverUrl(otherEntry: MediaListEntryItem, myEntry: MediaLi
  * @returns Constructed row element with pre-seeded `_alaCompareData`.
  */
 function buildCompareRow(
-  otherEntry: MediaListEntryItem,
-  myEntry: MediaListEntryItem,
+  otherEntry: MediaListEntryItem | null,
+  myEntry: MediaListEntryItem | null,
   type: 'ANIME' | 'MANGA',
   safeOtherName: string,
   scopeAttr: string | undefined,
   showCovers = true
 ): HTMLElement {
-  const mediaId = otherEntry.mediaId;
+  const ref = otherEntry ?? myEntry!;
+  const mediaId = ref.mediaId;
   const title =
-    otherEntry.media?.title?.userPreferred ||
-    otherEntry.media?.title?.romaji ||
-    otherEntry.media?.title?.english ||
-    myEntry.media?.title?.userPreferred ||
+    otherEntry?.media?.title?.userPreferred ||
+    otherEntry?.media?.title?.romaji ||
+    otherEntry?.media?.title?.english ||
+    myEntry?.media?.title?.userPreferred ||
+    myEntry?.media?.title?.romaji ||
+    myEntry?.media?.title?.english ||
     'Unknown';
 
-  const yourScore = myEntry.score || 0;
-  const otherScore = otherEntry.score || 0;
-  const yourStatus = normalizeStatus(myEntry.status);
-  const otherStatus = normalizeStatus(otherEntry.status);
+  const yourMissing = !myEntry;
+  const otherMissing = !otherEntry;
+  const yourScore = yourMissing ? 0 : myEntry.score || 0;
+  const otherScore = otherMissing ? 0 : otherEntry.score || 0;
+  const yourStatus = yourMissing ? MISSING_STATUS : normalizeStatus(myEntry.status);
+  const otherStatus = otherMissing ? MISSING_STATUS : normalizeStatus(otherEntry.status);
+  const presence = resolvePresence(yourMissing, otherMissing);
+
+  const yourScoreText = yourMissing ? '—' : String(yourScore > 0 ? yourScore : 0);
+  const otherScoreText = otherMissing ? '—' : String(otherScore > 0 ? otherScore : 0);
+  const yourMissingCls = yourMissing ? ' ala-missing' : '';
+  const otherMissingCls = otherMissing ? ' ala-missing' : '';
 
   const row = document.createElement('div');
   row.className = 'entry';
@@ -195,10 +210,10 @@ function buildCompareRow(
     <div class="title"${attrStr}>
       <a href="/${type.toLowerCase()}/${mediaId}/" class=""${attrStr}></a>
     </div>
-    <div class="score" label="Score" score="${yourScore}"${attrStr}><span>${yourScore > 0 ? yourScore : '0'}</span></div>
-    <div class="score" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScore > 0 ? otherScore : '0'}</span></div>
-    <div class="status" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
-    <div class="status" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
+    <div class="score${yourMissingCls}" label="Score" score="${yourScore}"${attrStr}><span>${yourScoreText}</span></div>
+    <div class="score${otherMissingCls}" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScoreText}</span></div>
+    <div class="status${yourMissingCls}" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
+    <div class="status${otherMissingCls}" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
   `;
 
   const titleCell = row.querySelector<HTMLElement>('.title');
@@ -228,7 +243,17 @@ function buildCompareRow(
   }
 
   // Pre-seed cached EntryData so subsequent filter/sort passes skip DOM parsing.
-  const data: EntryData = { el: row, title, yourScore, otherScore, yourStatus, otherStatus };
+  const data: EntryData = {
+    el: row,
+    title,
+    yourScore,
+    otherScore,
+    yourStatus,
+    otherStatus,
+    yourMissing,
+    otherMissing,
+    presence
+  };
   (row as any)._alaCompareData = data;
   return row;
 }
@@ -381,6 +406,7 @@ export async function loadAllEntriesViaMediaList(
       ctx.log.debug('Missing viewer or other user for getMediaList, keeping fallback');
       if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted) {
         state.loadFailed = true;
+        setPresenceFallbackMode(sidebar, true);
       }
       return;
     }
@@ -411,21 +437,26 @@ export async function loadAllEntriesViaMediaList(
       .map((a) => a.name)
       .find((n) => /^data-v-[a-f0-9]+$/i.test(n));
 
-    // AniList custom lists can repeat the same mediaId; deduplicate so each title appears once.
+    // AniList custom lists can repeat the same mediaId; deduplicate across the full union so each title appears once.
     const seenMediaIds = new Set<number>();
-    const matchedNodes: HTMLElement[] = [];
+    const unionNodes: HTMLElement[] = [];
     for (const otherEntry of otherListRes.allEntries) {
       const mediaId = otherEntry.mediaId;
       if (seenMediaIds.has(mediaId)) continue;
-      const myEntry = myMap.get(mediaId);
-      if (!myEntry) continue;
       seenMediaIds.add(mediaId);
-      matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+      const myEntry = myMap.get(mediaId) ?? null;
+      unionNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+    }
+    for (const myEntry of myListRes.allEntries) {
+      const mediaId = myEntry.mediaId;
+      if (seenMediaIds.has(mediaId)) continue;
+      seenMediaIds.add(mediaId);
+      unionNodes.push(buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers));
     }
 
-    ctx.log.debug('Matched entries via MediaListCollection:', matchedNodes.length);
+    ctx.log.debug('Loaded union entries via MediaListCollection:', unionNodes.length);
 
-    const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes);
+    const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, unionNodes);
     if (!customTable) return;
 
     setMainLoadingState(compareRoot, false);
@@ -434,16 +465,18 @@ export async function loadAllEntriesViaMediaList(
     compareRoot.style.display = 'none';
     disableNativeScrollers(compareRoot);
 
-    state.lastProcessedCount = matchedNodes.length;
+    state.lastProcessedCount = unionNodes.length;
     state.isCompareLoaded = true;
 
-    updateStatusCounts(state, sidebar, matchedNodes);
-    applyFilter(state, customTable, matchedNodes);
+    setPresenceFallbackMode(sidebar, false);
+    updateStatusCounts(state, sidebar, unionNodes);
+    applyFilter(state, customTable, unionNodes);
   } catch (err) {
     // Guard against stale flights from an aborted route overwriting the active route's state.
     if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
       state.loadFailed = true;
       setNativeEmptySuppressed(false);
+      setPresenceFallbackMode(sidebar, true);
       ctx.log.error('CompareView getMediaList error:', err);
     }
   } finally {

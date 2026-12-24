@@ -1,3 +1,19 @@
+/** Canonical AniList status labels in display order for sidebar filtering. */
+export const STATUSES = ['Completed', 'Planning', 'Current', 'Paused', 'Dropped'] as const;
+/** Sentinel status label rendered when an entry is absent from one user's list. */
+export const MISSING_STATUS = 'Not on list' as const;
+
+export type PresenceKey = 'both' | 'onlyYours' | 'onlyTheirs';
+
+/** Sidebar list-presence checkboxes shown above the status filter. */
+export const PRESENCE_ITEMS: readonly { key: PresenceKey; label: string }[] = [
+  { key: 'both', label: 'Both lists' },
+  { key: 'onlyYours', label: 'Only yours' },
+  { key: 'onlyTheirs', label: 'Only theirs' }
+];
+
+export const DEFAULT_PRESENCE: readonly PresenceKey[] = ['both'];
+
 /** Parsed row model extracted from a compare list DOM `.entry` element. */
 export interface EntryData {
   el: HTMLElement;
@@ -6,13 +22,13 @@ export interface EntryData {
   otherScore: number;
   yourStatus: string;
   otherStatus: string;
+  yourMissing: boolean;
+  otherMissing: boolean;
+  presence: PresenceKey;
 }
 
 export type SortCol = 'title' | 'yourScore' | 'otherScore';
 export type SortDir = 'asc' | 'desc';
-
-/** Canonical AniList status labels in display order for sidebar filtering. */
-export const STATUSES = ['Completed', 'Planning', 'Current', 'Paused', 'Dropped'] as const;
 
 import type { CleanupFn } from '../../types';
 
@@ -21,6 +37,7 @@ export interface CompareState {
   activeSortCol: SortCol;
   activeSortDir: SortDir;
   activeStatuses: Set<string>;
+  activePresence: Set<PresenceKey>;
   /** Entry count from the last DOM pass, used to skip redundant setup before full load finishes. */
   lastProcessedCount: number;
   currentRoute: string;
@@ -46,6 +63,7 @@ export function createCompareState(): CompareState {
     activeSortCol: 'otherScore',
     activeSortDir: 'desc',
     activeStatuses: new Set<string>(STATUSES),
+    activePresence: new Set<PresenceKey>(DEFAULT_PRESENCE),
     lastProcessedCount: -1,
     currentRoute: '',
     isLoadingAll: false,
@@ -60,13 +78,15 @@ export function createCompareState(): CompareState {
 }
 
 /**
- * Resets sort column/direction and re-enables all status filter checkboxes.
+ * Resets sort column/direction, list presence defaults, and re-enables all status filter checkboxes.
  * @param state Mutable compare view state to reset.
  */
 export function resetCompareFilters(state: CompareState): void {
   state.activeSortCol = 'otherScore';
   state.activeSortDir = 'desc';
   for (const s of STATUSES) state.activeStatuses.add(s);
+  state.activePresence.clear();
+  for (const p of DEFAULT_PRESENCE) state.activePresence.add(p);
 }
 
 /**
@@ -82,12 +102,25 @@ export const isComparePage = (): boolean => /\/(animelist|mangalist)\/compare/i.
  */
 export function normalizeStatus(raw: string): string {
   const s = (raw || '').trim().toLowerCase();
+  if (s === 'not on list' || s === '—') return MISSING_STATUS;
   if (s.includes('plan')) return 'Planning';
   if (s.includes('complete')) return 'Completed';
   if (s.includes('current') || s.includes('watch') || s.includes('read') || s.includes('repeat')) return 'Current';
   if (s.includes('pause') || s.includes('hold')) return 'Paused';
   if (s.includes('drop')) return 'Dropped';
   return raw ? raw.trim() : 'Planning';
+}
+
+/**
+ * Computes the list-presence bucket from each side's missing flag.
+ * @param yourMissing Whether the viewer does not have the entry.
+ * @param otherMissing Whether the other user does not have the entry.
+ * @returns `'both'`, `'onlyYours'`, or `'onlyTheirs'`.
+ */
+export function resolvePresence(yourMissing: boolean, otherMissing: boolean): PresenceKey {
+  if (yourMissing) return 'onlyTheirs';
+  if (otherMissing) return 'onlyYours';
+  return 'both';
 }
 
 /**
@@ -136,20 +169,30 @@ export function getEntryData(el: HTMLElement): EntryData {
   const yourStatusEl = el.querySelector<HTMLElement>('.status[label="Your Status"]') || statuses[0];
   const otherStatusEl = Array.from(statuses).find((s) => s !== yourStatusEl) || statuses[1];
 
+  const yourStatus = normalizeStatus(yourStatusEl?.textContent || '');
+  const otherStatus = normalizeStatus(otherStatusEl?.textContent || '');
+  const yourMissing = yourStatus === MISSING_STATUS;
+  const otherMissing = otherStatus === MISSING_STATUS;
+
   const data: EntryData = {
     el,
     title,
     yourScore: readScore(yourScoreEl),
     otherScore: readScore(otherScoreEl),
-    yourStatus: normalizeStatus(yourStatusEl?.textContent || ''),
-    otherStatus: normalizeStatus(otherStatusEl?.textContent || '')
+    yourStatus,
+    otherStatus,
+    yourMissing,
+    otherMissing,
+    presence: resolvePresence(yourMissing, otherMissing)
   };
   (el as any)._alaCompareData = data;
   return data;
 }
 
 /**
- * Comparator for sorting `EntryData` rows, breaking score ties by ascending natural title order.
+ * Comparator for sorting `EntryData` rows.
+ * On score sorts, missing-side rows (`Not on list`) always sink below real entries regardless
+ * of direction; remaining ties break by ascending natural title order.
  * @param a First row model.
  * @param b Second row model.
  * @param col Column to sort by.
@@ -160,6 +203,12 @@ export function compareEntries(a: EntryData, b: EntryData, col: SortCol, dir: So
   if (col === 'title') {
     const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
     return dir === 'asc' ? cmp : -cmp;
+  }
+
+  const aMissing = col === 'yourScore' ? a.yourMissing : a.otherMissing;
+  const bMissing = col === 'yourScore' ? b.yourMissing : b.otherMissing;
+  if (aMissing !== bMissing) {
+    return aMissing ? 1 : -1;
   }
 
   const aVal = col === 'yourScore' ? a.yourScore : a.otherScore;

@@ -66,10 +66,23 @@ export const COMPARE_CSS = `
         margin-left: auto;
         margin-right: 8px;
       }
+      .ala-compare-section-label {
+        font-size: 1.05rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        color: rgb(var(--color-text-lighter));
+        margin-bottom: 8px;
+      }
       .ala-compare-status-list {
         display: flex;
         flex-direction: column;
         gap: 9px;
+      }
+      .ala-compare-presence-list {
+        margin-bottom: 12px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid rgba(var(--color-text-lighter), .15);
       }
       .ala-compare-status-item {
         display: flex;
@@ -82,6 +95,21 @@ export const COMPARE_CSS = `
       }
       .ala-compare-status-item:hover {
         color: rgb(var(--color-blue));
+      }
+      .ala-compare-status-item.ala-disabled {
+        opacity: .5;
+        cursor: not-allowed;
+      }
+      .ala-compare-status-item.ala-disabled:hover {
+        color: rgb(var(--color-text));
+      }
+      .ala-compare-status-item.ala-disabled .ala-compare-cb {
+        cursor: not-allowed;
+      }
+      #ala-compare-table .entry .score.ala-missing,
+      #ala-compare-table .entry .status.ala-missing {
+        color: rgb(var(--color-text-lighter));
+        opacity: .7;
       }
       .ala-compare-cb {
         accent-color: rgb(var(--color-blue));

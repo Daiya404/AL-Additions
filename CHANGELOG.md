@@ -11,6 +11,7 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 ### Added
 
 - **Extended List Sort Options:** adds a new toggle under **AniList Enhancements** that shows sort direction indicators (`▲` / `▼`) in the user anime/manga list Sort dropdown and pairs every built-in AniList sort option with its opposite direction, composing cleanly with **Fuzzy Search** and category subroutes (excluding `/compare`).
+- **Compare View:** added a **Lists** filter section (**Both lists**, **Only yours**, and **Only theirs**; only **Both lists** is enabled by default) above **Status** so you can inspect entries present on only one user's list without affecting the default shared-only view. Missing-side cells show muted `Not on list` status and `—` score (always sorted below real entries, including `0`-scored shared rows), status counts update dynamically for the selected **Lists** buckets, **Select all** / **Clear all** stay scoped to **Status**, and one-sided options disable automatically if full-list loading falls back to AniList's native compare query.
 
 ---
 

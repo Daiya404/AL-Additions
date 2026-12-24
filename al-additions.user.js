@@ -8492,10 +8492,23 @@
         margin-left: auto;
         margin-right: 8px;
       }
+      .ala-compare-section-label {
+        font-size: 1.05rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        color: rgb(var(--color-text-lighter));
+        margin-bottom: 8px;
+      }
       .ala-compare-status-list {
         display: flex;
         flex-direction: column;
         gap: 9px;
+      }
+      .ala-compare-presence-list {
+        margin-bottom: 12px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid rgba(var(--color-text-lighter), .15);
       }
       .ala-compare-status-item {
         display: flex;
@@ -8508,6 +8521,21 @@
       }
       .ala-compare-status-item:hover {
         color: rgb(var(--color-blue));
+      }
+      .ala-compare-status-item.ala-disabled {
+        opacity: .5;
+        cursor: not-allowed;
+      }
+      .ala-compare-status-item.ala-disabled:hover {
+        color: rgb(var(--color-text));
+      }
+      .ala-compare-status-item.ala-disabled .ala-compare-cb {
+        cursor: not-allowed;
+      }
+      #ala-compare-table .entry .score.ala-missing,
+      #ala-compare-table .entry .status.ala-missing {
+        color: rgb(var(--color-text-lighter));
+        opacity: .7;
       }
       .ala-compare-cb {
         accent-color: rgb(var(--color-blue));
@@ -8772,11 +8800,28 @@
 		"Paused",
 		"Dropped"
 	];
+	var MISSING_STATUS = "Not on list";
+	var PRESENCE_ITEMS = [
+		{
+			key: "both",
+			label: "Both lists"
+		},
+		{
+			key: "onlyYours",
+			label: "Only yours"
+		},
+		{
+			key: "onlyTheirs",
+			label: "Only theirs"
+		}
+	];
+	var DEFAULT_PRESENCE = ["both"];
 	function createCompareState() {
 		return {
 			activeSortCol: "otherScore",
 			activeSortDir: "desc",
 			activeStatuses: new Set(STATUSES),
+			activePresence: new Set(DEFAULT_PRESENCE),
 			lastProcessedCount: -1,
 			currentRoute: "",
 			isLoadingAll: false,
@@ -8793,16 +8838,24 @@
 		state.activeSortCol = "otherScore";
 		state.activeSortDir = "desc";
 		for (const s of STATUSES) state.activeStatuses.add(s);
+		state.activePresence.clear();
+		for (const p of DEFAULT_PRESENCE) state.activePresence.add(p);
 	}
 	var isComparePage = () => /\/(animelist|mangalist)\/compare/i.test(location.pathname);
 	function normalizeStatus(raw) {
 		const s = (raw || "").trim().toLowerCase();
+		if (s === "not on list" || s === "—") return MISSING_STATUS;
 		if (s.includes("plan")) return "Planning";
 		if (s.includes("complete")) return "Completed";
 		if (s.includes("current") || s.includes("watch") || s.includes("read") || s.includes("repeat")) return "Current";
 		if (s.includes("pause") || s.includes("hold")) return "Paused";
 		if (s.includes("drop")) return "Dropped";
 		return raw ? raw.trim() : "Planning";
+	}
+	function resolvePresence(yourMissing, otherMissing) {
+		if (yourMissing) return "onlyTheirs";
+		if (otherMissing) return "onlyYours";
+		return "both";
 	}
 	var readScore = (el) => {
 		const attr = el?.getAttribute("score");
@@ -8819,13 +8872,20 @@
 		const statuses = el.querySelectorAll(".status");
 		const yourStatusEl = el.querySelector(".status[label=\"Your Status\"]") || statuses[0];
 		const otherStatusEl = Array.from(statuses).find((s) => s !== yourStatusEl) || statuses[1];
+		const yourStatus = normalizeStatus(yourStatusEl?.textContent || "");
+		const otherStatus = normalizeStatus(otherStatusEl?.textContent || "");
+		const yourMissing = yourStatus === MISSING_STATUS;
+		const otherMissing = otherStatus === MISSING_STATUS;
 		const data = {
 			el,
 			title,
 			yourScore: readScore(yourScoreEl),
 			otherScore: readScore(otherScoreEl),
-			yourStatus: normalizeStatus(yourStatusEl?.textContent || ""),
-			otherStatus: normalizeStatus(otherStatusEl?.textContent || "")
+			yourStatus,
+			otherStatus,
+			yourMissing,
+			otherMissing,
+			presence: resolvePresence(yourMissing, otherMissing)
 		};
 		el._alaCompareData = data;
 		return data;
@@ -8838,6 +8898,8 @@
 			});
 			return dir === "asc" ? cmp : -cmp;
 		}
+		const aMissing = col === "yourScore" ? a.yourMissing : a.otherMissing;
+		if (aMissing !== (col === "yourScore" ? b.yourMissing : b.otherMissing)) return aMissing ? 1 : -1;
 		const aVal = col === "yourScore" ? a.yourScore : a.otherScore;
 		const bVal = col === "yourScore" ? b.yourScore : b.otherScore;
 		if (aVal !== bVal) return dir === "asc" ? aVal - bVal : bVal - aVal;
@@ -8930,11 +8992,24 @@
 			renderHeaderContent(el, baseText, col === activeCol, activeDir);
 		}
 	}
+	function rowMatchesFilter(d, state) {
+		if (!state.activePresence.has(d.presence)) return false;
+		if (d.presence === "onlyYours") return state.activeStatuses.has(d.yourStatus);
+		if (d.presence === "onlyTheirs") return state.activeStatuses.has(d.otherStatus);
+		return state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+	}
+	function formatMobileBadge(state) {
+		const statusPart = `${state.activeStatuses.size}/${STATUSES.length}`;
+		const hasBoth = state.activePresence.has("both");
+		const extraCount = (state.activePresence.has("onlyYours") ? 1 : 0) + (state.activePresence.has("onlyTheirs") ? 1 : 0);
+		if (hasBoth && extraCount === 0) return statusPart;
+		if (hasBoth) return `${statusPart} +${extraCount}`;
+		return `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+	}
 	function applyFilter(state, listContainer, entries) {
 		let visibleCount = 0;
 		for (const el of entries) {
-			const d = getEntryData(el);
-			const show = state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+			const show = rowMatchesFilter(getEntryData(el), state);
 			el.classList.toggle("ala-hidden", !show);
 			el.style.display = "";
 			if (show) visibleCount++;
@@ -8944,9 +9019,9 @@
 			if (!emptyEl) {
 				emptyEl = document.createElement("div");
 				emptyEl.className = "ala-compare-empty";
-				emptyEl.textContent = "No entries match the selected status filters.";
 				listContainer.appendChild(emptyEl);
 			}
+			emptyEl.textContent = state.activePresence.size === 0 ? "Select at least one list option to show entries." : "No entries match the selected status filters.";
 			emptyEl.style.display = "";
 		} else if (emptyEl) emptyEl.style.display = "none";
 	}
@@ -8965,6 +9040,11 @@
 		}
 	}
 	function updateStatusCounts(state, sidebar, entries) {
+		const presenceCounts = {
+			both: 0,
+			onlyYours: 0,
+			onlyTheirs: 0
+		};
 		const counts = {
 			Completed: 0,
 			Planning: 0,
@@ -8974,15 +9054,34 @@
 		};
 		for (const el of entries) {
 			const d = getEntryData(el);
-			const counted = new Set([d.yourStatus, d.otherStatus]);
+			presenceCounts[d.presence]++;
+			if (!state.activePresence.has(d.presence)) continue;
+			const counted = new Set();
+			if (!d.yourMissing) counted.add(d.yourStatus);
+			if (!d.otherMissing) counted.add(d.otherStatus);
 			for (const s of counted) if (s in counts) counts[s]++;
 		}
+		sidebar.querySelectorAll(".ala-compare-presence-count").forEach((span) => {
+			const key = span.dataset.presence;
+			if (key && key in presenceCounts) span.textContent = String(presenceCounts[key]);
+		});
 		sidebar.querySelectorAll(".ala-compare-count").forEach((span) => {
 			const status = span.dataset.status;
 			if (status && status in counts) span.textContent = String(counts[status]);
 		});
 		const badge = sidebar.querySelector(".ala-compare-active-badge");
-		if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
+		if (badge) badge.textContent = formatMobileBadge(state);
+	}
+	function setPresenceFallbackMode(sidebar, fallbackOnly) {
+		sidebar.querySelectorAll(".ala-compare-presence-cb").forEach((cb) => {
+			const key = cb.dataset.presence;
+			if (!key || key === "both") return;
+			cb.disabled = fallbackOnly;
+			const label = cb.closest(".ala-compare-status-item");
+			label?.classList.toggle("ala-disabled", fallbackOnly);
+			if (fallbackOnly) label?.setAttribute("title", "Requires full list load");
+			else label?.removeAttribute("title");
+		});
 	}
 	function setNativeEmptySuppressed(suppressed) {
 		document.documentElement?.classList.toggle("ala-compare-suppress-native-empty", suppressed);
@@ -9036,11 +9135,15 @@
 		return document.getElementById("ala-compare-table") || fallback || document.querySelector(".ala-compare-main .compare") || null;
 	}
 	function triggerFilterUpdate(state, sidebar, fallback) {
-		const badge = sidebar.querySelector(".ala-compare-active-badge");
-		if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
 		const target = getActiveCompareContainer(fallback);
-		if (!target) return;
-		applyFilter(state, target, Array.from(target.querySelectorAll(".entry:not(.header)")));
+		if (!target) {
+			const badge = sidebar.querySelector(".ala-compare-active-badge");
+			if (badge) badge.textContent = formatMobileBadge(state);
+			return;
+		}
+		const currentEntries = Array.from(target.querySelectorAll(".entry:not(.header)"));
+		updateStatusCounts(state, sidebar, currentEntries);
+		applyFilter(state, target, currentEntries);
 	}
 	function triggerSort(state, col, fallback) {
 		if (state.activeSortCol === col) state.activeSortDir = state.activeSortDir === "asc" ? "desc" : "asc";
@@ -9123,15 +9226,25 @@
 		sidebar.innerHTML = `
     <details class="ala-compare-card" ${window.innerWidth <= 850 ? "" : "open"}>
       <summary class="ala-compare-card-title">
-        <span>Status Filter</span>
-        <span class="ala-compare-active-badge">${state.activeStatuses.size}/${STATUSES.length}</span>
+        <span>Filter</span>
+        <span class="ala-compare-active-badge">${formatMobileBadge(state)}</span>
         <span class="ala-compare-arrow-icon">▼</span>
       </summary>
       <div class="ala-compare-content">
+        <div class="ala-compare-section-label">Lists</div>
+        <div class="ala-compare-status-list ala-compare-presence-list">
+          ${PRESENCE_ITEMS.map(({ key, label }) => `
+            <label class="ala-compare-status-item">
+              <input type="checkbox" class="ala-compare-cb ala-compare-presence-cb" data-presence="${key}" ${state.activePresence.has(key) ? "checked" : ""}>
+              <span class="ala-compare-cb-label">${label}</span>
+              <span class="ala-compare-count ala-compare-presence-count" data-presence="${key}">0</span>
+            </label>`).join("")}
+        </div>
+        <div class="ala-compare-section-label">Status</div>
         <div class="ala-compare-status-list">
           ${STATUSES.map((s) => `
             <label class="ala-compare-status-item">
-              <input type="checkbox" class="ala-compare-cb" data-status="${s}" ${state.activeStatuses.has(s) ? "checked" : ""}>
+              <input type="checkbox" class="ala-compare-cb ala-compare-status-cb" data-status="${s}" ${state.activeStatuses.has(s) ? "checked" : ""}>
               <span class="ala-compare-cb-label">${s}</span>
               <span class="ala-compare-count" data-status="${s}">0</span>
             </label>`).join("")}
@@ -9161,7 +9274,15 @@
 			}
 		};
 		rc.listen(window, "resize", syncDetailsOpen);
-		sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => {
+		sidebar.querySelectorAll(".ala-compare-presence-cb").forEach((cb) => {
+			cb.addEventListener("change", () => {
+				const key = cb.dataset.presence;
+				if (cb.checked) state.activePresence.add(key);
+				else state.activePresence.delete(key);
+				triggerFilterUpdate(state, sidebar, compareRoot);
+			});
+		});
+		sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => {
 			cb.addEventListener("change", () => {
 				const st = cb.dataset.status;
 				if (cb.checked) state.activeStatuses.add(st);
@@ -9171,12 +9292,12 @@
 		});
 		sidebar.querySelector("#ala-compare-all")?.addEventListener("click", () => {
 			for (const s of STATUSES) state.activeStatuses.add(s);
-			sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => cb.checked = true);
+			sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => cb.checked = true);
 			triggerFilterUpdate(state, sidebar, compareRoot);
 		});
 		sidebar.querySelector("#ala-compare-none")?.addEventListener("click", () => {
 			state.activeStatuses.clear();
-			sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => cb.checked = false);
+			sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => cb.checked = false);
 			triggerFilterUpdate(state, sidebar, compareRoot);
 		});
 	}
@@ -9333,15 +9454,22 @@
 		return /^https?:\/\//i.test(trimmed) ? trimmed : "";
 	}
 	function resolveCompareCoverUrl(otherEntry, myEntry) {
-		return safeCoverUrl$2(otherEntry.media?.coverImage?.medium) || safeCoverUrl$2(otherEntry.media?.coverImage?.large) || safeCoverUrl$2(otherEntry.media?.coverImage?.extraLarge) || safeCoverUrl$2(myEntry.media?.coverImage?.medium) || safeCoverUrl$2(myEntry.media?.coverImage?.large) || safeCoverUrl$2(myEntry.media?.coverImage?.extraLarge);
+		return safeCoverUrl$2(otherEntry?.media?.coverImage?.medium) || safeCoverUrl$2(otherEntry?.media?.coverImage?.large) || safeCoverUrl$2(otherEntry?.media?.coverImage?.extraLarge) || safeCoverUrl$2(myEntry?.media?.coverImage?.medium) || safeCoverUrl$2(myEntry?.media?.coverImage?.large) || safeCoverUrl$2(myEntry?.media?.coverImage?.extraLarge);
 	}
 	function buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers = true) {
-		const mediaId = otherEntry.mediaId;
-		const title = otherEntry.media?.title?.userPreferred || otherEntry.media?.title?.romaji || otherEntry.media?.title?.english || myEntry.media?.title?.userPreferred || "Unknown";
-		const yourScore = myEntry.score || 0;
-		const otherScore = otherEntry.score || 0;
-		const yourStatus = normalizeStatus(myEntry.status);
-		const otherStatus = normalizeStatus(otherEntry.status);
+		const mediaId = (otherEntry ?? myEntry).mediaId;
+		const title = otherEntry?.media?.title?.userPreferred || otherEntry?.media?.title?.romaji || otherEntry?.media?.title?.english || myEntry?.media?.title?.userPreferred || myEntry?.media?.title?.romaji || myEntry?.media?.title?.english || "Unknown";
+		const yourMissing = !myEntry;
+		const otherMissing = !otherEntry;
+		const yourScore = yourMissing ? 0 : myEntry.score || 0;
+		const otherScore = otherMissing ? 0 : otherEntry.score || 0;
+		const yourStatus = yourMissing ? MISSING_STATUS : normalizeStatus(myEntry.status);
+		const otherStatus = otherMissing ? MISSING_STATUS : normalizeStatus(otherEntry.status);
+		const presence = resolvePresence(yourMissing, otherMissing);
+		const yourScoreText = yourMissing ? "—" : String(yourScore > 0 ? yourScore : 0);
+		const otherScoreText = otherMissing ? "—" : String(otherScore > 0 ? otherScore : 0);
+		const yourMissingCls = yourMissing ? " ala-missing" : "";
+		const otherMissingCls = otherMissing ? " ala-missing" : "";
 		const row = document.createElement("div");
 		row.className = "entry";
 		if (scopeAttr) row.setAttribute(scopeAttr, "");
@@ -9350,10 +9478,10 @@
     <div class="title"${attrStr}>
       <a href="/${type.toLowerCase()}/${mediaId}/" class=""${attrStr}></a>
     </div>
-    <div class="score" label="Score" score="${yourScore}"${attrStr}><span>${yourScore > 0 ? yourScore : "0"}</span></div>
-    <div class="score" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScore > 0 ? otherScore : "0"}</span></div>
-    <div class="status" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
-    <div class="status" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
+    <div class="score${yourMissingCls}" label="Score" score="${yourScore}"${attrStr}><span>${yourScoreText}</span></div>
+    <div class="score${otherMissingCls}" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScoreText}</span></div>
+    <div class="status${yourMissingCls}" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
+    <div class="status${otherMissingCls}" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
   `;
 		const titleCell = row.querySelector(".title");
 		const link = titleCell?.querySelector("a") ?? null;
@@ -9381,7 +9509,10 @@
 			yourScore,
 			otherScore,
 			yourStatus,
-			otherStatus
+			otherStatus,
+			yourMissing,
+			otherMissing,
+			presence
 		};
 		return row;
 	}
@@ -9478,7 +9609,10 @@
 			const otherTarget = otherId || otherName;
 			if (!viewerTarget || !otherTarget) {
 				ctx.log.debug("Missing viewer or other user for getMediaList, keeping fallback");
-				if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted) state.loadFailed = true;
+				if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted) {
+					state.loadFailed = true;
+					setPresenceFallbackMode(sidebar, true);
+				}
 				return;
 			}
 			const [myListRes, otherListRes] = await Promise.all([rc.api.getMediaList(viewerTarget, type, {
@@ -9496,30 +9630,37 @@
 			const safeOtherName = esc(otherListRes.user?.name || otherName || "User");
 			const scopeAttr = Array.from(compareRoot.attributes).map((a) => a.name).find((n) => /^data-v-[a-f0-9]+$/i.test(n));
 			const seenMediaIds = new Set();
-			const matchedNodes = [];
+			const unionNodes = [];
 			for (const otherEntry of otherListRes.allEntries) {
 				const mediaId = otherEntry.mediaId;
 				if (seenMediaIds.has(mediaId)) continue;
-				const myEntry = myMap.get(mediaId);
-				if (!myEntry) continue;
 				seenMediaIds.add(mediaId);
-				matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+				const myEntry = myMap.get(mediaId) ?? null;
+				unionNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
 			}
-			ctx.log.debug("Matched entries via MediaListCollection:", matchedNodes.length);
-			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes);
+			for (const myEntry of myListRes.allEntries) {
+				const mediaId = myEntry.mediaId;
+				if (seenMediaIds.has(mediaId)) continue;
+				seenMediaIds.add(mediaId);
+				unionNodes.push(buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers));
+			}
+			ctx.log.debug("Loaded union entries via MediaListCollection:", unionNodes.length);
+			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, unionNodes);
 			if (!customTable) return;
 			setMainLoadingState(compareRoot, false);
 			setNativeEmptySuppressed(false);
 			compareRoot.style.display = "none";
 			disableNativeScrollers(compareRoot);
-			state.lastProcessedCount = matchedNodes.length;
+			state.lastProcessedCount = unionNodes.length;
 			state.isCompareLoaded = true;
-			updateStatusCounts(state, sidebar, matchedNodes);
-			applyFilter(state, customTable, matchedNodes);
+			setPresenceFallbackMode(sidebar, false);
+			updateStatusCounts(state, sidebar, unionNodes);
+			applyFilter(state, customTable, unionNodes);
 		} catch (err) {
 			if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
 				state.loadFailed = true;
 				setNativeEmptySuppressed(false);
+				setPresenceFallbackMode(sidebar, true);
 				ctx.log.error("CompareView getMediaList error:", err);
 			}
 		} finally {

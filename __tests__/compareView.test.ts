@@ -6,8 +6,22 @@ import {
   compareEntries,
   type EntryData
 } from '../src/modules/compareView';
-import { createCompareState } from '../src/modules/compareView/data';
-import { applySort, cleanupCompareView, setupCompareView } from '../src/modules/compareView/dom';
+import {
+  MISSING_STATUS,
+  createCompareState,
+  resetCompareFilters,
+  resolvePresence
+} from '../src/modules/compareView/data';
+import {
+  applyFilter,
+  applySort,
+  cleanupCompareView,
+  formatMobileBadge,
+  rowMatchesFilter,
+  setPresenceFallbackMode,
+  setupCompareView,
+  updateStatusCounts
+} from '../src/modules/compareView/dom';
 import { loadAllEntriesViaMediaList } from '../src/modules/compareView/loader';
 import { AniList } from '../src/api/anilist';
 
@@ -129,7 +143,10 @@ describe('compareView: compareEntries', () => {
     yourScore: 9,
     otherScore: 8,
     yourStatus: 'Completed',
-    otherStatus: 'Completed'
+    otherStatus: 'Completed',
+    yourMissing: false,
+    otherMissing: false,
+    presence: 'both'
   };
 
   const entryB: EntryData = {
@@ -138,7 +155,10 @@ describe('compareView: compareEntries', () => {
     yourScore: 7,
     otherScore: 8,
     yourStatus: 'Current',
-    otherStatus: 'Completed'
+    otherStatus: 'Completed',
+    yourMissing: false,
+    otherMissing: false,
+    presence: 'both'
   };
 
   const entryC: EntryData = {
@@ -147,7 +167,10 @@ describe('compareView: compareEntries', () => {
     yourScore: 0,
     otherScore: 0,
     yourStatus: 'Planning',
-    otherStatus: 'Planning'
+    otherStatus: 'Planning',
+    yourMissing: false,
+    otherMissing: false,
+    presence: 'both'
   };
 
   it('sorts by title alphabetically ascending and descending', () => {
@@ -981,75 +1004,77 @@ describe('compareView: BUG-41 & BUG-42 route scoping and cleanup', () => {
   });
 });
 
+function createMockCompareEnv(getMediaListImpl: (target: number | string) => Promise<any>) {
+  const ac = new AbortController();
+  const cleanups: Array<() => void> = [];
+  const ctx = {
+    session: AniList.session,
+    hooks: {
+      getCacheBridge: () => null,
+      setPrefetchPaused: () => () => {}
+    },
+    log: {
+      label: 'Compare View',
+      title: 'Compare View Debug',
+      canDebug: true,
+      enabled: () => false,
+      debug: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      channel: vi.fn()
+    }
+  } as any;
+  const rc = {
+    url: new URL(location.href),
+    pathname: location.pathname,
+    match: null,
+    signal: ac.signal,
+    onCleanup: (fn: () => void) => cleanups.push(fn),
+    listen: () => () => {},
+    timeout: () => () => {},
+    api: {
+      viewer: vi.fn().mockResolvedValue(null),
+      getMediaList: vi.fn(getMediaListImpl)
+    }
+  } as any;
+
+  const container = document.createElement('div');
+  container.className = 'content container';
+  const compareRoot = document.createElement('div');
+  compareRoot.className = 'compare';
+  const header = document.createElement('div');
+  header.className = 'entry header';
+  header.innerHTML = `
+    <div class="title">Title</div>
+    <div class="score">Your Score</div>
+    <div class="score">Other Score</div>
+    <div class="status">Your Status</div>
+    <div class="status">Other Status</div>
+  `;
+  compareRoot.appendChild(header);
+  container.appendChild(compareRoot);
+  document.body.appendChild(container);
+
+  const state = createCompareState();
+  let sidebarRef!: HTMLElement;
+  setupCompareView(rc, state, compareRoot, header, [], (_root, sidebar) => {
+    sidebarRef = sidebar;
+  });
+
+  const cleanup = () => {
+    ac.abort();
+    for (const fn of [...cleanups].reverse()) fn();
+    cleanupCompareView(state);
+    delete (window as any).__NUXT__;
+    history.replaceState({}, '', '/');
+    document.body.innerHTML = '';
+  };
+
+  return { ctx, rc, state, compareRoot, sidebar: sidebarRef, cleanup };
+}
+
 describe('compareView: cover thumbnails & toggle', () => {
-  function createMockEnv(getMediaListImpl: (target: number | string) => Promise<any>) {
-    const ac = new AbortController();
-    const cleanups: Array<() => void> = [];
-    const ctx = {
-      session: AniList.session,
-      hooks: {
-        getCacheBridge: () => null,
-        setPrefetchPaused: () => () => {}
-      },
-      log: {
-        label: 'Compare View',
-        title: 'Compare View Debug',
-        canDebug: true,
-        enabled: () => false,
-        debug: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-        channel: vi.fn()
-      }
-    } as any;
-    const rc = {
-      url: new URL(location.href),
-      pathname: location.pathname,
-      match: null,
-      signal: ac.signal,
-      onCleanup: (fn: () => void) => cleanups.push(fn),
-      listen: () => () => {},
-      timeout: () => () => {},
-      api: {
-        viewer: vi.fn().mockResolvedValue(null),
-        getMediaList: vi.fn(getMediaListImpl)
-      }
-    } as any;
-
-    const container = document.createElement('div');
-    container.className = 'content container';
-    const compareRoot = document.createElement('div');
-    compareRoot.className = 'compare';
-    const header = document.createElement('div');
-    header.className = 'entry header';
-    header.innerHTML = `
-      <div class="title">Title</div>
-      <div class="score">Your Score</div>
-      <div class="score">Other Score</div>
-      <div class="status">Your Status</div>
-      <div class="status">Other Status</div>
-    `;
-    compareRoot.appendChild(header);
-    container.appendChild(compareRoot);
-    document.body.appendChild(container);
-
-    const state = createCompareState();
-    let sidebarRef!: HTMLElement;
-    setupCompareView(rc, state, compareRoot, header, [], (_root, sidebar) => {
-      sidebarRef = sidebar;
-    });
-
-    const cleanup = () => {
-      ac.abort();
-      for (const fn of [...cleanups].reverse()) fn();
-      cleanupCompareView(state);
-      delete (window as any).__NUXT__;
-      history.replaceState({}, '', '/');
-      document.body.innerHTML = '';
-    };
-
-    return { ctx, rc, state, compareRoot, sidebar: sidebarRef, cleanup };
-  }
+  const createMockEnv = createMockCompareEnv;
 
   it('renders lazy-loaded cover thumbnails on the left of titles while preserving mediaId/entryData/sorting and removing broken images', async () => {
     (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
@@ -1240,6 +1265,297 @@ describe('compareView: cover thumbnails & toggle', () => {
       expect(env.state.loadFailed).toBe(true);
       expect(document.documentElement.classList.contains('ala-compare-suppress-native-empty')).toBe(false);
       expect(document.getElementById('ala-compare-loading-box')).toBeNull();
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe('compareView: Lists presence filter', () => {
+  it('defaults activePresence to ["both"] and activeStatuses to all 5 statuses', () => {
+    const state = createCompareState();
+    expect([...state.activePresence]).toEqual(['both']);
+    expect(state.activeStatuses.size).toBe(5);
+
+    state.activePresence.add('onlyYours');
+    state.activePresence.add('onlyTheirs');
+    state.activePresence.delete('both');
+    state.activeStatuses.delete('Completed');
+
+    resetCompareFilters(state);
+    expect([...state.activePresence]).toEqual(['both']);
+    expect(state.activeStatuses.size).toBe(5);
+  });
+
+  it('normalizes explicit missing sentinels while preserving empty fallback to Planning', () => {
+    expect(normalizeStatus('Not on list')).toBe(MISSING_STATUS);
+    expect(normalizeStatus('not on list')).toBe(MISSING_STATUS);
+    expect(normalizeStatus('—')).toBe(MISSING_STATUS);
+    expect(normalizeStatus('')).toBe('Planning');
+    expect(resolvePresence(false, false)).toBe('both');
+    expect(resolvePresence(false, true)).toBe('onlyYours');
+    expect(resolvePresence(true, false)).toBe('onlyTheirs');
+  });
+
+  it('extracts yourMissing, otherMissing, and presence from DOM rows', () => {
+    const row = document.createElement('div');
+    row.innerHTML = `
+      <div class="title"><a href="/anime/55">Solo Title</a></div>
+      <div class="score ala-missing" label="Score" score="0"><span>—</span></div>
+      <div class="score" label="Other's Score" score="9"><span>9</span></div>
+      <div class="status ala-missing" label="Your Status"><span>Not on list</span></div>
+      <div class="status" label="Other's Status"><span>Completed</span></div>
+    `;
+    const data = getEntryData(row);
+    expect(data.yourMissing).toBe(true);
+    expect(data.otherMissing).toBe(false);
+    expect(data.yourStatus).toBe(MISSING_STATUS);
+    expect(data.otherStatus).toBe('Completed');
+    expect(data.yourScore).toBe(0);
+    expect(data.otherScore).toBe(9);
+    expect(data.presence).toBe('onlyTheirs');
+  });
+
+  it('sinks missing-side rows below real entries on both asc and desc score sorts', () => {
+    const zeroShared: EntryData = {
+      el: document.createElement('div'),
+      title: 'Zeta Shared',
+      yourScore: 0,
+      otherScore: 0,
+      yourStatus: 'Planning',
+      otherStatus: 'Planning',
+      yourMissing: false,
+      otherMissing: false,
+      presence: 'both'
+    };
+    const scoredShared: EntryData = {
+      el: document.createElement('div'),
+      title: 'Beta Shared',
+      yourScore: 8,
+      otherScore: 7,
+      yourStatus: 'Completed',
+      otherStatus: 'Completed',
+      yourMissing: false,
+      otherMissing: false,
+      presence: 'both'
+    };
+    const missingYoursA: EntryData = {
+      el: document.createElement('div'),
+      title: 'Alpha Missing',
+      yourScore: 0,
+      otherScore: 9,
+      yourStatus: MISSING_STATUS,
+      otherStatus: 'Completed',
+      yourMissing: true,
+      otherMissing: false,
+      presence: 'onlyTheirs'
+    };
+    const missingYoursB: EntryData = {
+      el: document.createElement('div'),
+      title: 'Gamma Missing',
+      yourScore: 0,
+      otherScore: 6,
+      yourStatus: MISSING_STATUS,
+      otherStatus: 'Current',
+      yourMissing: true,
+      otherMissing: false,
+      presence: 'onlyTheirs'
+    };
+
+    const items = [missingYoursB, zeroShared, missingYoursA, scoredShared];
+
+    const ascTitles = [...items].sort((a, b) => compareEntries(a, b, 'yourScore', 'asc')).map((x) => x.title);
+    expect(ascTitles).toEqual(['Zeta Shared', 'Beta Shared', 'Alpha Missing', 'Gamma Missing']);
+
+    const descTitles = [...items].sort((a, b) => compareEntries(a, b, 'yourScore', 'desc')).map((x) => x.title);
+    expect(descTitles).toEqual(['Beta Shared', 'Zeta Shared', 'Alpha Missing', 'Gamma Missing']);
+  });
+
+  it('formats mobile badge for shared-only, additive extras, and shared-off states', () => {
+    const state = createCompareState();
+    expect(formatMobileBadge(state)).toBe('5/5');
+
+    state.activePresence.add('onlyTheirs');
+    expect(formatMobileBadge(state)).toBe('5/5 +1');
+
+    state.activePresence.add('onlyYours');
+    expect(formatMobileBadge(state)).toBe('5/5 +2');
+
+    state.activePresence.delete('both');
+    expect(formatMobileBadge(state)).toBe('5/5 · 2/3');
+
+    state.activePresence.delete('onlyYours');
+    state.activeStatuses.delete('Dropped');
+    expect(formatMobileBadge(state)).toBe('4/5 · 1/3');
+
+    state.activePresence.clear();
+    expect(formatMobileBadge(state)).toBe('4/5 · 0/3');
+  });
+
+  it('loads deduplicated union of both lists, hides one-sided rows by default, and filters/counts cleanly', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    const myEntries = [
+      {
+        mediaId: 1,
+        score: 9,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Shared Show' } }
+      },
+      {
+        mediaId: 1,
+        score: 9,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Shared Show' } }
+      },
+      {
+        mediaId: 2,
+        score: 8,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'My Completed Only' } }
+      },
+      {
+        mediaId: 3,
+        score: 0,
+        status: 'PLANNING',
+        media: { title: { userPreferred: 'My Planning Only' } }
+      }
+    ];
+    const otherEntries = [
+      {
+        mediaId: 1,
+        score: 7,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Shared Show' } }
+      },
+      {
+        mediaId: 4,
+        score: 10,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Their Completed Only' } }
+      },
+      {
+        mediaId: 4,
+        score: 10,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Their Completed Only' } }
+      }
+    ];
+
+    const env = createMockCompareEnv(async (target: any) => {
+      if (target === 100 || target === 'MeUser') {
+        return { user: { id: 100, name: 'MeUser' }, allEntries: myEntries };
+      }
+      return { user: { id: 200, name: 'OtherUser' }, allEntries: otherEntries };
+    });
+
+    try {
+      await loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, false);
+
+      const table = document.getElementById('ala-compare-table')!;
+      const rows = Array.from(table.querySelectorAll<HTMLElement>('.entry:not(.header)'));
+      expect(rows).toHaveLength(4);
+
+      const byTitle = new Map(rows.map((r) => [getEntryData(r).title, r]));
+      const visibleDefault = rows.filter((r) => !r.classList.contains('ala-hidden')).map((r) => getEntryData(r).title);
+      expect(visibleDefault).toEqual(['Shared Show']);
+
+      const theirOnlyRow = byTitle.get('Their Completed Only')!;
+      expect(theirOnlyRow.querySelector('.score.ala-missing')?.textContent).toBe('—');
+      expect(theirOnlyRow.querySelector('.score.ala-missing')?.getAttribute('score')).toBe('0');
+      expect(theirOnlyRow.querySelector('.status.ala-missing')?.textContent).toBe(MISSING_STATUS);
+
+      const myOnlyRow = byTitle.get('My Completed Only')!;
+      expect(myOnlyRow.querySelectorAll('.score')[1].classList.contains('ala-missing')).toBe(true);
+      expect(myOnlyRow.querySelectorAll('.status')[1].textContent).toBe(MISSING_STATUS);
+
+      // Presence counts cover the full union; default status counts reflect checked `Both lists`.
+      expect(env.sidebar.querySelector('.ala-compare-presence-count[data-presence="both"]')?.textContent).toBe('1');
+      expect(env.sidebar.querySelector('.ala-compare-presence-count[data-presence="onlyYours"]')?.textContent).toBe('2');
+      expect(env.sidebar.querySelector('.ala-compare-presence-count[data-presence="onlyTheirs"]')?.textContent).toBe('1');
+      expect(env.sidebar.querySelector('.ala-compare-count[data-status="Completed"]')?.textContent).toBe('1');
+      expect(env.sidebar.querySelector('.ala-compare-count[data-status="Planning"]')?.textContent).toBe('0');
+
+      // Switch to `Only yours` only: non-empty with all statuses checked, status counts update dynamically.
+      const bothCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-presence-cb[data-presence="both"]')!;
+      const yoursCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-presence-cb[data-presence="onlyYours"]')!;
+      bothCb.checked = false;
+      bothCb.dispatchEvent(new Event('change'));
+      yoursCb.checked = true;
+      yoursCb.dispatchEvent(new Event('change'));
+
+      const visibleYours = rows.filter((r) => !r.classList.contains('ala-hidden')).map((r) => getEntryData(r).title).sort();
+      expect(visibleYours).toEqual(['My Completed Only', 'My Planning Only']);
+      expect(env.sidebar.querySelector('.ala-compare-count[data-status="Completed"]')?.textContent).toBe('1');
+      expect(env.sidebar.querySelector('.ala-compare-count[data-status="Planning"]')?.textContent).toBe('1');
+      expect(env.sidebar.querySelector('.ala-compare-active-badge')?.textContent).toBe('5/5 · 1/3');
+
+      // Uncheck Completed: hides `(Completed, Not on list)` and keeps `(Planning, Not on list)`.
+      const completedCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-status-cb[data-status="Completed"]')!;
+      completedCb.checked = false;
+      completedCb.dispatchEvent(new Event('change'));
+
+      const visibleYoursNoComp = rows.filter((r) => !r.classList.contains('ala-hidden')).map((r) => getEntryData(r).title);
+      expect(visibleYoursNoComp).toEqual(['My Planning Only']);
+
+      // Clear all & Select all touch only the 5 Status checkboxes, leaving `Lists` untouched.
+      env.sidebar.querySelector<HTMLButtonElement>('#ala-compare-none')!.click();
+      expect(env.state.activeStatuses.size).toBe(0);
+      expect([...env.state.activePresence]).toEqual(['onlyYours']);
+      expect(rows.every((r) => r.classList.contains('ala-hidden'))).toBe(true);
+
+      env.sidebar.querySelector<HTMLButtonElement>('#ala-compare-all')!.click();
+      expect(env.state.activeStatuses.size).toBe(5);
+      expect([...env.state.activePresence]).toEqual(['onlyYours']);
+
+      // Verify rowMatchesFilter directly for `onlyTheirs` + unchecked `Completed`.
+      env.state.activePresence.clear();
+      env.state.activePresence.add('onlyTheirs');
+      env.state.activeStatuses.delete('Completed');
+      expect(rowMatchesFilter(getEntryData(theirOnlyRow), env.state)).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('disables one-sided Lists checkboxes when load fails (native fallback)', async () => {
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    const env = createMockCompareEnv(() => Promise.reject(new Error('API down')));
+    try {
+      await loadAllEntriesViaMediaList(env.ctx, env.rc, env.state, env.compareRoot, env.sidebar, false);
+
+      expect(env.state.loadFailed).toBe(true);
+      const bothCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-presence-cb[data-presence="both"]')!;
+      const yoursCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-presence-cb[data-presence="onlyYours"]')!;
+      const theirsCb = env.sidebar.querySelector<HTMLInputElement>('.ala-compare-presence-cb[data-presence="onlyTheirs"]')!;
+      expect(bothCb.disabled).toBe(false);
+      expect(yoursCb.disabled).toBe(true);
+      expect(theirsCb.disabled).toBe(true);
+
+      // Re-enabling explicitly clears disabled state.
+      setPresenceFallbackMode(env.sidebar, false);
+      expect(yoursCb.disabled).toBe(false);
+      expect(theirsCb.disabled).toBe(false);
+
+      // Smoke-test empty presence prompt message.
+      const table = document.createElement('div');
+      const r = document.createElement('div');
+      r.className = 'entry';
+      r.innerHTML = `
+        <div class="title"><a href="/anime/1">X</a></div>
+        <div class="score" label="Score" score="5"><span>5</span></div>
+        <div class="score" score="6"><span>6</span></div>
+        <div class="status" label="Your Status"><span>Completed</span></div>
+        <div class="status"><span>Completed</span></div>
+      `;
+      table.appendChild(r);
+      env.state.activePresence.clear();
+      updateStatusCounts(env.state, env.sidebar, [r]);
+      applyFilter(env.state, table, [r]);
+      expect(table.querySelector('.ala-compare-empty')?.textContent).toContain('Select at least one list option');
     } finally {
       env.cleanup();
     }
