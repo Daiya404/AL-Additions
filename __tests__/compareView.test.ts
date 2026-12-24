@@ -9,6 +9,7 @@ import {
 import {
   MISSING_STATUS,
   createCompareState,
+  normalizeSearchPlain,
   resetCompareFilters,
   resolvePresence
 } from '../src/modules/compareView/data';
@@ -17,6 +18,7 @@ import {
   applySort,
   cleanupCompareView,
   formatMobileBadge,
+  refreshActiveCompareFilter,
   rowMatchesFilter,
   setPresenceFallbackMode,
   setupCompareView,
@@ -1558,6 +1560,216 @@ describe('compareView: Lists presence filter', () => {
       expect(table.querySelector('.ala-compare-empty')?.textContent).toContain('Select at least one list option');
     } finally {
       env.cleanup();
+    }
+  });
+});
+
+describe('compareView: title search & fuzzySearch service integration', () => {
+  function setupSearchHarness(entries: any[]) {
+    vi.useFakeTimers();
+    const ac = new AbortController();
+    const cleanups: Array<() => void> = [];
+    const ctx = {
+      session: AniList.session,
+      hooks: {
+        getCacheBridge: () => null,
+        setPrefetchPaused: () => () => {}
+      },
+      log: {
+        label: 'Compare View',
+        title: 'Compare View Debug',
+        canDebug: true,
+        enabled: () => false,
+        debug: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+        channel: vi.fn()
+      }
+    } as any;
+    const rc = {
+      url: new URL('https://anilist.co/user/OtherUser/animelist/compare'),
+      pathname: '/user/OtherUser/animelist/compare',
+      match: null,
+      signal: ac.signal,
+      onCleanup: (fn: () => void) => cleanups.push(fn),
+      listen: (target: EventTarget, type: string, fn: EventListener, opts?: boolean | AddEventListenerOptions) => {
+        target.addEventListener(type, fn, opts);
+        const off = () => target.removeEventListener(type, fn, opts);
+        cleanups.push(off);
+        return off;
+      },
+      timeout: (fn: () => void, ms = 0) => {
+        const id = setTimeout(fn, ms);
+        const cancel = () => clearTimeout(id);
+        cleanups.push(cancel);
+        return cancel;
+      },
+      api: {
+        viewer: vi.fn().mockResolvedValue(null),
+        getMediaList: vi.fn().mockResolvedValue({
+          user: { id: 200, name: 'OtherUser' },
+          allEntries: entries
+        })
+      }
+    } as any;
+
+    (window as any).__NUXT__ = { state: { auth: { user: { id: 100, name: 'MeUser' } } } };
+    history.replaceState({}, '', '/user/OtherUser/animelist/compare');
+
+    const container = document.createElement('div');
+    container.className = 'content container';
+    const compareRoot = document.createElement('div');
+    compareRoot.className = 'compare';
+    const header = document.createElement('div');
+    header.className = 'entry header';
+    header.innerHTML = `
+      <div class="title">Title</div>
+      <div class="score">Your Score</div>
+      <div class="score">Other Score</div>
+      <div class="status">Your Status</div>
+      <div class="status">Other Status</div>
+    `;
+    compareRoot.appendChild(header);
+    container.appendChild(compareRoot);
+    document.body.appendChild(container);
+
+    const state = createCompareState();
+    let sidebarRef!: HTMLElement;
+    setupCompareView(rc, state, compareRoot, header, [], (_root, sidebar) => {
+      sidebarRef = sidebar;
+    });
+
+    const cleanup = () => {
+      ac.abort();
+      for (const fn of [...cleanups].reverse()) fn();
+      cleanupCompareView(state);
+      delete (window as any).__NUXT__;
+      history.replaceState({}, '', '/');
+      document.body.innerHTML = '';
+      vi.useRealTimers();
+    };
+
+    return { ctx, rc, state, compareRoot, sidebar: sidebarRef, cleanup };
+  }
+
+  it('filters by accent-folded title variants, preserves unfiltered status counts, and clears independently of Clear all', async () => {
+    const entries = [
+      {
+        mediaId: 1,
+        score: 9,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Sōsō no Frieren', romaji: 'Sousou no Frieren', english: "Frieren: Beyond Journey's End" } }
+      },
+      {
+        mediaId: 2,
+        score: 8,
+        status: 'PLANNING',
+        media: { title: { userPreferred: 'Attack on Titan', romaji: 'Shingeki no Kyojin', english: 'Attack on Titan' } }
+      }
+    ];
+    const h = setupSearchHarness(entries);
+    try {
+      await loadAllEntriesViaMediaList(h.ctx, h.rc, h.state, h.compareRoot, h.sidebar, false);
+
+      const input = h.sidebar.querySelector<HTMLInputElement>('.ala-compare-search-input')!;
+      const clearBtn = h.sidebar.querySelector<HTMLButtonElement>('.ala-compare-search-clear')!;
+      const badge = h.sidebar.querySelector<HTMLElement>('.ala-compare-active-badge')!;
+      const rows = Array.from(document.querySelectorAll<HTMLElement>('#ala-compare-table .entry:not(.header)'));
+      const visTitles = () => rows.filter((r) => !r.classList.contains('ala-hidden')).map((r) => getEntryData(r).title);
+
+      expect(normalizeSearchPlain('Sōsō')).toBe('soso');
+      expect(formatMobileBadge(h.state)).toBe('5/5');
+      expect(clearBtn.hidden).toBe(true);
+
+      input.value = 'kyojin';
+      input.dispatchEvent(new Event('input'));
+      vi.advanceTimersByTime(100);
+      expect(visTitles()).toEqual(['Attack on Titan']);
+      expect(clearBtn.hidden).toBe(false);
+      expect(badge.textContent).toBe('5/5 · Search');
+      expect(h.sidebar.querySelector('.ala-compare-count[data-status="Completed"]')?.textContent).toBe('1');
+      expect(h.sidebar.querySelector('.ala-compare-count[data-status="Planning"]')?.textContent).toBe('1');
+
+      h.sidebar.querySelector<HTMLButtonElement>('#ala-compare-none')!.click();
+      expect(h.state.activeStatuses.size).toBe(0);
+      expect(h.state.activeQuery).toBe('kyojin');
+      expect(visTitles()).toEqual([]);
+
+      h.sidebar.querySelector<HTMLButtonElement>('#ala-compare-all')!.click();
+      expect(visTitles()).toEqual(['Attack on Titan']);
+
+      clearBtn.click();
+      expect(h.state.activeQuery).toBe('');
+      expect(clearBtn.hidden).toBe(true);
+      expect(badge.textContent).toBe('5/5');
+      expect(visTitles().sort()).toEqual(['Attack on Titan', 'Sōsō no Frieren']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('delegates to fuzzySearch:matchMedia stub, composes with Lists badge, live-refreshes, and cleans up', async () => {
+    const entries = [
+      {
+        mediaId: 154587,
+        score: 10,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: "Frieren: Beyond Journey's End" } }
+      },
+      {
+        mediaId: 16498,
+        score: 9,
+        status: 'COMPLETED',
+        media: { title: { userPreferred: 'Attack on Titan' } }
+      }
+    ];
+    const h = setupSearchHarness(entries);
+    try {
+      await loadAllEntriesViaMediaList(h.ctx, h.rc, h.state, h.compareRoot, h.sidebar, false);
+      const table = document.getElementById('ala-compare-table')!;
+      const rows = Array.from(table.querySelectorAll<HTMLElement>('.entry:not(.header)'));
+      const visTitles = () => rows.filter((r) => !r.classList.contains('ala-hidden')).map((r) => getEntryData(r).title);
+
+      h.state.activeQuery = 'freiren';
+      refreshActiveCompareFilter(h.state);
+      expect(visTitles()).toEqual([]);
+      expect(table.querySelector('.ala-compare-empty')?.textContent).toContain('current search and status filters');
+
+      const matchSpy = vi.fn((q: string) => (q === 'freiren' ? new Set([154587]) : null));
+      const prepareSpy = vi.fn(() => ({ match: matchSpy }));
+      h.state.fuzzyMatcher = { prepare: prepareSpy };
+      h.state.fuzzySession = null;
+      refreshActiveCompareFilter(h.state);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      expect(matchSpy).toHaveBeenCalledWith('freiren');
+      expect(visTitles()).toEqual(["Frieren: Beyond Journey's End"]);
+
+      // Combined Lists + Search mobile badge format.
+      h.state.activePresence.add('onlyTheirs');
+      expect(formatMobileBadge(h.state)).toBe('5/5 +1 · Search');
+      h.state.activePresence.delete('both');
+      expect(formatMobileBadge(h.state)).toBe('5/5 · 1/3 · Search');
+      h.state.activePresence.add('both');
+
+      h.state.activeQuery = 'titan';
+      applyFilter(h.state, table, rows);
+      expect(visTitles()).toEqual(['Attack on Titan']);
+
+      h.state.fuzzyMatcher = null;
+      h.state.fuzzySession = null;
+      h.state.activeQuery = 'freiren';
+      refreshActiveCompareFilter(h.state);
+      expect(visTitles()).toEqual([]);
+
+      updateStatusCounts(h.state, h.sidebar, rows);
+      expect(h.sidebar.querySelector('.ala-compare-count[data-status="Completed"]')?.textContent).toBe('2');
+
+      cleanupCompareView(h.state);
+      expect(h.state.activeQuery).toBe('');
+      expect(h.state.fuzzySession).toBeNull();
+      expect(h.state.fuzzyItems).toEqual([]);
+    } finally {
+      h.cleanup();
     }
   });
 });

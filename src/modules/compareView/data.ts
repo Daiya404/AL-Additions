@@ -1,3 +1,9 @@
+import type { CleanupFn, ServiceMap } from '../../types';
+
+export type CompareFuzzyService = ServiceMap['fuzzySearch:matchMedia'];
+export type CompareFuzzySession = ReturnType<CompareFuzzyService['prepare']>;
+export type CompareFuzzyItem = Parameters<CompareFuzzyService['prepare']>[0][number];
+
 /** Canonical AniList status labels in display order for sidebar filtering. */
 export const STATUSES = ['Completed', 'Planning', 'Current', 'Paused', 'Dropped'] as const;
 /** Sentinel status label rendered when an entry is absent from one user's list. */
@@ -17,7 +23,9 @@ export const DEFAULT_PRESENCE: readonly PresenceKey[] = ['both'];
 /** Parsed row model extracted from a compare list DOM `.entry` element. */
 export interface EntryData {
   el: HTMLElement;
+  mediaId?: number | null;
   title: string;
+  searchTitles?: string[];
   yourScore: number;
   otherScore: number;
   yourStatus: string;
@@ -30,7 +38,18 @@ export interface EntryData {
 export type SortCol = 'title' | 'yourScore' | 'otherScore';
 export type SortDir = 'asc' | 'desc';
 
-import type { CleanupFn } from '../../types';
+/**
+ * Accent-folds and lowercases text for plain substring search fallback when `fuzzySearch` is inactive.
+ * @param raw Raw title or query string.
+ * @returns Normalized lowercase string.
+ */
+export function normalizeSearchPlain(raw: string): string {
+  return (raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
 
 /** Mutable per-route state shared across compareView DOM, loader, and observer hooks. */
 export interface CompareState {
@@ -38,6 +57,11 @@ export interface CompareState {
   activeSortDir: SortDir;
   activeStatuses: Set<string>;
   activePresence: Set<PresenceKey>;
+  activeQuery: string;
+  mediaType: 'ANIME' | 'MANGA';
+  fuzzyMatcher: CompareFuzzyService | null;
+  fuzzySession: CompareFuzzySession | null;
+  fuzzyItems: CompareFuzzyItem[];
   /** Entry count from the last DOM pass, used to skip redundant setup before full load finishes. */
   lastProcessedCount: number;
   currentRoute: string;
@@ -64,6 +88,11 @@ export function createCompareState(): CompareState {
     activeSortDir: 'desc',
     activeStatuses: new Set<string>(STATUSES),
     activePresence: new Set<PresenceKey>(DEFAULT_PRESENCE),
+    activeQuery: '',
+    mediaType: 'ANIME',
+    fuzzyMatcher: null,
+    fuzzySession: null,
+    fuzzyItems: [],
     lastProcessedCount: -1,
     currentRoute: '',
     isLoadingAll: false,
@@ -78,12 +107,13 @@ export function createCompareState(): CompareState {
 }
 
 /**
- * Resets sort column/direction, list presence defaults, and re-enables all status filter checkboxes.
+ * Resets sort column/direction, list presence defaults, search query, and re-enables all status filter checkboxes.
  * @param state Mutable compare view state to reset.
  */
 export function resetCompareFilters(state: CompareState): void {
   state.activeSortCol = 'otherScore';
   state.activeSortDir = 'desc';
+  state.activeQuery = '';
   for (const s of STATUSES) state.activeStatuses.add(s);
   state.activePresence.clear();
   for (const p of DEFAULT_PRESENCE) state.activePresence.add(p);
@@ -176,7 +206,9 @@ export function getEntryData(el: HTMLElement): EntryData {
 
   const data: EntryData = {
     el,
+    mediaId: getEntryMediaId(el),
     title,
+    searchTitles: title ? [normalizeSearchPlain(title)] : [],
     yourScore: readScore(yourScoreEl),
     otherScore: readScore(otherScoreEl),
     yourStatus,

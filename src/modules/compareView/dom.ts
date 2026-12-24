@@ -5,6 +5,7 @@ import {
   compareEntries,
   cleanHeaderText,
   getEntryData,
+  normalizeSearchPlain,
   type CompareState,
   type EntryData,
   type PresenceKey,
@@ -149,7 +150,7 @@ export function updateSortArrows(
  * Evaluates the two-step compare filter: presence bucket first, then status of present side(s) only.
  * @param d Parsed row model.
  * @param state Compare view state holding `activePresence` and `activeStatuses`.
- * @returns `true` when the row should be visible.
+ * @returns `true` when the row matches presence and status filters.
  */
 export function rowMatchesFilter(d: EntryData, state: CompareState): boolean {
   if (!state.activePresence.has(d.presence)) return false;
@@ -161,8 +162,8 @@ export function rowMatchesFilter(d: EntryData, state: CompareState): boolean {
 /**
  * Formats the compact mobile summary badge for the collapsed filter card.
  * Shows `5/5` when only `Both lists` is active, `5/5 +N` when one-sided buckets are added,
- * and `5/5 · P/3` when `Both lists` is unchecked so the badge never implies shared rows are shown.
- * @param state Compare view state holding `activeStatuses` and `activePresence`.
+ * `5/5 · P/3` when `Both lists` is unchecked, and appends ` · Search` when a query is active.
+ * @param state Compare view state holding `activeStatuses`, `activePresence`, and `activeQuery`.
  * @returns Compact summary badge string.
  */
 export function formatMobileBadge(state: CompareState): string {
@@ -171,22 +172,56 @@ export function formatMobileBadge(state: CompareState): string {
   const extraCount =
     (state.activePresence.has('onlyYours') ? 1 : 0) +
     (state.activePresence.has('onlyTheirs') ? 1 : 0);
-  if (hasBoth && extraCount === 0) return statusPart;
-  if (hasBoth) return `${statusPart} +${extraCount}`;
-  return `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+  let badge: string;
+  if (hasBoth && extraCount === 0) badge = statusPart;
+  else if (hasBoth) badge = `${statusPart} +${extraCount}`;
+  else badge = `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+  return state.activeQuery.trim() ? `${badge} · Search` : badge;
 }
 
 /**
- * Shows entries matching the active list-presence and status filters.
- * @param state Compare view state holding `activePresence` and `activeStatuses`.
+ * Re-evaluates active presence, status, and title filters against the currently mounted compare table.
+ * @param state Compare view state holding active filters and optional fuzzy service.
+ */
+export function refreshActiveCompareFilter(state: CompareState): void {
+  const sidebar = document.getElementById('ala-compare-sidebar');
+  if (sidebar) {
+    const badge = sidebar.querySelector<HTMLElement>('.ala-compare-active-badge');
+    if (badge) badge.textContent = formatMobileBadge(state);
+  }
+  const target = getActiveCompareContainer();
+  if (!target) return;
+  const entries = Array.from(target.querySelectorAll<HTMLElement>('.entry:not(.header)'));
+  applyFilter(state, target, entries);
+}
+
+/**
+ * Shows entries matching active list-presence, status, and optional title search filters.
+ * Delegates fuzzy expansion to `state.fuzzyMatcher` when provided (preserving `/animelist` parity).
+ * @param state Compare view state holding `activePresence`, `activeStatuses`, `activeQuery`, and optional fuzzy matcher.
  * @param listContainer Container holding the rows and empty-state placeholder.
  * @param entries Row elements to show or hide.
  */
 export function applyFilter(state: CompareState, listContainer: HTMLElement, entries: HTMLElement[]): void {
+  const queryNorm = normalizeSearchPlain(state.activeQuery);
+  let fuzzyIds: Set<number> | null = null;
+  if (queryNorm && state.fuzzyMatcher && state.fuzzyItems.length > 0) {
+    if (!state.fuzzySession) {
+      state.fuzzySession = state.fuzzyMatcher.prepare(state.fuzzyItems, state.mediaType);
+    }
+    fuzzyIds = state.fuzzySession.match(state.activeQuery);
+  }
+
   let visibleCount = 0;
   for (const el of entries) {
     const d = getEntryData(el);
-    const show = rowMatchesFilter(d, state);
+    let show = rowMatchesFilter(d, state);
+    if (show && queryNorm) {
+      const titles = d.searchTitles ?? [normalizeSearchPlain(d.title)];
+      const substringHit = titles.some((t) => t.includes(queryNorm));
+      const fuzzyHit = fuzzyIds !== null && d.mediaId != null && fuzzyIds.has(d.mediaId);
+      show = substringHit || fuzzyHit;
+    }
 
     // Toggle class instead of inline display so responsive CSS rules remain intact.
     el.classList.toggle('ala-hidden', !show);
@@ -205,7 +240,9 @@ export function applyFilter(state: CompareState, listContainer: HTMLElement, ent
     emptyEl.textContent =
       state.activePresence.size === 0
         ? 'Select at least one list option to show entries.'
-        : 'No entries match the selected status filters.';
+        : queryNorm
+          ? 'No entries match the current search and status filters.'
+          : 'No entries match the selected status filters.';
     emptyEl.style.display = '';
   } else if (emptyEl) {
     emptyEl.style.display = 'none';
@@ -513,6 +550,9 @@ export function cleanupCompareView(state: CompareState): void {
   }
 
   state.lastProcessedCount = -1;
+  state.activeQuery = '';
+  state.fuzzySession = null;
+  state.fuzzyItems = [];
 }
 
 /**
@@ -539,6 +579,21 @@ function renderSidebarCard(
         <span class="ala-compare-arrow-icon">▼</span>
       </summary>
       <div class="ala-compare-content">
+        <div class="ala-compare-search-wrap">
+          <input
+            type="search"
+            class="ala-compare-search-input"
+            placeholder="Search title..."
+            aria-label="Search compare list by title"
+            autocomplete="off"
+          >
+          <button
+            type="button"
+            class="ala-compare-search-clear"
+            aria-label="Clear search"
+            hidden
+          >×</button>
+        </div>
         <div class="ala-compare-section-label">Lists</div>
         <div class="ala-compare-status-list ala-compare-presence-list">
           ${PRESENCE_ITEMS.map(
@@ -620,6 +675,50 @@ function renderSidebarCard(
     sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-status-cb').forEach((cb) => (cb.checked = false));
     triggerFilterUpdate(state, sidebar, compareRoot);
   });
+
+  const searchInput = sidebar.querySelector<HTMLInputElement>('.ala-compare-search-input');
+  const searchClear = sidebar.querySelector<HTMLButtonElement>('.ala-compare-search-clear');
+  if (searchInput) {
+    searchInput.value = state.activeQuery;
+    if (searchClear) searchClear.hidden = !searchInput.value;
+
+    let cancelSearchTimer: (() => void) | null = null;
+    const cancelPendingSearch = () => {
+      cancelSearchTimer?.();
+      cancelSearchTimer = null;
+    };
+    const scheduleSearch = (val: string) => {
+      cancelPendingSearch();
+      cancelSearchTimer = rc.timeout(() => {
+        cancelSearchTimer = null;
+        state.activeQuery = val;
+        triggerFilterUpdate(state, sidebar, compareRoot);
+      }, 80);
+    };
+
+    rc.listen(searchInput, 'input', () => {
+      const val = searchInput.value;
+      if (searchClear) searchClear.hidden = !val;
+      if (!val.trim()) {
+        cancelPendingSearch();
+        state.activeQuery = '';
+        triggerFilterUpdate(state, sidebar, compareRoot);
+      } else {
+        scheduleSearch(val);
+      }
+    });
+
+    if (searchClear) {
+      rc.listen(searchClear, 'click', () => {
+        cancelPendingSearch();
+        searchInput.value = '';
+        searchClear.hidden = true;
+        state.activeQuery = '';
+        triggerFilterUpdate(state, sidebar, compareRoot);
+        searchInput.focus();
+      });
+    }
+  }
 }
 
 /**

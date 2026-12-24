@@ -6,8 +6,10 @@ import {
   compareEntries,
   getEntryData,
   isComparePage,
+  normalizeSearchPlain,
   normalizeStatus,
   resolvePresence,
+  type CompareFuzzyItem,
   type CompareState,
   type EntryData
 } from './data';
@@ -177,7 +179,7 @@ function buildCompareRow(
   safeOtherName: string,
   scopeAttr: string | undefined,
   showCovers = true
-): HTMLElement {
+): { row: HTMLElement; fuzzyItem: CompareFuzzyItem } {
   const ref = otherEntry ?? myEntry!;
   const mediaId = ref.mediaId;
   const title =
@@ -242,10 +244,36 @@ function buildCompareRow(
     titleCell.insertBefore(img, link);
   }
 
+  const mergedTitle = {
+    userPreferred: otherEntry?.media?.title?.userPreferred ?? myEntry?.media?.title?.userPreferred ?? null,
+    romaji: otherEntry?.media?.title?.romaji ?? myEntry?.media?.title?.romaji ?? null,
+    english: otherEntry?.media?.title?.english ?? myEntry?.media?.title?.english ?? null,
+    native: otherEntry?.media?.title?.native ?? myEntry?.media?.title?.native ?? null
+  };
+  const searchTitles = Array.from(
+    new Set(
+      [
+        otherEntry?.media?.title?.userPreferred,
+        otherEntry?.media?.title?.romaji,
+        otherEntry?.media?.title?.english,
+        otherEntry?.media?.title?.native,
+        myEntry?.media?.title?.userPreferred,
+        myEntry?.media?.title?.romaji,
+        myEntry?.media?.title?.english,
+        myEntry?.media?.title?.native
+      ]
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map(normalizeSearchPlain)
+        .filter(Boolean)
+    )
+  );
+
   // Pre-seed cached EntryData so subsequent filter/sort passes skip DOM parsing.
   const data: EntryData = {
     el: row,
+    mediaId,
     title,
+    searchTitles,
     yourScore,
     otherScore,
     yourStatus,
@@ -255,7 +283,7 @@ function buildCompareRow(
     presence
   };
   (row as any)._alaCompareData = data;
-  return row;
+  return { row, fuzzyItem: { id: mediaId, title: mergedTitle } };
 }
 
 /**
@@ -440,18 +468,23 @@ export async function loadAllEntriesViaMediaList(
     // AniList custom lists can repeat the same mediaId; deduplicate across the full union so each title appears once.
     const seenMediaIds = new Set<number>();
     const unionNodes: HTMLElement[] = [];
+    const fuzzyItems: CompareFuzzyItem[] = [];
     for (const otherEntry of otherListRes.allEntries) {
       const mediaId = otherEntry.mediaId;
       if (seenMediaIds.has(mediaId)) continue;
       seenMediaIds.add(mediaId);
       const myEntry = myMap.get(mediaId) ?? null;
-      unionNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+      const { row, fuzzyItem } = buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers);
+      unionNodes.push(row);
+      fuzzyItems.push(fuzzyItem);
     }
     for (const myEntry of myListRes.allEntries) {
       const mediaId = myEntry.mediaId;
       if (seenMediaIds.has(mediaId)) continue;
       seenMediaIds.add(mediaId);
-      unionNodes.push(buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers));
+      const { row, fuzzyItem } = buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers);
+      unionNodes.push(row);
+      fuzzyItems.push(fuzzyItem);
     }
 
     ctx.log.debug('Loaded union entries via MediaListCollection:', unionNodes.length);
@@ -465,6 +498,9 @@ export async function loadAllEntriesViaMediaList(
     compareRoot.style.display = 'none';
     disableNativeScrollers(compareRoot);
 
+    state.mediaType = type;
+    state.fuzzyItems = fuzzyItems;
+    state.fuzzySession = null;
     state.lastProcessedCount = unionNodes.length;
     state.isCompareLoaded = true;
 

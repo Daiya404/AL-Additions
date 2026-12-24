@@ -8492,6 +8492,52 @@
         margin-left: auto;
         margin-right: 8px;
       }
+      .ala-compare-search-wrap {
+        position: relative;
+        margin-bottom: 12px;
+      }
+      .ala-compare-search-input {
+        width: 100%;
+        box-sizing: border-box;
+        background: rgb(var(--color-background));
+        color: rgb(var(--color-text));
+        border: 1px solid rgba(var(--color-text-lighter), .2);
+        border-radius: 4px;
+        padding: 6px 24px 6px 8px;
+        font: inherit;
+        font-size: 1.2rem;
+        outline: none;
+        transition: border-color .15s ease;
+      }
+      .ala-compare-search-input::placeholder {
+        color: rgb(var(--color-text-lighter));
+        opacity: .75;
+      }
+      .ala-compare-search-input:focus {
+        border-color: rgb(var(--color-blue));
+      }
+      .ala-compare-search-input::-webkit-search-cancel-button {
+        display: none;
+      }
+      .ala-compare-search-clear {
+        position: absolute;
+        right: 4px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: rgb(var(--color-text-lighter));
+        font-size: 15px;
+        line-height: 1;
+        cursor: pointer;
+        border-radius: 50%;
+      }
+      .ala-compare-search-clear:hover {
+        color: rgb(var(--color-text));
+      }
       .ala-compare-section-label {
         font-size: 1.05rem;
         font-weight: 600;
@@ -8816,12 +8862,20 @@
 		}
 	];
 	var DEFAULT_PRESENCE = ["both"];
+	function normalizeSearchPlain(raw) {
+		return (raw || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+	}
 	function createCompareState() {
 		return {
 			activeSortCol: "otherScore",
 			activeSortDir: "desc",
 			activeStatuses: new Set(STATUSES),
 			activePresence: new Set(DEFAULT_PRESENCE),
+			activeQuery: "",
+			mediaType: "ANIME",
+			fuzzyMatcher: null,
+			fuzzySession: null,
+			fuzzyItems: [],
 			lastProcessedCount: -1,
 			currentRoute: "",
 			isLoadingAll: false,
@@ -8837,6 +8891,7 @@
 	function resetCompareFilters(state) {
 		state.activeSortCol = "otherScore";
 		state.activeSortDir = "desc";
+		state.activeQuery = "";
 		for (const s of STATUSES) state.activeStatuses.add(s);
 		state.activePresence.clear();
 		for (const p of DEFAULT_PRESENCE) state.activePresence.add(p);
@@ -8856,6 +8911,12 @@
 		if (yourMissing) return "onlyTheirs";
 		if (otherMissing) return "onlyYours";
 		return "both";
+	}
+	function getEntryMediaId(el) {
+		const link = el.querySelector(".title a, a.title");
+		if (!link) return null;
+		const m = (link.getAttribute("href") || link.pathname || "").match(/\/(?:anime|manga)\/(\d+)/i);
+		return m ? parseInt(m[1], 10) : null;
 	}
 	var readScore = (el) => {
 		const attr = el?.getAttribute("score");
@@ -8878,7 +8939,9 @@
 		const otherMissing = otherStatus === MISSING_STATUS;
 		const data = {
 			el,
+			mediaId: getEntryMediaId(el),
 			title,
+			searchTitles: title ? [normalizeSearchPlain(title)] : [],
 			yourScore: readScore(yourScoreEl),
 			otherScore: readScore(otherScoreEl),
 			yourStatus,
@@ -9002,14 +9065,38 @@
 		const statusPart = `${state.activeStatuses.size}/${STATUSES.length}`;
 		const hasBoth = state.activePresence.has("both");
 		const extraCount = (state.activePresence.has("onlyYours") ? 1 : 0) + (state.activePresence.has("onlyTheirs") ? 1 : 0);
-		if (hasBoth && extraCount === 0) return statusPart;
-		if (hasBoth) return `${statusPart} +${extraCount}`;
-		return `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+		let badge;
+		if (hasBoth && extraCount === 0) badge = statusPart;
+		else if (hasBoth) badge = `${statusPart} +${extraCount}`;
+		else badge = `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+		return state.activeQuery.trim() ? `${badge} · Search` : badge;
+	}
+	function refreshActiveCompareFilter(state) {
+		const sidebar = document.getElementById("ala-compare-sidebar");
+		if (sidebar) {
+			const badge = sidebar.querySelector(".ala-compare-active-badge");
+			if (badge) badge.textContent = formatMobileBadge(state);
+		}
+		const target = getActiveCompareContainer();
+		if (!target) return;
+		applyFilter(state, target, Array.from(target.querySelectorAll(".entry:not(.header)")));
 	}
 	function applyFilter(state, listContainer, entries) {
+		const queryNorm = normalizeSearchPlain(state.activeQuery);
+		let fuzzyIds = null;
+		if (queryNorm && state.fuzzyMatcher && state.fuzzyItems.length > 0) {
+			if (!state.fuzzySession) state.fuzzySession = state.fuzzyMatcher.prepare(state.fuzzyItems, state.mediaType);
+			fuzzyIds = state.fuzzySession.match(state.activeQuery);
+		}
 		let visibleCount = 0;
 		for (const el of entries) {
-			const show = rowMatchesFilter(getEntryData(el), state);
+			const d = getEntryData(el);
+			let show = rowMatchesFilter(d, state);
+			if (show && queryNorm) {
+				const substringHit = (d.searchTitles ?? [normalizeSearchPlain(d.title)]).some((t) => t.includes(queryNorm));
+				const fuzzyHit = fuzzyIds !== null && d.mediaId != null && fuzzyIds.has(d.mediaId);
+				show = substringHit || fuzzyHit;
+			}
 			el.classList.toggle("ala-hidden", !show);
 			el.style.display = "";
 			if (show) visibleCount++;
@@ -9021,7 +9108,7 @@
 				emptyEl.className = "ala-compare-empty";
 				listContainer.appendChild(emptyEl);
 			}
-			emptyEl.textContent = state.activePresence.size === 0 ? "Select at least one list option to show entries." : "No entries match the selected status filters.";
+			emptyEl.textContent = state.activePresence.size === 0 ? "Select at least one list option to show entries." : queryNorm ? "No entries match the current search and status filters." : "No entries match the selected status filters.";
 			emptyEl.style.display = "";
 		} else if (emptyEl) emptyEl.style.display = "none";
 	}
@@ -9220,6 +9307,9 @@
 			});
 		}
 		state.lastProcessedCount = -1;
+		state.activeQuery = "";
+		state.fuzzySession = null;
+		state.fuzzyItems = [];
 	}
 	function renderSidebarCard(rc, state, sidebar, compareRoot) {
 		if (sidebar.querySelector(".ala-compare-card")) return;
@@ -9231,6 +9321,21 @@
         <span class="ala-compare-arrow-icon">▼</span>
       </summary>
       <div class="ala-compare-content">
+        <div class="ala-compare-search-wrap">
+          <input
+            type="search"
+            class="ala-compare-search-input"
+            placeholder="Search title..."
+            aria-label="Search compare list by title"
+            autocomplete="off"
+          >
+          <button
+            type="button"
+            class="ala-compare-search-clear"
+            aria-label="Clear search"
+            hidden
+          >×</button>
+        </div>
         <div class="ala-compare-section-label">Lists</div>
         <div class="ala-compare-status-list ala-compare-presence-list">
           ${PRESENCE_ITEMS.map(({ key, label }) => `
@@ -9300,6 +9405,42 @@
 			sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => cb.checked = false);
 			triggerFilterUpdate(state, sidebar, compareRoot);
 		});
+		const searchInput = sidebar.querySelector(".ala-compare-search-input");
+		const searchClear = sidebar.querySelector(".ala-compare-search-clear");
+		if (searchInput) {
+			searchInput.value = state.activeQuery;
+			if (searchClear) searchClear.hidden = !searchInput.value;
+			let cancelSearchTimer = null;
+			const cancelPendingSearch = () => {
+				cancelSearchTimer?.();
+				cancelSearchTimer = null;
+			};
+			const scheduleSearch = (val) => {
+				cancelPendingSearch();
+				cancelSearchTimer = rc.timeout(() => {
+					cancelSearchTimer = null;
+					state.activeQuery = val;
+					triggerFilterUpdate(state, sidebar, compareRoot);
+				}, 80);
+			};
+			rc.listen(searchInput, "input", () => {
+				const val = searchInput.value;
+				if (searchClear) searchClear.hidden = !val;
+				if (!val.trim()) {
+					cancelPendingSearch();
+					state.activeQuery = "";
+					triggerFilterUpdate(state, sidebar, compareRoot);
+				} else scheduleSearch(val);
+			});
+			if (searchClear) rc.listen(searchClear, "click", () => {
+				cancelPendingSearch();
+				searchInput.value = "";
+				searchClear.hidden = true;
+				state.activeQuery = "";
+				triggerFilterUpdate(state, sidebar, compareRoot);
+				searchInput.focus();
+			});
+		}
 	}
 	function findCompareHeaders(header) {
 		const headerCells = header ? Array.from(header.children) : [];
@@ -9503,9 +9644,26 @@
 			}, { once: true });
 			titleCell.insertBefore(img, link);
 		}
+		const mergedTitle = {
+			userPreferred: otherEntry?.media?.title?.userPreferred ?? myEntry?.media?.title?.userPreferred ?? null,
+			romaji: otherEntry?.media?.title?.romaji ?? myEntry?.media?.title?.romaji ?? null,
+			english: otherEntry?.media?.title?.english ?? myEntry?.media?.title?.english ?? null,
+			native: otherEntry?.media?.title?.native ?? myEntry?.media?.title?.native ?? null
+		};
 		row._alaCompareData = {
 			el: row,
+			mediaId,
 			title,
+			searchTitles: Array.from(new Set([
+				otherEntry?.media?.title?.userPreferred,
+				otherEntry?.media?.title?.romaji,
+				otherEntry?.media?.title?.english,
+				otherEntry?.media?.title?.native,
+				myEntry?.media?.title?.userPreferred,
+				myEntry?.media?.title?.romaji,
+				myEntry?.media?.title?.english,
+				myEntry?.media?.title?.native
+			].filter((s) => typeof s === "string" && s.trim().length > 0).map(normalizeSearchPlain).filter(Boolean))),
 			yourScore,
 			otherScore,
 			yourStatus,
@@ -9514,7 +9672,13 @@
 			otherMissing,
 			presence
 		};
-		return row;
+		return {
+			row,
+			fuzzyItem: {
+				id: mediaId,
+				title: mergedTitle
+			}
+		};
 	}
 	function mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes) {
 		const main = compareRoot.parentElement || document.querySelector(".ala-compare-main");
@@ -9631,18 +9795,22 @@
 			const scopeAttr = Array.from(compareRoot.attributes).map((a) => a.name).find((n) => /^data-v-[a-f0-9]+$/i.test(n));
 			const seenMediaIds = new Set();
 			const unionNodes = [];
+			const fuzzyItems = [];
 			for (const otherEntry of otherListRes.allEntries) {
 				const mediaId = otherEntry.mediaId;
 				if (seenMediaIds.has(mediaId)) continue;
 				seenMediaIds.add(mediaId);
-				const myEntry = myMap.get(mediaId) ?? null;
-				unionNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+				const { row, fuzzyItem } = buildCompareRow(otherEntry, myMap.get(mediaId) ?? null, type, safeOtherName, scopeAttr, showCovers);
+				unionNodes.push(row);
+				fuzzyItems.push(fuzzyItem);
 			}
 			for (const myEntry of myListRes.allEntries) {
 				const mediaId = myEntry.mediaId;
 				if (seenMediaIds.has(mediaId)) continue;
 				seenMediaIds.add(mediaId);
-				unionNodes.push(buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers));
+				const { row, fuzzyItem } = buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers);
+				unionNodes.push(row);
+				fuzzyItems.push(fuzzyItem);
 			}
 			ctx.log.debug("Loaded union entries via MediaListCollection:", unionNodes.length);
 			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, unionNodes);
@@ -9651,6 +9819,9 @@
 			setNativeEmptySuppressed(false);
 			compareRoot.style.display = "none";
 			disableNativeScrollers(compareRoot);
+			state.mediaType = type;
+			state.fuzzyItems = fuzzyItems;
+			state.fuzzySession = null;
 			state.lastProcessedCount = unionNodes.length;
 			state.isCompareLoaded = true;
 			setPresenceFallbackMode(sidebar, false);
@@ -9707,6 +9878,18 @@
 			const showCovers = ctx.get("compareViewCovers");
 			const state = createCompareState();
 			ctx.hooks.blockRpc(createCompareRpcBlocker(state));
+			ctx.services.onAvailable("fuzzySearch:matchMedia", (svc) => {
+				state.fuzzyMatcher = svc;
+				state.fuzzySession = null;
+				if (state.activeQuery.trim()) refreshActiveCompareFilter(state);
+				return () => {
+					if (state.fuzzyMatcher === svc) {
+						state.fuzzyMatcher = null;
+						state.fuzzySession = null;
+						if (!state.disposed && state.activeQuery.trim()) refreshActiveCompareFilter(state);
+					}
+				};
+			});
 			ctx.onRoute(() => isComparePage(), (rc) => {
 				if (state.disposed) return;
 				state.currentRoute = rc.pathname;
@@ -15848,6 +16031,43 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			rc.onBodyMutation(bindInputs);
 		});
 	}
+	function createFuzzyMediaMatcherService(getSynonyms, warmSynonyms) {
+		return { prepare(items, type) {
+			warmSynonyms();
+			const records = items.map((item) => {
+				const extraSyns = getSynonyms(type, item.id) ?? [];
+				return {
+					id: item.id,
+					raw: item,
+					strings: buildPreparedStrings([...extractMediaSearchStrings(item), ...extraSyns]),
+					weight: 0
+				};
+			});
+			const byId = new Map(records.map((r) => [r.id, r]));
+			return { match(rawQuery) {
+				warmSynonyms();
+				const norm = normalizeSearchText(rawQuery);
+				if (!isQueryableNorm(norm)) return null;
+				const queryTokens = norm.split(" ").filter(Boolean);
+				const isTwoCharLatin = norm.length === 2 && !CJK_CHAR_RE.test(norm);
+				for (const rec of records) {
+					if (!rec.strings.some((s) => s.norm.includes(norm))) continue;
+					if (isStrongTitleMatch(norm, queryTokens, isTwoCharLatin, rawQuery, rec.strings)) return null;
+				}
+				const ranked = rankCandidates(rawQuery, records, {
+					limit: records.length,
+					minScore: isTwoCharLatin ? .89 : .68,
+					maxDrop: .1,
+					maxDropMinStrong: 4,
+					filter: isTwoCharLatin ? (raw) => {
+						const rec = byId.get(raw.id);
+						return Boolean(rec && hasExactAcronymMatch(norm, rec.strings));
+					} : void 0
+				});
+				return new Set(ranked.map((r) => r.id));
+			} };
+		} };
+	}
 	defineModule({
 		id: "fuzzySearch",
 		key: "fuzzySearchEnabled",
@@ -16126,6 +16346,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						return type === "ANIME" ? synonymMapAnime.get(mediaId) : synonymMapManga.get(mediaId);
 					}
 				});
+				ctx.services.provide("matchMedia", createFuzzyMediaMatcherService((type, mediaId) => (type === "ANIME" ? synonymMapAnime : synonymMapManga).get(mediaId), warmSynonyms));
 			}
 		}
 	});

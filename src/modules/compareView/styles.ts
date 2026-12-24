@@ -66,6 +66,52 @@ export const COMPARE_CSS = `
         margin-left: auto;
         margin-right: 8px;
       }
+      .ala-compare-search-wrap {
+        position: relative;
+        margin-bottom: 12px;
+      }
+      .ala-compare-search-input {
+        width: 100%;
+        box-sizing: border-box;
+        background: rgb(var(--color-background));
+        color: rgb(var(--color-text));
+        border: 1px solid rgba(var(--color-text-lighter), .2);
+        border-radius: 4px;
+        padding: 6px 24px 6px 8px;
+        font: inherit;
+        font-size: 1.2rem;
+        outline: none;
+        transition: border-color .15s ease;
+      }
+      .ala-compare-search-input::placeholder {
+        color: rgb(var(--color-text-lighter));
+        opacity: .75;
+      }
+      .ala-compare-search-input:focus {
+        border-color: rgb(var(--color-blue));
+      }
+      .ala-compare-search-input::-webkit-search-cancel-button {
+        display: none;
+      }
+      .ala-compare-search-clear {
+        position: absolute;
+        right: 4px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: rgb(var(--color-text-lighter));
+        font-size: 15px;
+        line-height: 1;
+        cursor: pointer;
+        border-radius: 50%;
+      }
+      .ala-compare-search-clear:hover {
+        color: rgb(var(--color-text));
+      }
       .ala-compare-section-label {
         font-size: 1.05rem;
         font-weight: 600;
