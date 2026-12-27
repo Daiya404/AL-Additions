@@ -164,6 +164,8 @@ Read them with `ctx.get<T>(key)`. Values are normalized on every read, so invali
 | `legacy` | Older names for this key, migrated like the main toggle. |
 | `validate` | For `json`: custom validation, see below. |
 | `childOf` | Key of a `toggle` option in the same module that gates this row. |
+| `dependsOn` | Sibling option keys in the same module that must **all** be checked for this row to remain interactive. |
+| `dependsOnAny` | Sibling option keys in the same module where **at least one** must be checked for this row to remain interactive. |
 | `autoEnableParentWhenNonEmpty` | When `true`, applying a non-empty value (non-empty array or plain object with own keys) in the Settings UI checks the card's main module toggle if it is unchecked and enabled. Does not alter legacy backup imports. |
 | `editor` | For `json`: the function that opens the editor UI. |
 
@@ -187,6 +189,8 @@ options: [
   { key: 'autoSyncHours', type: 'number', childOf: 'autoSync', def: 6, min: 1, max: 720, title: 'Interval', help: '...' }
 ]
 ```
+
+For sibling toggles that stay visible rather than collapsing, use `dependsOn` (all listed siblings must be checked) or `dependsOnAny` (at least one listed sibling must be checked). Unlike module-level `dependsOn`, these fields only apply to option rows inside the same module: they evaluate live in the Settings UI, grey out and disable the row non-destructively (keeping the saved checked value intact), and still stay disabled whenever the module toggle or `childOf` parent is off.
 
 ### JSON options
 

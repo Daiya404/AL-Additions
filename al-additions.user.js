@@ -24819,6 +24819,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
   .ala-switch input:checked+.ala-slider:before{transform:translateX(18px)}
   .ala-switch input:disabled{cursor:not-allowed}
   .ala-switch input:disabled+.ala-slider{opacity:.5}
+  .ala-row.is-option-locked .ala-text{opacity:.55}
+  .ala-options .ala-row.is-option-locked{cursor:not-allowed}
   .ala-switch input:focus-visible+.ala-slider{outline:2px solid rgb(var(--color-blue));outline-offset:2px}
 
   .ala-btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:0 18px;border:1px solid rgba(var(--color-text-lighter),.25);border-radius:4px;background:transparent;color:rgb(var(--color-text));font:inherit;font-size:13px;cursor:pointer}
@@ -25380,6 +25382,19 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (el.closest(".ala-child-option, [data-debug-for]")) return;
 				el.disabled = !effectiveOn;
 			});
+			const isSiblingChecked = (depKey) => {
+				return !!card.querySelector(`[data-key="${depKey}"]`)?.checked;
+			};
+			for (const opt of f.options) {
+				const hasAll = Array.isArray(opt.dependsOn) && opt.dependsOn.length > 0;
+				const hasAny = Array.isArray(opt.dependsOnAny) && opt.dependsOnAny.length > 0;
+				if (!hasAll && !hasAny) continue;
+				const optEl = card.querySelector(`[data-key="${opt.key}"]`);
+				if (!optEl) continue;
+				const depsSatisfied = (!hasAll || opt.dependsOn.every(isSiblingChecked)) && (!hasAny || opt.dependsOnAny.some(isSiblingChecked));
+				optEl.closest(".ala-row")?.classList.toggle("is-option-locked", !depsSatisfied);
+				if (!depsSatisfied) optEl.disabled = true;
+			}
 			return effectiveOn;
 		};
 		const syncDebugHiddenFromCheckboxes = () => {
