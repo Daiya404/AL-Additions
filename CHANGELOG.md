@@ -6,6 +6,14 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## Unreleased
+
+### Added
+
+- **Extended List Sort Options:** adds a new toggle under **AniList Enhancements** that shows sort direction indicators (`▲` / `▼`) in the user anime/manga list Sort dropdown and pairs every built-in AniList sort option with its opposite direction, composing cleanly with **Fuzzy Search** and category subroutes (excluding `/compare`).
+
+---
+
 ## 0.10.3
 
 ### Fixed

@@ -14894,7 +14894,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 		};
 	}
-	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
+	var USER_LIST_RE$1 = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 	var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 	var isQueryableNorm = (norm) => norm.length >= 3 || norm.length === 2 && !norm.includes(" ");
 	function safeCoverUrl$1(raw) {
@@ -14961,11 +14961,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (typeof format !== "string" || !format) return "";
 		return FORMAT_LABELS[format] || format;
 	}
-	var patchedListSectionCtors = new WeakMap();
+	var patchedListSectionCtors$1 = new WeakMap();
 	var patchedRootVms = new WeakMap();
-	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
-	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
-	var wrapForPage = (fn, pageWin) => {
+	var getPageWin$1 = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+	var getVueInstance$1 = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
+	var wrapForPage$1 = (fn, pageWin) => {
 		const exp = globalThis.exportFunction;
 		if (typeof exp === "function") try {
 			return exp(fn, pageWin);
@@ -14981,7 +14981,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return fallbackTitle ? fuzzyScoreStrings(rawQuery, [fallbackTitle]) >= .85 : false;
 	}
 	function setupUserListFuzzySearch(ctx, opts) {
-		ctx.onRoute(USER_LIST_RE, (rc) => {
+		ctx.onRoute(USER_LIST_RE$1, (rc) => {
 			if (!opts.isEnabled() || !rc.match) return;
 			const snap = ctx.session.peek({ reconcile: false });
 			let userName = "";
@@ -15056,7 +15056,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const bumpVueRevision = () => {
 				if (fuzzyState) fuzzyState.rev += 1;
 				if (!vueHookInstalled && patchedSections.size === 0) return;
-				const rootVm = activeRootVm || getVueInstance(document.querySelector(".medialist"));
+				const rootVm = activeRootVm || getVueInstance$1(document.querySelector(".medialist"));
 				const sections = rootVm ? getListSections(rootVm) : Array.from(patchedSections);
 				for (const sec of sections) {
 					const w = sec?._computedWatchers;
@@ -15092,7 +15092,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				return false;
 			};
 			const createNonTitleVmProxy = (sectionVm) => {
-				const Obj = getPageWin()?.Object || Object;
+				const Obj = getPageWin$1()?.Object || Object;
 				const noTitleFilters = Obj.assign(new Obj(), sectionVm.filters);
 				noTitleFilters.title = null;
 				const desc = new Obj();
@@ -15104,7 +15104,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				return Obj.create(sectionVm, descs);
 			};
 			const mergeVueEntries = (native, nonTitleEntries, sectionVm) => {
-				const merged = new ((getPageWin()?.Array) || Array)();
+				const merged = new ((getPageWin$1()?.Array) || Array)();
 				const seenIds = new Set();
 				if (Array.isArray(native)) for (const item of native) {
 					merged.push(item);
@@ -15127,7 +15127,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const titleFilter = sectionVm?.filters?.title;
 				if (typeof titleFilter !== "string") return native;
 				if (!isQueryableNorm(normalizeSearchText(titleFilter))) return native;
-				const rootVm = activeRootVm || sectionVm?.$parent || getVueInstance(document.querySelector(".medialist"));
+				const rootVm = activeRootVm || sectionVm?.$parent || getVueInstance$1(document.querySelector(".medialist"));
 				if (hasStrongNativeMatchInVue(rootVm, titleFilter, origFn)) return native;
 				if (resolvedQuery !== titleFilter) {
 					if (currentQuery !== titleFilter) {
@@ -15151,7 +15151,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (activeCtorEntry && hasStrongNativeMatchInVue(rootVm, titleFilter, activeCtorEntry.origFn)) return native;
 				const sections = getListSections(rootVm);
 				const allowedListIds = Array.isArray(rootVm?.filteredLists) ? new Set(rootVm.filteredLists) : null;
-				const pool = new ((getPageWin()?.Array) || Array)();
+				const pool = new ((getPageWin$1()?.Array) || Array)();
 				const seen = new Set();
 				for (const sec of sections) {
 					const secListId = sec?.listId ?? sec?.list?.id;
@@ -15177,13 +15177,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				let entry = patchedRootVms.get(rootVm);
 				if (!entry) {
 					const origFn = rootVm.filteredListEntries;
-					const pageWin = getPageWin();
+					const pageWin = getPageWin$1();
 					const patchedEntry = {
 						origFn,
 						activeHook: null,
 						wrappedFn: origFn
 					};
-					patchedEntry.wrappedFn = wrapForPage(function() {
+					patchedEntry.wrappedFn = wrapForPage$1(function() {
 						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
 					}, pageWin);
 					rootVm.filteredListEntries = patchedEntry.wrappedFn;
@@ -15194,7 +15194,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				activeRandomEntry = entry;
 			};
 			const bindVueMedialist = () => {
-				const rootVm = getVueInstance(document.querySelector(".medialist"));
+				const rootVm = getVueInstance$1(document.querySelector(".medialist"));
 				const sections = getListSections(rootVm);
 				if (!rootVm || sections.length === 0) return false;
 				activeRootVm = rootVm;
@@ -15202,20 +15202,20 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const sampleCtor = sections[0]?.constructor;
 				const ctorComputed = sampleCtor?.options?.computed;
 				if (!sampleCtor || !ctorComputed || typeof ctorComputed.filteredEntries !== "function") return false;
-				let entry = patchedListSectionCtors.get(sampleCtor);
+				let entry = patchedListSectionCtors$1.get(sampleCtor);
 				if (!entry) {
 					const origFn = ctorComputed.filteredEntries;
-					const pageWin = getPageWin();
+					const pageWin = getPageWin$1();
 					const patchedEntry = {
 						origFn,
 						activeHook: null,
 						wrappedFn: origFn
 					};
-					patchedEntry.wrappedFn = wrapForPage(function() {
+					patchedEntry.wrappedFn = wrapForPage$1(function() {
 						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
 					}, pageWin);
 					ctorComputed.filteredEntries = patchedEntry.wrappedFn;
-					patchedListSectionCtors.set(sampleCtor, patchedEntry);
+					patchedListSectionCtors$1.set(sampleCtor, patchedEntry);
 					entry = patchedEntry;
 				}
 				entry.activeHook = vueFilterHook;
@@ -16058,6 +16058,419 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				});
 				rc.onBodyMutation(() => skin(link.el()));
 			});
+		}
+	});
+	function fuzzyDateToNumber(date) {
+		if (!date) return 0;
+		const month = date.month || 0;
+		const day = date.day || 0;
+		const mm = month < 10 ? `0${month}` : `${month}`;
+		const dd = day < 10 ? `0${day}` : `${day}`;
+		return parseInt(`${date.year || 0}${mm}${dd}`, 10);
+	}
+	function getNestedValue(obj, path) {
+		if (!obj || !path) return void 0;
+		const parts = path.split(".");
+		let current = obj;
+		for (const part of parts) {
+			if (current == null || typeof current !== "object") return void 0;
+			current = current[part];
+		}
+		return current;
+	}
+	function readComparableField(entry, media, spec) {
+		const isDate = spec.endsWith(":date");
+		const rawPath = isDate ? spec.slice(0, -5) : spec;
+		const value = rawPath.startsWith("media.") ? getNestedValue(media, rawPath.slice(6)) : getNestedValue(entry, rawPath);
+		if (isDate) return fuzzyDateToNumber(value);
+		if (value === null || value === void 0 || typeof value === "string" || typeof value === "number") return value;
+	}
+	function createFieldPair(config) {
+		const { baseKey, baseLabel, needsExtras } = config;
+		return [{
+			key: baseKey,
+			label: `${baseLabel} ▼`,
+			native: true,
+			baseKey,
+			direction: "desc",
+			needsExtras
+		}, {
+			key: `${baseKey}:asc`,
+			label: `${baseLabel} ▲`,
+			native: false,
+			baseKey,
+			direction: "asc",
+			needsExtras,
+			getValue: (record) => readComparableField(record.entry, record.media, baseKey)
+		}];
+	}
+	var BUILT_IN_SORT_OPTIONS = [
+		{
+			key: "title",
+			label: "Title ▲",
+			native: true,
+			baseKey: "title",
+			direction: "asc"
+		},
+		{
+			key: "title:desc",
+			label: "Title ▼",
+			native: false,
+			baseKey: "title",
+			direction: "desc",
+			getValue: (record) => record.title
+		},
+		...createFieldPair({
+			baseKey: "score",
+			baseLabel: "Score"
+		}),
+		...createFieldPair({
+			baseKey: "progress",
+			baseLabel: "Progress"
+		}),
+		...createFieldPair({
+			baseKey: "updatedAt",
+			baseLabel: "Last Updated"
+		}),
+		...createFieldPair({
+			baseKey: "id",
+			baseLabel: "Last Added"
+		}),
+		...createFieldPair({
+			baseKey: "startedAt:date",
+			baseLabel: "Start Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "completedAt:date",
+			baseLabel: "Completed Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.startDate:date",
+			baseLabel: "Release Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.weightedScore",
+			baseLabel: "Weighted Score",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.popularity",
+			baseLabel: "Popularity",
+			needsExtras: true
+		})
+	];
+	function createSortRegistry(initialDefs = BUILT_IN_SORT_OPTIONS) {
+		const order = [];
+		const defs = new Map();
+		const register = (def) => {
+			if (!defs.has(def.key)) order.push(def.key);
+			defs.set(def.key, def);
+		};
+		for (const def of initialDefs) register(def);
+		return {
+			register,
+			get: (key) => defs.get(key),
+			all: () => order.map((key) => defs.get(key)).filter(Boolean),
+			buildDropdownMap: () => {
+				const map = {};
+				for (const key of order) {
+					const def = defs.get(key);
+					if (def) map[def.label] = def.key;
+				}
+				return map;
+			},
+			isKnown: (key) => defs.has(key),
+			getFallbackKey: (key) => {
+				const def = defs.get(key);
+				if (!def) return "title";
+				return def.native ? def.key : def.baseKey || "title";
+			}
+		};
+	}
+	function compareScalar(a, b, dir) {
+		const aMissing = a === null || a === void 0 || typeof a === "number" && Number.isNaN(a);
+		const bMissing = b === null || b === void 0 || typeof b === "number" && Number.isNaN(b);
+		if (aMissing && bMissing) return 0;
+		if (aMissing) return 1;
+		if (bMissing) return -1;
+		let cmp = 0;
+		if (a < b) cmp = -1;
+		else if (a > b) cmp = 1;
+		return dir === "desc" ? -cmp : cmp;
+	}
+	function readTitle(media) {
+		const raw = media?.title?.userPreferred ?? media?.title?.romaji ?? media?.title?.english ?? media?.title?.native;
+		return typeof raw === "string" ? raw.toLowerCase() : "";
+	}
+	function resolveEntity(entryOrId, store) {
+		const entities = store?.state?.entities;
+		const entry = entryOrId && typeof entryOrId === "object" ? entryOrId : entities?.listEntry?.[entryOrId] ?? store?.getters?.entity?.("listEntry", entryOrId) ?? {};
+		const mediaRef = entry?.media;
+		return {
+			entry,
+			media: mediaRef && typeof mediaRef === "object" ? mediaRef : entities?.media?.[mediaRef] ?? store?.getters?.entity?.("media", mediaRef) ?? {}
+		};
+	}
+	function sortEntryIds(entryIds, def, store, pageArrayCtor) {
+		const rows = new Array(entryIds.length);
+		for (let i = 0; i < entryIds.length; i++) {
+			const id = entryIds[i];
+			const { entry, media } = resolveEntity(id, store);
+			const record = {
+				id,
+				entry,
+				media,
+				title: readTitle(media)
+			};
+			rows[i] = {
+				record,
+				value: def.getValue ? def.getValue(record) : void 0,
+				index: i
+			};
+		}
+		const direction = def.direction ?? "asc";
+		rows.sort((a, b) => {
+			let cmp = 0;
+			if (def.compare) cmp = def.compare(a.record, b.record);
+			else if (def.getValue) cmp = compareScalar(a.value, b.value, direction);
+			if (cmp !== 0) return cmp;
+			if (def.key !== "title:desc") {
+				const titleCmp = compareScalar(a.record.title, b.record.title, "asc");
+				if (titleCmp !== 0) return titleCmp;
+			}
+			return a.index - b.index;
+		});
+		if (pageArrayCtor && pageArrayCtor !== Array) try {
+			const out = new pageArrayCtor(rows.length);
+			for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+			return out;
+		} catch {}
+		const out = new Array(rows.length);
+		for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+		return out;
+	}
+	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
+	var defaultRegistry = createSortRegistry(BUILT_IN_SORT_OPTIONS);
+	var patchedListSectionCtors = new WeakMap();
+	var originalSortOptionsByFilters = new WeakMap();
+	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
+	var wrapForPage = (fn, pageWin) => {
+		const exp = globalThis.exportFunction;
+		if (typeof exp === "function") try {
+			return exp(fn, pageWin);
+		} catch {}
+		return fn;
+	};
+	function findListFiltersVm(rootVm) {
+		const seen = new Set();
+		const stack = rootVm ? [rootVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$options?._componentTag === "list-filters") return vm;
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return null;
+	}
+	function findListSectionVms(rootVm) {
+		const found = [];
+		const seen = new Set();
+		const stack = rootVm ? [rootVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$options?._componentTag === "list-section") found.push(vm);
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return found;
+	}
+	function findSortSelectVm(filtersVm) {
+		const el = filtersVm?.$el;
+		if (el && typeof el.querySelector === "function") {
+			const selectEl = el.querySelector("input[placeholder=\"Sort\"]")?.closest?.(".el-select");
+			const vm = getVueInstance(selectEl);
+			if (vm) return vm;
+		}
+		const seen = new Set();
+		const stack = filtersVm ? [filtersVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$attrs?.placeholder === "Sort" || vm.$props?.placeholder === "Sort") return vm;
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return null;
+	}
+	function sortMapsEqual(a, b) {
+		const aKeys = Object.keys(a);
+		const bKeys = Object.keys(b);
+		if (aKeys.length !== bKeys.length) return false;
+		for (let i = 0; i < aKeys.length; i++) {
+			const key = aKeys[i];
+			if (key !== bKeys[i] || a[key] !== b[key]) return false;
+		}
+		return true;
+	}
+	function buildPageObject(entries, pageWin) {
+		const out = new (pageWin?.Object && pageWin.Object !== Object ? pageWin.Object : Object)();
+		for (const label of Object.keys(entries)) out[label] = entries[label];
+		return out;
+	}
+	function refreshSortSelectLabel(filtersVm) {
+		const sync = () => {
+			const selectVm = findSortSelectVm(filtersVm);
+			if (selectVm && typeof selectVm.setSelected === "function") try {
+				selectVm.setSelected();
+			} catch {}
+		};
+		if (typeof filtersVm?.$nextTick === "function") try {
+			filtersVm.$nextTick(wrapForPage(sync, getPageWin()));
+			return;
+		} catch {}
+		sync();
+	}
+	function patchListSectionCtor(sectionVm, hook, pageWin) {
+		const ctor = sectionVm?.constructor;
+		const computed = ctor?.options?.computed;
+		if (!ctor || !computed || typeof computed.listEntries !== "function") return null;
+		let entry = patchedListSectionCtors.get(ctor);
+		if (!entry) {
+			const origFn = computed.listEntries;
+			const newEntry = {
+				origFn,
+				wrappedFn: origFn,
+				activeHook: hook
+			};
+			const wrappedFn = wrapForPage(function() {
+				return newEntry.activeHook ? newEntry.activeHook(this, newEntry.origFn) : newEntry.origFn.call(this);
+			}, pageWin);
+			newEntry.wrappedFn = wrappedFn;
+			computed.listEntries = wrappedFn;
+			patchedListSectionCtors.set(ctor, newEntry);
+			entry = newEntry;
+		} else entry.activeHook = hook;
+		const watcher = sectionVm?._computedWatchers?.listEntries;
+		if (watcher && watcher.getter !== entry.wrappedFn) watcher.getter = entry.wrappedFn;
+		return entry;
+	}
+	function ensureExtrasLoaded(rootVm, requestedForList) {
+		const store = rootVm?.$store;
+		const listKey = store?.state?.medialist?.currentList;
+		const loaded = listKey ? store?.state?.medialist?.lazyLoaded?.extras?.[listKey] : false;
+		const loading = listKey ? store?.state?.medialist?.lazyLoading?.extras?.[listKey] : false;
+		const dedupeKey = typeof listKey === "string" && listKey ? listKey : "__current__";
+		if (loaded || loading || requestedForList.has(dedupeKey)) return;
+		if (typeof rootVm?.fetchListExtras === "function") {
+			requestedForList.add(dedupeKey);
+			try {
+				rootVm.fetchListExtras();
+			} catch {}
+		}
+	}
+	function setupListSort(ctx, opts) {
+		const registry = opts?.registry ?? defaultRegistry;
+		const isEnabled = opts?.isEnabled ?? (() => true);
+		const debugLog = (...args) => opts?.debugLog?.(...args);
+		ctx.onRoute(USER_LIST_RE, (rc) => {
+			if (!isEnabled()) return;
+			const pageWin = getPageWin();
+			const pageArrayCtor = pageWin?.Array && pageWin.Array !== Array ? pageWin.Array : Array;
+			const requestedExtras = new Set();
+			const patchedEntries = new Set();
+			let patchedFiltersVm = null;
+			let activeRootVm = null;
+			let cleanedUp = false;
+			const sortHook = (sectionVm, origFn) => {
+				const sortKey = typeof sectionVm?.sort === "string" ? sectionVm.sort : "";
+				const def = registry.get(sortKey);
+				if (!def || def.native) return origFn.call(sectionVm);
+				if (def.needsExtras && activeRootVm) ensureExtrasLoaded(activeRootVm, requestedExtras);
+				const filtered = sectionVm?.filteredEntries;
+				return sortEntryIds(Array.isArray(filtered) || filtered && typeof filtered.length === "number" ? filtered : [], def, sectionVm?.$store ?? activeRootVm?.$store, pageArrayCtor);
+			};
+			const syncVueBindings = () => {
+				if (cleanedUp || rc.signal.aborted || !isEnabled()) return;
+				const rootVm = getVueInstance(document.querySelector(".medialist"));
+				if (!rootVm) return;
+				activeRootVm = rootVm;
+				const filtersVm = findListFiltersVm(rootVm);
+				if (filtersVm && filtersVm.sortOptions && typeof filtersVm.sortOptions === "object") {
+					if (!originalSortOptionsByFilters.has(filtersVm)) {
+						originalSortOptionsByFilters.set(filtersVm, filtersVm.sortOptions);
+						debugLog("Captured native sortOptions on list-filters");
+					}
+					const desired = registry.buildDropdownMap();
+					if (patchedFiltersVm !== filtersVm || !sortMapsEqual(filtersVm.sortOptions, desired)) {
+						filtersVm.sortOptions = buildPageObject(desired, pageWin);
+						patchedFiltersVm = filtersVm;
+						refreshSortSelectLabel(filtersVm);
+						debugLog("Applied extended sort options:", Object.keys(desired).length);
+					}
+				}
+				const sections = findListSectionVms(rootVm);
+				for (const sec of sections) {
+					const entry = patchListSectionCtor(sec, sortHook, pageWin);
+					if (entry) patchedEntries.add(entry);
+				}
+			};
+			const resetSortIfCustom = (rootVm) => {
+				if (!rootVm) return;
+				const current = typeof rootVm.sort === "string" ? rootVm.sort : "";
+				if (!current) return;
+				const def = registry.get(current);
+				if (def && !def.native) {
+					const fallback = registry.getFallbackKey(current);
+					try {
+						rootVm.sort = fallback;
+						debugLog(`Reset custom sort "${current}" back to "${fallback}"`);
+					} catch {}
+				}
+			};
+			const teardown = () => {
+				if (cleanedUp) return;
+				cleanedUp = true;
+				if (ctx.signal.aborted) resetSortIfCustom(activeRootVm);
+				if (patchedFiltersVm) {
+					const orig = originalSortOptionsByFilters.get(patchedFiltersVm);
+					if (orig) try {
+						patchedFiltersVm.sortOptions = orig;
+						refreshSortSelectLabel(patchedFiltersVm);
+					} catch {}
+					patchedFiltersVm = null;
+				}
+				for (const entry of patchedEntries) if (entry.activeHook === sortHook) entry.activeHook = null;
+				patchedEntries.clear();
+			};
+			rc.ready(syncVueBindings);
+			rc.onBodyMutation(syncVueBindings);
+			rc.onCleanup(teardown);
+		});
+	}
+	defineModule({
+		id: "listSort",
+		key: "listSortEnabled",
+		section: "AniList Enhancements",
+		layer: "feature",
+		requiresReload: false,
+		title: "Extended List Sort Options",
+		help: "Show sort direction indicators in the list sort dropdown and add reverse sorting for every built-in AniList sort option.",
+		debug: {
+			label: "List Sort",
+			title: "List Sort Debug",
+			help: "Log sort dropdown patching, custom sort fallback resets, and lazy extra loads."
+		},
+		setup(ctx) {
+			setupListSort(ctx, { debugLog: (...args) => ctx.log.debug(...args) });
 		}
 	});
 	var RateLimiter = class {
