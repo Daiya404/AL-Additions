@@ -14,6 +14,10 @@ const BUMP_KEYWORDS = new Set([
 const SEMVER_RE =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 
+const README_PATH = 'README.md';
+// Matches the "| **Version** | x.y.z ([changelog](...)) |" table row
+const README_VERSION_RE = /^(\|[ \t]*\*\*Version\*\*[ \t]*\| )([^|\r\n]*)\|/m;
+
 if (process.argv.length > 3) {
   console.error('Usage: node scripts/bump.mjs [patch|minor|major|prepatch|preminor|premajor|prerelease|<semver>]');
   process.exit(1);
@@ -48,12 +52,33 @@ function runTscCheck() {
   runNpm(['exec', '--', 'tsc', '--noEmit']);
 }
 
+function updateReadmeVersion(version) {
+  const readme = fs.readFileSync(README_PATH, 'utf8');
+  fs.writeFileSync(
+    README_PATH,
+    readme.replace(README_VERSION_RE, (_, label, cell) => {
+      const updated = cell.trimEnd().replace(/^\S+/, () => version);
+      // Keep the table columns aligned
+      return `${label}${updated.padEnd(cell.length - 1)} |`;
+    })
+  );
+  console.log(`Updated ${README_PATH} to v${version}`);
+}
+
+// Fail before bumping anything if the README row is missing
+if (!README_VERSION_RE.test(fs.readFileSync(README_PATH, 'utf8'))) {
+  console.error(`Could not find the Version row in ${README_PATH}.`);
+  process.exit(1);
+}
+
 runTscCheck();
 runNpm(['test']);
 runNpm(['version', target, '--no-git-tag-version']);
 
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const newVersion = pkg.version;
+
+updateReadmeVersion(newVersion);
 
 console.log(`\nBuilding v${newVersion}...`);
 runNpm(['run', 'build']);
