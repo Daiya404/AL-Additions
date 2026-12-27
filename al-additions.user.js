@@ -11011,16 +11011,16 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 	});
 	var CFG = {
-		lazyMedia: false,
-		rowSkipping: false,
-		coalesceObservers: false,
+		lazyMedia: true,
+		rowSkipping: true,
+		coalesceObservers: true,
 		observerBatchMs: 80,
 		gqlTtl: 15e3,
 		gqlStaleTtl: 3e5,
 		gqlMaxBytes: 67108864,
 		gqlMaxEntryBytes: 25165824,
 		prefetch: true,
-		earlyStart: false,
+		earlyStart: true,
 		prefetchMaxPerMin: 12,
 		prefetchDwellMs: 200,
 		learnWindowMs: 8e3,
@@ -13210,6 +13210,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var learned = new Map();
 	var ROUTES_KEY = "routes:v4";
 	var ROUTES_TTL = 2592e6;
+	var defaultRouteFlags = () => ({
+		gqlCache: CFG.gqlTtl > 0,
+		workerCache: true,
+		prefetch: CFG.prefetch,
+		earlyStart: CFG.earlyStart
+	});
+	var routeFlags = defaultRouteFlags();
 	var routesDisposed = false;
 	var routeTimers = null;
 	var persistDebounced = null;
@@ -13233,8 +13240,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		for (const cancel of pendingAutoPrefetchCancels) cancel();
 		pendingAutoPrefetchCancels.clear();
 	}
-	function initRoutes(timers) {
+	function initRoutes(timers, flags) {
 		routesDisposed = false;
+		if (flags) routeFlags = {
+			...defaultRouteFlags(),
+			...flags
+		};
 		if (timers) {
 			persistDebounced?.cancel();
 			routeTimers = timers;
@@ -13250,6 +13261,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		dwellCancel = null;
 		clearPendingAutoPrefetchTimers();
 		if (disposeTimers) {
+			routeFlags = defaultRouteFlags();
 			routeTimers = null;
 			persistDebounced = null;
 			learned.clear();
@@ -13307,7 +13319,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	function rememberQuery(desc, parsed) {
 		refreshLearning();
-		if (!(CFG.prefetch || CFG.earlyStart) || !learning.route) return;
+		if (!routeFlags.gqlCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learning.route) return;
 		if (!learning.started) learning.started = Date.now();
 		if (Date.now() - learning.started > CFG.learnWindowMs) return;
 		if (learning.reqs.length >= CFG.learnMaxReqs) return;
@@ -13374,7 +13386,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var stamps = [];
 	function replayRoute(known, route, yielded) {
-		if (routesDisposed || yielded()) return 0;
+		if (routesDisposed || !routeFlags.gqlCache || yielded()) return 0;
 		let sent = 0;
 		for (const request of known.reqs) {
 			let parsed;
@@ -13412,7 +13424,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var triggerEarlyStart = (yielded) => {
 		attempt(() => {
-			if (routesDisposed || navigator.connection?.saveData) return;
+			if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache || navigator.connection?.saveData) return;
 			const route = here();
 			const known = route && learned.get(route.shape);
 			if (known) stats.earlyStarts += replayRoute(known, route, yielded);
@@ -13421,7 +13433,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var prefetched = new Map();
 	onCacheClear(() => prefetched.clear());
 	function prefetchFor(anchor, yielded) {
-		if (routesDisposed || yielded() || coreHooks?.isPrefetchSuppressed()) return;
+		if (routesDisposed || !routeFlags.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return;
 		const now = Date.now();
 		if (doc.hidden || now < pausedUntil || navigator.connection?.saveData) return;
 		let url;
@@ -13433,6 +13445,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (url.origin !== win.location.origin) return;
 		const listMatch = url.pathname.match(/^\/(?:user\/([^/]+)\/)?(animelist|mangalist)/i);
 		if (listMatch) {
+			if (!routeFlags.workerCache) return;
 			const targetUser = (listMatch[1] ? safeDecodeURIComponent(listMatch[1]) : "") || getLocalUsername();
 			const listType = listMatch[2].toLowerCase() === "mangalist" ? "MANGA" : "ANIME";
 			const myId = coreSession?.peek().userId || 0;
@@ -13440,6 +13453,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (userId || targetUser) prefetchWorkerList(listType, userId, targetUser || void 0, yielded);
 			return;
 		}
+		if (!routeFlags.gqlCache) return;
 		const route = parseRoute(url.pathname, url.search);
 		if (!route || route.static) return;
 		const known = learned.get(route.shape);
@@ -13474,7 +13488,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 	}
 	function canRunAutoPrefetch(yielded) {
-		if (routesDisposed || !CFG.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
+		if (routesDisposed || !routeFlags.prefetch || !routeFlags.workerCache || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
 		const now = Date.now();
 		if (doc.hidden || now < pausedUntil || navigator.connection?.saveData) return false;
 		if (win.location.pathname.toLowerCase().includes("/compare")) return false;
@@ -13520,7 +13534,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			cancel = routeTimers.timeout(() => {
 				settled = true;
 				pendingAutoPrefetchCancels.delete(cancel);
-				if (routesDisposed || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
+				if (routesDisposed || !routeFlags.workerCache || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
 				attempt(() => prefetchWorkerList(type, userId, userName, yielded));
 			}, delay);
 			if (!settled) pendingAutoPrefetchCancels.add(cancel);
@@ -13577,6 +13591,59 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		requiresReload: true,
 		title: "AniList Fast Load",
 		help: "Performance optimizer: lazy media, off-screen row skipping, observer coalescing, safe GraphQL cache/de-duplication with stale fallback, navigation prefetch and early request start.",
+		options: [
+			{
+				key: "fastLoadGqlCache",
+				type: "toggle",
+				def: true,
+				title: "Cache Site API Requests",
+				help: "Temporarily caches AniList's own page requests (15 s fresh, 5 min fallback on errors) and merges duplicate requests sent at the same time."
+			},
+			{
+				key: "fastLoadWorkerCache",
+				type: "toggle",
+				def: true,
+				title: "Cache User List Loads",
+				help: "Caches and deduplicates AniList's background list loading (Anime/Manga lists bypass normal page requests)."
+			},
+			{
+				key: "fastLoadPrefetch",
+				type: "toggle",
+				def: true,
+				dependsOnAny: ["fastLoadGqlCache", "fastLoadWorkerCache"],
+				title: "Preload Next Pages",
+				help: "Quietly preloads pages when you hover over links and warms Anime/Manga lists in the background while viewing a profile. Requires at least one cache option above."
+			},
+			{
+				key: "fastLoadEarlyStart",
+				type: "toggle",
+				def: true,
+				dependsOn: ["fastLoadGqlCache"],
+				title: "Start Page Requests Earlier",
+				help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires Cache Site API Requests."
+			},
+			{
+				key: "fastLoadLazyMedia",
+				type: "toggle",
+				def: true,
+				title: "Lazy Media Loading",
+				help: "Delays loading off-screen images, iframes, and videos until you scroll near them."
+			},
+			{
+				key: "fastLoadRowSkipping",
+				type: "toggle",
+				def: true,
+				title: "Skip Off-Screen List & Feed Rows",
+				help: "Avoids rendering rows far above or below your screen in long lists and activity feeds so scrolling and opening pages feel lighter."
+			},
+			{
+				key: "fastLoadCoalesceObservers",
+				type: "toggle",
+				def: true,
+				title: "Batch Page-Change Watchers",
+				help: "Groups rapid bursts of page DOM updates into a single pass every 80 ms to cut CPU spikes during navigation and list renders."
+			}
+		],
 		debug: {
 			label: "Fast Load",
 			title: "Fast Load Debug",
@@ -13616,6 +13683,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				ctx.log.warn("Built-in Fast Load skipped: the standalone AniList Fast Load script is already running. Uninstall it to use the built-in version.");
 				return;
 			}
+			const gqlCacheOn = Boolean(ctx.get("fastLoadGqlCache")) && CFG.gqlTtl > 0;
+			const workerCacheOn = Boolean(ctx.get("fastLoadWorkerCache"));
+			const prefetchOn = Boolean(ctx.get("fastLoadPrefetch")) && (gqlCacheOn || workerCacheOn);
+			const earlyStartOn = Boolean(ctx.get("fastLoadEarlyStart")) && gqlCacheOn;
+			const lazyMediaOn = Boolean(ctx.get("fastLoadLazyMedia")) && CFG.lazyMedia;
+			const rowSkippingOn = Boolean(ctx.get("fastLoadRowSkipping")) && CFG.rowSkipping;
+			const coalesceObserversOn = Boolean(ctx.get("fastLoadCoalesceObservers")) && CFG.coalesceObservers;
 			win.__ALA_FAST_LOAD__ = "0.4.3";
 			builtInRunning = true;
 			setCoreHooks(ctx.hooks);
@@ -13625,8 +13699,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			initRoutes({
 				timeout: ctx.timeout,
 				debounce: ctx.debounce
+			}, {
+				gqlCache: gqlCacheOn,
+				workerCache: workerCacheOn,
+				prefetch: prefetchOn,
+				earlyStart: earlyStartOn
 			});
-			ctx.hooks.registerCacheBridge({
+			if (gqlCacheOn || workerCacheOn) ctx.hooks.registerCacheBridge({
 				getGqlStore: () => store,
 				getRpcCache: () => rpcCache,
 				getRpcInflight: () => rpcInflight,
@@ -13693,7 +13772,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				}
 				inflight.clear();
 			});
-			if (CFG.gqlTtl > 0 && typeof win.fetch === "function") {
+			if (gqlCacheOn && typeof win.fetch === "function") {
 				uninstallFetch = installGraphQLLayer(yielded);
 				releaseFetchOwner = ctx.hooks.markFetchOwner(true);
 				ctx.onCleanup(() => {
@@ -13702,32 +13781,36 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					releaseFetchOwner?.();
 					releaseFetchOwner = null;
 				});
+			}
+			if (workerCacheOn) {
 				const unhookWorker = attempt(() => hookWorker(yielded));
 				if (unhookWorker) ctx.onCleanup(unhookWorker);
 			}
-			if (CFG.coalesceObservers) {
+			if (coalesceObserversOn) {
 				const undoObservers = attempt(installObserverCoalescing);
 				if (undoObservers) ctx.onCleanup(undoObservers);
 			}
-			if (CFG.lazyMedia) {
+			if (lazyMediaOn) {
 				const undoLazyMedia = attempt(installLazyMedia);
 				if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
 			}
-			if (CFG.rowSkipping) {
+			if (rowSkippingOn) {
 				const undoRowSkipping = attempt(() => installRowSkipping({
 					addStyle: ctx.addStyle,
 					listen: ctx.listen
 				}));
 				if (undoRowSkipping) ctx.onCleanup(undoRowSkipping);
 			}
-			if (CFG.earlyStart) {
+			if (earlyStartOn) {
 				loadRoutes();
 				triggerEarlyStart(yielded);
 				navListeners.push(() => triggerEarlyStart(yielded));
-			} else if (CFG.prefetch) loadRoutes();
-			if (CFG.prefetch) {
-				navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
-				ctx.ready(() => scheduleAutoPrefetch(yielded, 1e3));
+			} else if (prefetchOn && gqlCacheOn) loadRoutes();
+			if (prefetchOn) {
+				if (workerCacheOn) {
+					navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
+					ctx.ready(() => scheduleAutoPrefetch(yielded, 1e3));
+				}
 				installPointerPrefetch(yielded, ctx.listen, ctx.timeout);
 			}
 			ctx.onCleanup(() => {

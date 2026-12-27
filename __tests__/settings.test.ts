@@ -291,13 +291,20 @@ describe('Settings: Legacy Key Parity & Registry Guarantees', () => {
     expect(addedKeys).toEqual([
       'compareViewCovers',
       'debug',
+      'fastLoadCoalesceObservers',
+      'fastLoadEarlyStart',
+      'fastLoadGqlCache',
+      'fastLoadLazyMedia',
+      'fastLoadPrefetch',
+      'fastLoadRowSkipping',
+      'fastLoadWorkerCache',
       'fuzzySearchEnabled',
       'fuzzySearchMedia',
       'fuzzySearchPeople',
       'fuzzySearchUserList',
       'manualOverridesEnabled'
     ]);
-    expect(INITIAL_REGISTERED_KEYS).toHaveLength(34);
+    expect(INITIAL_REGISTERED_KEYS).toHaveLength(41);
     expect(ROWS.compareViewCovers).toMatchObject({ type: 'toggle', def: true });
     expect(ROWS.fuzzySearchEnabled).toMatchObject({ type: 'toggle', def: false });
     expect(ROWS.fuzzySearchMedia).toMatchObject({ type: 'toggle', def: false });

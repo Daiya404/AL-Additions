@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
 import { bootModuleForTest, runMigrations } from '../src/core/registry';
 import { CoreHooks } from '../src/core/bus';
-import { Settings } from '../src/settings/settings';
+import { Settings, ROWS } from '../src/settings/settings';
 import { store as gmStore } from '../src/utils/helpers';
 import { AniList } from '../src/api/anilist';
 import { bootModuleForTest as _boot, disposeFeature, runMigrations as _runMig } from '../src/core/registry';
@@ -1245,6 +1245,7 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     });
 
     it('restores DOM prototypes, styles, globals, fetch, and Worker on cleanup and re-boots cleanly', async () => {
+      disposeFeature('fastLoad');
       const origCreate = Document.prototype.createElement;
       const origInsert = Element.prototype.insertAdjacentHTML;
       const origInnerDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
@@ -1643,7 +1644,8 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       }
     });
 
-    it('BUG-24: installLazyMedia avoids double-wrapping doc.createElement and restores prototype inheritance cleanly', () => {
+    it('BUG-24: installLazyMedia avoids double-wrapping doc.createElement and restores prototype inheritance cleanly', async () => {
+      disposeFeature('fastLoad');
       const origProtoCreate = Document.prototype.createElement;
       expect(Object.prototype.hasOwnProperty.call(document, 'createElement')).toBe(false);
 
@@ -1669,6 +1671,8 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(postImg.decoding).not.toBe('async');
       } finally {
         Document.prototype.createElement = origProtoCreate;
+        window.fetch = ((...args: any[]) => mockNativeFetch(...args)) as any;
+        await _boot('fastLoad');
       }
     });
 
@@ -2173,6 +2177,190 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         unsubGql();
         (window as any).Worker = origWorker;
         vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('Sub-Switch Toggles & Gating', () => {
+    const ALL_SUB_KEYS = [
+      'fastLoadGqlCache',
+      'fastLoadWorkerCache',
+      'fastLoadPrefetch',
+      'fastLoadEarlyStart',
+      'fastLoadLazyMedia',
+      'fastLoadRowSkipping',
+      'fastLoadCoalesceObservers'
+    ] as const;
+
+    const setFlags = (overrides: Partial<Record<(typeof ALL_SUB_KEYS)[number], boolean>>) => {
+      for (const k of ALL_SUB_KEYS) {
+        Settings.set(k, overrides[k] ?? true);
+      }
+    };
+
+    const rebootWith = async (overrides: Partial<Record<(typeof ALL_SUB_KEYS)[number], boolean>>) => {
+      disposeFeature('fastLoad');
+      setFlags(overrides);
+      await _boot('fastLoad');
+    };
+
+    it('registers all 7 sub-switches defaulting to true with expected sibling dependencies', () => {
+      for (const k of ALL_SUB_KEYS) {
+        expect(ROWS[k], `missing ROWS[${k}]`).toBeDefined();
+        expect(ROWS[k].type).toBe('toggle');
+        expect(ROWS[k].def).toBe(true);
+      }
+      expect(ROWS.fastLoadPrefetch.dependsOnAny).toEqual(['fastLoadGqlCache', 'fastLoadWorkerCache']);
+      expect(ROWS.fastLoadEarlyStart.dependsOn).toEqual(['fastLoadGqlCache']);
+    });
+
+    it('decouples Worker RPC caching from GraphQL fetch caching', async () => {
+      const origWorker = (window as any).Worker;
+      const origFetch = window.fetch;
+      const markSpy = vi.spyOn(CoreHooks, 'markFetchOwner');
+      const createdWorkers: any[] = [];
+      class FakeWorker extends EventTarget {
+        postMessage = vi.fn();
+        terminate = vi.fn();
+        constructor(_url: string) {
+          super();
+          createdWorkers.push(this);
+        }
+      }
+
+      try {
+        // gqlCache off + workerCache on: fetch stays unwrapped, Worker hooks, bridge registers.
+        (window as any).Worker = FakeWorker;
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+        markSpy.mockClear();
+
+        await rebootWith({ fastLoadGqlCache: false, fastLoadWorkerCache: true });
+
+        expect(window.fetch).toBe(baseFetch);
+        expect(markSpy).not.toHaveBeenCalledWith(true);
+        expect(CoreHooks.getCacheBridge()).not.toBeNull();
+        expect((window as any).Worker).not.toBe(FakeWorker);
+
+        // gqlCache on + workerCache off: fetch wraps, markFetchOwner(true) called, Worker stays unhooked.
+        (window as any).Worker = FakeWorker;
+        window.fetch = baseFetch as any;
+        markSpy.mockClear();
+
+        await rebootWith({ fastLoadGqlCache: true, fastLoadWorkerCache: false });
+
+        expect(window.fetch).not.toBe(baseFetch);
+        expect(markSpy).toHaveBeenCalledWith(true);
+        expect(CoreHooks.getCacheBridge()).not.toBeNull();
+        expect((window as any).Worker).toBe(FakeWorker);
+
+        // Worker list prefetch is skipped when workerCache is off.
+        const anchor = document.createElement('a');
+        anchor.href = 'https://anilist.co/user/Alice/animelist';
+        prefetchFor(anchor, () => false);
+        expect(createdWorkers).toHaveLength(0);
+      } finally {
+        markSpy.mockRestore();
+        (window as any).Worker = origWorker;
+        window.fetch = origFetch;
+        await rebootWith({});
+      }
+    });
+
+    it('skips cache bridge and prefetch listeners when disabled or when both caches are off', async () => {
+      const origWorker = (window as any).Worker;
+      const origFetch = window.fetch;
+      const addSpy = vi.spyOn(document, 'addEventListener');
+      class FakeWorker extends EventTarget {
+        postMessage = vi.fn();
+        terminate = vi.fn();
+      }
+
+      try {
+        (window as any).Worker = FakeWorker;
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+
+        addSpy.mockClear();
+        await rebootWith({ fastLoadGqlCache: false, fastLoadWorkerCache: false });
+
+        expect(CoreHooks.getCacheBridge()).toBeNull();
+        expect(window.fetch).toBe(baseFetch);
+        expect((window as any).Worker).toBe(FakeWorker);
+        expect(addSpy.mock.calls.some(([type]) => type === 'pointerover' || type === 'pointerdown')).toBe(false);
+
+        addSpy.mockClear();
+        await rebootWith({ fastLoadPrefetch: false });
+
+        expect(addSpy.mock.calls.some(([type]) => type === 'pointerover' || type === 'pointerdown')).toBe(false);
+      } finally {
+        addSpy.mockRestore();
+        (window as any).Worker = origWorker;
+        window.fetch = origFetch;
+        await rebootWith({});
+      }
+    });
+
+    it('gates lazyMedia, rowSkipping, coalesceObservers, and earlyStart individually', async () => {
+      disposeFeature('fastLoad');
+      const origMO = window.MutationObserver;
+      const origCreate = Document.prototype.createElement;
+      const origFetch = window.fetch;
+      const routesKey = 'ala_mod_fastLoad_routes:v4';
+      const seededRoute = {
+        'anime/': {
+          t: Date.now(),
+          id: 1,
+          static: false,
+          reqs: [
+            {
+              url: 'https://graphql.anilist.co',
+              body: JSON.stringify({ query: 'query ($id: Int) { Media(id: $id) { id } }', variables: { id: 1 } }),
+              headers: { 'content-type': 'application/json' },
+              auth: false
+            }
+          ]
+        }
+      };
+
+      try {
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+        history.replaceState({}, '', '/anime/1/Test');
+        gmStore.set(routesKey, seededRoute);
+
+        await rebootWith({
+          fastLoadLazyMedia: false,
+          fastLoadRowSkipping: false,
+          fastLoadCoalesceObservers: false,
+          fastLoadEarlyStart: false
+        });
+
+        expect(Document.prototype.createElement).toBe(origCreate);
+        expect(window.MutationObserver).toBe(origMO);
+        const offStyles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
+        expect(offStyles.some((txt) => txt.includes('content-visibility: auto'))).toBe(false);
+        expect(baseFetch).not.toHaveBeenCalled();
+
+        await rebootWith({
+          fastLoadLazyMedia: true,
+          fastLoadRowSkipping: true,
+          fastLoadCoalesceObservers: true,
+          fastLoadEarlyStart: true
+        });
+        await flushAsync();
+
+        expect(Document.prototype.createElement).not.toBe(origCreate);
+        expect(window.MutationObserver).not.toBe(origMO);
+        const onStyles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
+        expect(onStyles.some((txt) => txt.includes('content-visibility: auto'))).toBe(true);
+        expect(baseFetch).toHaveBeenCalled();
+      } finally {
+        gmStore.del(routesKey);
+        learned.clear();
+        history.replaceState({}, '', '/');
+        window.fetch = origFetch;
+        await rebootWith({});
       }
     });
   });

@@ -1,8 +1,8 @@
 /** Runtime tuning knobs for FastLoad DOM optimizers, caches (ms / bytes), and prefetching. */
 export const CFG = {
-  lazyMedia: false,
-  rowSkipping: false,
-  coalesceObservers: false,
+  lazyMedia: true,
+  rowSkipping: true,
+  coalesceObservers: true,
   observerBatchMs: 80,
 
   gqlTtl: 15_000,
@@ -11,7 +11,7 @@ export const CFG = {
   gqlMaxEntryBytes: 24 * 1024 * 1024,
 
   prefetch: true,
-  earlyStart: false,
+  earlyStart: true,
   prefetchMaxPerMin: 12,
   prefetchDwellMs: 200,
   learnWindowMs: 8_000,

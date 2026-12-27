@@ -122,6 +122,22 @@ export interface RouteTimerApi {
   debounce: FeatureContext['debounce'];
 }
 
+/** Per-session feature flags controlling route learning, replay, and prefetching. */
+export interface RouteFlags {
+  gqlCache: boolean;
+  workerCache: boolean;
+  prefetch: boolean;
+  earlyStart: boolean;
+}
+
+const defaultRouteFlags = (): RouteFlags => ({
+  gqlCache: CFG.gqlTtl > 0,
+  workerCache: true,
+  prefetch: CFG.prefetch,
+  earlyStart: CFG.earlyStart
+});
+
+let routeFlags: RouteFlags = defaultRouteFlags();
 let routesDisposed = false;
 let routeTimers: RouteTimerApi | null = null;
 let persistDebounced: DebouncedFn<() => void> | null = null;
@@ -149,9 +165,13 @@ function clearPendingAutoPrefetchTimers(): void {
 /**
  * Initializes route state and binds tracked `FeatureContext` timer utilities.
  * @param timers Optional timeout/debounce helpers that auto-cancel on disposal.
+ * @param flags Optional per-session flags overriding `CFG` defaults without mutating module state.
  */
-export function initRoutes(timers?: RouteTimerApi): void {
+export function initRoutes(timers?: RouteTimerApi, flags?: Partial<RouteFlags>): void {
   routesDisposed = false;
+  if (flags) {
+    routeFlags = { ...defaultRouteFlags(), ...flags };
+  }
   if (timers) {
     persistDebounced?.cancel();
     routeTimers = timers;
@@ -172,6 +192,7 @@ export function cleanupRoutes(disposeTimers = false): void {
   dwellCancel = null;
   clearPendingAutoPrefetchTimers();
   if (disposeTimers) {
+    routeFlags = defaultRouteFlags();
     routeTimers = null;
     persistDebounced = null;
     learned.clear();
@@ -233,7 +254,7 @@ export function refreshLearning() {
  */
 export function rememberQuery(desc: any, parsed: any) {
   refreshLearning();
-  if (!(CFG.prefetch || CFG.earlyStart) || !learning.route) return;
+  if (!routeFlags.gqlCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learning.route) return;
   if (!learning.started) learning.started = Date.now();
   if (Date.now() - learning.started > CFG.learnWindowMs) return;
   if (learning.reqs.length >= CFG.learnMaxReqs) return;
@@ -305,7 +326,7 @@ const stamps: number[] = [];
  * @returns Count of replay fetches dispatched.
  */
 export function replayRoute(known: any, route: any, yielded: () => boolean) {
-  if (routesDisposed || yielded()) return 0;
+  if (routesDisposed || !routeFlags.gqlCache || yielded()) return 0;
   let sent = 0;
   for (const request of known.reqs) {
     let parsed;
@@ -351,7 +372,7 @@ export function replayRoute(known: any, route: any, yielded: () => boolean) {
  */
 export const triggerEarlyStart = (yielded: () => boolean) => {
   attempt(() => {
-    if (routesDisposed || (navigator as any).connection?.saveData) return;
+    if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache || (navigator as any).connection?.saveData) return;
     const route = here();
     const known = route && learned.get(route.shape);
     if (known) stats.earlyStarts += replayRoute(known, route, yielded);
@@ -368,7 +389,7 @@ onCacheClear(() => prefetched.clear());
  * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
  */
 export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
-  if (routesDisposed || yielded() || coreHooks?.isPrefetchSuppressed()) return;
+  if (routesDisposed || !routeFlags.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return;
   const now = Date.now();
   if (doc.hidden || now < pausedUntil || (navigator as any).connection?.saveData) return;
 
@@ -382,6 +403,7 @@ export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
 
   const listMatch = url.pathname.match(/^\/(?:user\/([^/]+)\/)?(animelist|mangalist)/i);
   if (listMatch) {
+    if (!routeFlags.workerCache) return;
     const decodedUser = listMatch[1] ? safeDecodeURIComponent(listMatch[1]) : '';
     const targetUser = decodedUser || getLocalUsername();
     const listType = listMatch[2].toLowerCase() === 'mangalist' ? 'MANGA' : 'ANIME';
@@ -394,6 +416,8 @@ export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
     }
     return;
   }
+
+  if (!routeFlags.gqlCache) return;
 
   const route = parseRoute(url.pathname, url.search);
   if (!route || route.static) return;
@@ -436,7 +460,7 @@ export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
 }
 
 function canRunAutoPrefetch(yielded: () => boolean): boolean {
-  if (routesDisposed || !CFG.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
+  if (routesDisposed || !routeFlags.prefetch || !routeFlags.workerCache || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
   const now = Date.now();
   if (doc.hidden || now < pausedUntil || (navigator as any).connection?.saveData) return false;
   // Skip `/compare` routes where AniList loads heavier multi-user list-comparison payloads.
@@ -509,7 +533,7 @@ export function autoPrefetchListsForCurrentRoute(yielded: () => boolean) {
       settled = true;
       pendingAutoPrefetchCancels.delete(cancel);
       // Abort if the user navigated away before the staggered delay elapsed.
-      if (routesDisposed || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
+      if (routesDisposed || !routeFlags.workerCache || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
       attempt(() => prefetchWorkerList(type, userId, userName, yielded));
     }, delay);
     if (!settled) pendingAutoPrefetchCancels.add(cancel);
