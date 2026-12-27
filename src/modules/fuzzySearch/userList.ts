@@ -128,6 +128,17 @@ interface PatchedListSectionEntry {
 
 const patchedListSectionCtors = new WeakMap<object, PatchedListSectionEntry>();
 
+type RootFilteredEntriesFn = (this: any) => any[];
+type RootFilteredEntriesHook = (rootVm: any, origFn: RootFilteredEntriesFn) => any[];
+
+interface PatchedRootRandomEntry {
+  origFn: RootFilteredEntriesFn;
+  wrappedFn: RootFilteredEntriesFn;
+  activeHook: RootFilteredEntriesHook | null;
+}
+
+const patchedRootVms = new WeakMap<object, PatchedRootRandomEntry>();
+
 const getPageWin = (): any => (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
 
 // Under Firefox Xray vision, Vue attaches `__vue__` on the unwrapped page DOM element (`wrappedJSObject`).
@@ -219,6 +230,7 @@ export function setupUserListFuzzySearch(
     let mutatingOwnDom = false;
     let activeRootVm: any = null;
     let activeCtorEntry: PatchedListSectionEntry | null = null;
+    let activeRandomEntry: PatchedRootRandomEntry | null = null;
     const patchedSections = new Set<any>();
     let fuzzyState: { rev: number } | null = null;
     let fuzzyStateReactive = false;
@@ -402,6 +414,74 @@ export function setupUserListFuzzySearch(
       return mergeVueEntries(native, nonTitleEntries, sectionVm);
     };
 
+    // AniList's `openRandomEntry()` calls `rootVm.filteredListEntries()`, which samples one
+    // section with native `entryFilters` and bypasses `<list-section>.filteredEntries`.
+    const vueRandomEntriesHook = (rootVm: any, origFn: RootFilteredEntriesFn): any[] => {
+      const native = origFn.call(rootVm);
+      if (rc.signal.aborted || !opts.isEnabled()) return native;
+
+      const titleFilter = rootVm?.entryFilters?.title;
+      if (typeof titleFilter !== 'string') return native;
+      const norm = normalizeSearchText(titleFilter);
+      if (!isQueryableNorm(norm)) return native;
+      if (resolvedQuery !== titleFilter || activeHitIds.size === 0) return native;
+      if (activeCtorEntry && hasStrongNativeMatchInVue(rootVm, titleFilter, activeCtorEntry.origFn)) {
+        return native;
+      }
+
+      const sections = getListSections(rootVm);
+      const allowedListIds = Array.isArray(rootVm?.filteredLists) ? new Set(rootVm.filteredLists) : null;
+      const pageWin = getPageWin();
+      const Arr = pageWin?.Array || Array;
+      const pool = new Arr();
+      const seen = new Set<any>();
+
+      for (const sec of sections) {
+        const secListId = sec?.listId ?? sec?.list?.id;
+        if (allowedListIds && secListId !== undefined && !allowedListIds.has(secListId)) {
+          continue;
+        }
+        let entries: any;
+        try {
+          entries = sec?.filteredEntries;
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(entries)) continue;
+        for (const item of entries) {
+          const key = typeof item === 'number' ? item : extractVueMediaId(item, sec) || item;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          pool.push(item);
+        }
+      }
+
+      return pool.length > 0 ? pool : native;
+    };
+
+    const bindVueRandomEntry = (rootVm: any): void => {
+      if (!rootVm || typeof rootVm.filteredListEntries !== 'function') return;
+      let entry = patchedRootVms.get(rootVm);
+      if (!entry) {
+        // Vue 2 binds methods as own properties on each instance, so patch `rootVm` directly.
+        const origFn = rootVm.filteredListEntries as RootFilteredEntriesFn;
+        const pageWin = getPageWin();
+        const patchedEntry: PatchedRootRandomEntry = {
+          origFn,
+          activeHook: null,
+          wrappedFn: origFn
+        };
+        patchedEntry.wrappedFn = wrapForPage(function (this: any) {
+          return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
+        }, pageWin);
+        rootVm.filteredListEntries = patchedEntry.wrappedFn;
+        patchedRootVms.set(rootVm, patchedEntry);
+        entry = patchedEntry;
+      }
+      entry.activeHook = vueRandomEntriesHook;
+      activeRandomEntry = entry;
+    };
+
     // Patch `<list-section>`'s `filteredEntries` computed getter once per Vue component
     // constructor and swap `entry.activeHook` per route so aborting cleanly restores native behavior.
     const bindVueMedialist = (): boolean => {
@@ -438,6 +518,7 @@ export function setupUserListFuzzySearch(
 
       entry.activeHook = vueFilterHook;
       activeCtorEntry = entry;
+      bindVueRandomEntry(rootVm);
 
       let newlyBound = !vueHookInstalled;
       for (const sec of sections) {
@@ -1038,6 +1119,43 @@ export function setupUserListFuzzySearch(
       }
     };
 
+    // DOM fallback handler for AniList's Random List Entry button when Vue hooks are unavailable.
+    const mediaHrefRe = new RegExp(`^/(?:anime|manga)/\\d+(?:/|$)`, 'i');
+    rc.listen(
+      document,
+      'click',
+      (ev: Event) => {
+        if (vueHookInstalled || rc.signal.aborted || !opts.isEnabled() || activeHits.length === 0) return;
+        const target = ev.target as Element | null;
+        if (!target?.closest('.filters .random-btn')) return;
+
+        const nonEmpty = getSearchInputs().find((inp) => isQueryableNorm(normalizeSearchText(inp.value)));
+        if (!nonEmpty || resolvedQuery !== nonEmpty.value || countVisibleNativeWithStrongMatch(nonEmpty.value)) {
+          return;
+        }
+
+        const seenHrefs = new Set<string>();
+        const hrefs: string[] = [];
+        for (const a of document.querySelectorAll<HTMLAnchorElement>(
+          `.lists .list-entries .entry .title a[href], .lists .list-entries .entry-card .title a[href]`
+        )) {
+          const entryEl = a.closest<HTMLElement>('.entry, .entry-card');
+          if (entryEl && entryEl.style.display === 'none') continue;
+          const href = a.getAttribute('href') || '';
+          if (!mediaHrefRe.test(href) || seenHrefs.has(href)) continue;
+          seenHrefs.add(href);
+          hrefs.push(href);
+        }
+        if (hrefs.length === 0) return;
+
+        const picked = hrefs[Math.floor(Math.random() * hrefs.length)];
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.open(`https://anilist.co${picked}`, '_blank', 'noopener,noreferrer');
+      },
+      true
+    );
+
     rc.listen(document, 'click', (ev: Event) => {
       const target = ev.target as Element | null;
       if (!target) return;
@@ -1054,7 +1172,11 @@ export function setupUserListFuzzySearch(
       if (activeCtorEntry) {
         activeCtorEntry.activeHook = null;
       }
+      if (activeRandomEntry) {
+        activeRandomEntry.activeHook = null;
+      }
       activeCtorEntry = null;
+      activeRandomEntry = null;
       activeRootVm = null;
       patchedSections.clear();
       vueHookInstalled = false;
