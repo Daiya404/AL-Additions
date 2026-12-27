@@ -14962,6 +14962,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return FORMAT_LABELS[format] || format;
 	}
 	var patchedListSectionCtors = new WeakMap();
+	var patchedRootVms = new WeakMap();
 	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
 	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
 	var wrapForPage = (fn, pageWin) => {
@@ -15007,6 +15008,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			let mutatingOwnDom = false;
 			let activeRootVm = null;
 			let activeCtorEntry = null;
+			let activeRandomEntry = null;
 			const patchedSections = new Set();
 			let fuzzyState = null;
 			let fuzzyStateReactive = false;
@@ -15139,6 +15141,58 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const nonTitleEntries = origFn.call(proxyVm);
 				return mergeVueEntries(native, nonTitleEntries, sectionVm);
 			};
+			const vueRandomEntriesHook = (rootVm, origFn) => {
+				const native = origFn.call(rootVm);
+				if (rc.signal.aborted || !opts.isEnabled()) return native;
+				const titleFilter = rootVm?.entryFilters?.title;
+				if (typeof titleFilter !== "string") return native;
+				if (!isQueryableNorm(normalizeSearchText(titleFilter))) return native;
+				if (resolvedQuery !== titleFilter || activeHitIds.size === 0) return native;
+				if (activeCtorEntry && hasStrongNativeMatchInVue(rootVm, titleFilter, activeCtorEntry.origFn)) return native;
+				const sections = getListSections(rootVm);
+				const allowedListIds = Array.isArray(rootVm?.filteredLists) ? new Set(rootVm.filteredLists) : null;
+				const pool = new ((getPageWin()?.Array) || Array)();
+				const seen = new Set();
+				for (const sec of sections) {
+					const secListId = sec?.listId ?? sec?.list?.id;
+					if (allowedListIds && secListId !== void 0 && !allowedListIds.has(secListId)) continue;
+					let entries;
+					try {
+						entries = sec?.filteredEntries;
+					} catch {
+						continue;
+					}
+					if (!Array.isArray(entries)) continue;
+					for (const item of entries) {
+						const key = typeof item === "number" ? item : extractVueMediaId(item, sec) || item;
+						if (seen.has(key)) continue;
+						seen.add(key);
+						pool.push(item);
+					}
+				}
+				return pool.length > 0 ? pool : native;
+			};
+			const bindVueRandomEntry = (rootVm) => {
+				if (!rootVm || typeof rootVm.filteredListEntries !== "function") return;
+				let entry = patchedRootVms.get(rootVm);
+				if (!entry) {
+					const origFn = rootVm.filteredListEntries;
+					const pageWin = getPageWin();
+					const patchedEntry = {
+						origFn,
+						activeHook: null,
+						wrappedFn: origFn
+					};
+					patchedEntry.wrappedFn = wrapForPage(function() {
+						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
+					}, pageWin);
+					rootVm.filteredListEntries = patchedEntry.wrappedFn;
+					patchedRootVms.set(rootVm, patchedEntry);
+					entry = patchedEntry;
+				}
+				entry.activeHook = vueRandomEntriesHook;
+				activeRandomEntry = entry;
+			};
 			const bindVueMedialist = () => {
 				const rootVm = getVueInstance(document.querySelector(".medialist"));
 				const sections = getListSections(rootVm);
@@ -15166,6 +15220,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				}
 				entry.activeHook = vueFilterHook;
 				activeCtorEntry = entry;
+				bindVueRandomEntry(rootVm);
 				let newlyBound = !vueHookInstalled;
 				for (const sec of sections) {
 					const watcher = sec?._computedWatchers?.filteredEntries;
@@ -15608,6 +15663,28 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (!vueReady && activeHits.length > 0 && !document.querySelector(`[${FUZZY_MARKER_ATTR}]`)) renderMatchesIntoSections();
 				if (activeHits.length > 0 || currentQuery) syncFromActiveInputs();
 			};
+			const mediaHrefRe = new RegExp(`^/(?:anime|manga)/\\d+(?:/|$)`, "i");
+			rc.listen(document, "click", (ev) => {
+				if (vueHookInstalled || rc.signal.aborted || !opts.isEnabled() || activeHits.length === 0) return;
+				if (!ev.target?.closest(".filters .random-btn")) return;
+				const nonEmpty = getSearchInputs().find((inp) => isQueryableNorm(normalizeSearchText(inp.value)));
+				if (!nonEmpty || resolvedQuery !== nonEmpty.value || countVisibleNativeWithStrongMatch(nonEmpty.value)) return;
+				const seenHrefs = new Set();
+				const hrefs = [];
+				for (const a of document.querySelectorAll(`.lists .list-entries .entry .title a[href], .lists .list-entries .entry-card .title a[href]`)) {
+					const entryEl = a.closest(".entry, .entry-card");
+					if (entryEl && entryEl.style.display === "none") continue;
+					const href = a.getAttribute("href") || "";
+					if (!mediaHrefRe.test(href) || seenHrefs.has(href)) continue;
+					seenHrefs.add(href);
+					hrefs.push(href);
+				}
+				if (hrefs.length === 0) return;
+				const picked = hrefs[Math.floor(Math.random() * hrefs.length)];
+				ev.preventDefault();
+				ev.stopPropagation();
+				window.open(`https://anilist.co${picked}`, "_blank", "noopener,noreferrer");
+			}, true);
 			rc.listen(document, "click", (ev) => {
 				const target = ev.target;
 				if (!target) return;
@@ -15619,7 +15696,9 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			rc.listen(rc.signal, "abort", () => {
 				clearMatches();
 				if (activeCtorEntry) activeCtorEntry.activeHook = null;
+				if (activeRandomEntry) activeRandomEntry.activeHook = null;
 				activeCtorEntry = null;
+				activeRandomEntry = null;
 				activeRootVm = null;
 				patchedSections.clear();
 				vueHookInstalled = false;

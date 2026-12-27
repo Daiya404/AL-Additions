@@ -6,6 +6,14 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **Fuzzy Search (User Lists):** fixed AniList's **Random List Entry** button doing nothing when a misspelled title returns 0 native matches. Pools the active sections' fuzzy-augmented `filteredEntries` for Vue's `filteredListEntries()` (respecting active section and non-title filters, restoring cleanly on route exit), with a capture-phase click fallback on `.filters .random-btn` when running without the Vue hook.
+
+---
+
 ## 0.10.2
 
 ### Fixed
