@@ -11016,7 +11016,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		coalesceObservers: true,
 		observerBatchMs: 80,
 		gqlTtl: 15e3,
-		gqlStaleTtl: 3e5,
+		gqlStaleTtl: 6e5,
 		gqlMaxBytes: 67108864,
 		gqlMaxEntryBytes: 25165824,
 		prefetch: true,
@@ -11207,12 +11207,26 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (win.__ALFL_ID_MAP__ === idToUserMap) delete win.__ALFL_ID_MAP__;
 	}
 	var patchedCreateFns = new WeakSet();
-	function installLazyMedia() {
+	var HERO_PRIORITY_SEL = ".cover-wrap img.cover";
+	var HERO_EAGER_SEL = ".cover-wrap img.cover, .banner-content img.avatar, .logo img";
+	function promoteHeroImg(el) {
+		if (!el || el.nodeType !== 1 || el.localName !== "img") return;
+		try {
+			el.loading = "eager";
+			el.decoding = "sync";
+			if (typeof el.matches === "function" && el.matches(HERO_PRIORITY_SEL)) el.fetchPriority = "high";
+		} catch {}
+	}
+	function installLazyMedia(deps) {
 		const restores = [];
 		const lazify = (el) => {
 			if (!el || el.nodeType !== 1) return;
 			switch (el.localName) {
 				case "img":
+					if (typeof el.matches === "function" && el.matches(HERO_EAGER_SEL)) {
+						promoteHeroImg(el);
+						break;
+					}
 					if (!el.hasAttribute("loading")) el.loading = "lazy";
 					if (!el.hasAttribute("decoding")) el.decoding = "async";
 					break;
@@ -11319,7 +11333,34 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (ElementProto.insertAdjacentHTML === patchedInsert) ElementProto.insertAdjacentHTML = native;
 			});
 		});
+		let disposed = false;
+		let heroTimers = [];
+		const promoteHeroImages = () => {
+			if (disposed) return;
+			attempt(() => {
+				doc.querySelectorAll(HERO_EAGER_SEL).forEach(promoteHeroImg);
+			});
+		};
+		const scheduleHeroPromote = () => {
+			heroTimers.forEach(clearTimeout);
+			heroTimers = [];
+			if (disposed) return;
+			promoteHeroImages();
+			heroTimers = [0, 250].map((ms) => setTimeout(promoteHeroImages, ms));
+		};
+		onNav(scheduleHeroPromote);
+		const addListener = deps?.listen ?? ((t, type, fn, opts) => {
+			t.addEventListener(type, fn, opts);
+			return () => t.removeEventListener(type, fn, opts);
+		});
+		if (doc.readyState !== "loading") scheduleHeroPromote();
+		else restores.push(addListener(doc, "DOMContentLoaded", () => scheduleHeroPromote(), { once: true }));
 		return () => {
+			disposed = true;
+			heroTimers.forEach(clearTimeout);
+			heroTimers = [];
+			const navIdx = navListeners.indexOf(scheduleHeroPromote);
+			if (navIdx >= 0) navListeners.splice(navIdx, 1);
 			for (let i = restores.length - 1; i >= 0; i--) attempt(restores[i]);
 		};
 	}
@@ -11335,6 +11376,30 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		{
 			selector: ".activity-entry",
 			h: 160
+		},
+		{
+			selector: ".results .media-card",
+			h: 260
+		},
+		{
+			selector: ".favourites-wrap .favourite",
+			h: 115
+		},
+		{
+			selector: ".media-preview-card",
+			h: 115
+		},
+		{
+			selector: ".role-card",
+			h: 80
+		},
+		{
+			selector: ".recommendation-card",
+			h: 180
+		},
+		{
+			selector: ".review-card",
+			h: 120
 		}
 	];
 	function injectCSS(text) {
@@ -11821,7 +11886,29 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return resolveMediaListQuery(parsed).canonical;
 	}
 	var isViewerQuery = (parsed) => scanGqlRoot(String(parsed?.query || "")).fields.has("Viewer");
-	var isUserQuery = (parsed) => scanGqlRoot(String(parsed?.query || "")).fields.has("User") && !isVolatile(parsed);
+	var MEDIA_LIST_TTL_MS = 3e5;
+	var SLOW_ENTITY_TTL_MS = 18e4;
+	var SLOW_ENTITY_ROOTS = [
+		"User",
+		"Media",
+		"Character",
+		"Staff",
+		"Studio"
+	];
+	function isSlowEntityQuery(parsed) {
+		if (isVolatile(parsed)) return false;
+		const queryStr = String(parsed?.query || "");
+		const { fields } = scanGqlRoot(queryStr);
+		if (SLOW_ENTITY_ROOTS.some((root) => fields.has(root))) return true;
+		if (fields.size === 1 && fields.has("Page")) return /\b(?:followers|following)\b/.test(stripGqlCommentsAndStrings(queryStr));
+		return false;
+	}
+	function getQueryTtl$1(parsed, defaultTtl, taxonomyTtl) {
+		if (isTaxonomyQuery(parsed)) return taxonomyTtl;
+		if (isMediaListQuery(parsed) || isViewerQuery(parsed)) return MEDIA_LIST_TTL_MS;
+		if (isSlowEntityQuery(parsed)) return SLOW_ENTITY_TTL_MS;
+		return defaultTtl;
+	}
 	var isMutation = (parsed) => scanGqlRoot(String(parsed?.query || "")).hasMutation;
 	var isVolatile = (parsed) => /\b(?:notifications|activities|Activity|Notification)\s*\(/.test(stripGqlCommentsAndStrings(String(parsed?.query || "")));
 	var noStore = (d) => d.cache === "no-store" || d.cache === "reload" || !!d.headers.get("cache-control")?.toLowerCase().includes("no-store");
@@ -11989,9 +12076,19 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var activeYielded = null;
 	var activePrefetchCleanups = new Set();
 	var isWorkerInactive = (yielded) => workerDisposed || Boolean(yielded?.()) || Boolean(activeYielded?.());
-	var RPC_MAX_ENTRIES = 32;
+	var RPC_MAX_ENTRIES = 64;
 	var PREFETCH_COOLDOWN_MS = 6e4;
 	var PREFETCH_KEYS_MAX = 200;
+	var prefetchSeq = 0;
+	function isTransientRpcError(err) {
+		if (err == null) return false;
+		const status = typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
+		if (status === 429 || status >= 500 && status <= 599) return true;
+		if (status >= 400 && status < 500) return false;
+		const msg = String(typeof err === "string" ? err : err?.message ?? err?.error ?? err).toLowerCase();
+		if (/\b(?:401|403|404|not found|unauthorized|forbidden|private|invalid|validation)\b/.test(msg)) return false;
+		return /\b(?:429|5\d\d|too many requests|rate.?limit|timeout|timed out|network|failed to fetch|internal server|bad gateway|service unavailable|gateway timeout)\b/.test(msg);
+	}
 	var clone = (v) => {
 		try {
 			return (win.structuredClone || structuredClone)(v);
@@ -12151,6 +12248,22 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				errors: d.error != null ? [{ message: String(d.error) }] : Array.isArray(d.result?.errors) ? d.result.errors : void 0
 			});
 			return clearGlobalCache();
+		}
+		if (d.error != null && p.epoch === rpcEpoch && p.staleMsg && isTransientRpcError(d.error)) {
+			stats.staleServed++;
+			fastLoadRpcLog?.debug("Serving stale RPC fallback on transient error:", d.error);
+			const fallbackMsg = {
+				...clone(p.staleMsg),
+				id: d.id
+			};
+			ev.stopImmediatePropagation();
+			if (!p.query || !deliverWorkerReplyWithHooks(worker, fallbackMsg, {
+				url: p.url || "/graphql",
+				query: p.query,
+				variables: p.variables || {},
+				operationName: p.operationName
+			})) dispatchWorkerMessage(worker, fallbackMsg);
+			return;
 		}
 		if (p.key && d.error == null && p.epoch === rpcEpoch) attempt(() => {
 			const hasNextChunk = hasMediaListNextChunk(d.result);
@@ -12400,7 +12513,115 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			finish("post-error");
 		}
 	}
-	function hookWorker(yielded) {
+	function prefetchWorkerQuery(req, yielded) {
+		if (isWorkerInactive(yielded) || coreHooks?.isPrefetchSuppressed()) return false;
+		const url = findWorkerUrl();
+		if (!url || !WorkerCtor) return false;
+		const headers = { ...req.headers || {} };
+		if (req.auth) {
+			const authVal = lastAuth || coreHooks?.getAuthHeader() || "";
+			if (!authVal) return false;
+			headers.Authorization = authVal;
+			headers.authorization = authVal;
+		}
+		const params = [
+			req.endpoint,
+			req.query,
+			req.variables,
+			headers,
+			req.options
+		];
+		const key = rpcKey(params);
+		const now = Date.now();
+		const ttl = getQueryTtl$1({
+			query: req.query,
+			variables: req.variables
+		}, CFG.gqlTtl, 3e5);
+		const existing = rpcCache.get(key);
+		if (existing && existing.time >= freshFloor && now - existing.time < ttl || rpcInflight.has(key)) return false;
+		let w;
+		try {
+			w = new WorkerCtor(url, workerOpts);
+		} catch (err) {
+			fastLoadRpcLog?.debug("Route prefetch worker failed to start", err);
+			return false;
+		}
+		const id = `alfl_prefetch_route_${now}_${++prefetchSeq}`;
+		let resolver;
+		let rejecter;
+		const flightPromise = new Promise((resolve, reject) => {
+			resolver = resolve;
+			rejecter = reject;
+		});
+		flightPromise.catch(() => {});
+		const flight = {
+			promise: flightPromise,
+			resolve: resolver,
+			reject: rejecter
+		};
+		rpcInflight.set(key, flight);
+		const clearOwnInflight = () => {
+			if (rpcInflight.get(key) === flight) rpcInflight.delete(key);
+		};
+		let finished = false;
+		let timer;
+		const finish = (reason = "finished") => {
+			if (finished) return;
+			finished = true;
+			activePrefetchCleanups.delete(finish);
+			if (timer !== void 0) clearTimeout(timer);
+			clearOwnInflight();
+			flight.reject(new Error(reason));
+			attempt(() => w.terminate());
+		};
+		timer = setTimeout(() => finish("timeout"), 3e4);
+		activePrefetchCleanups.add(finish);
+		const startEpoch = rpcEpoch;
+		w.addEventListener("message", (ev) => {
+			const d = ev.data;
+			if (!d || d.type !== "RPC" || String(d.id) !== id) return;
+			if (startEpoch !== rpcEpoch || isWorkerInactive(yielded)) {
+				finish("stale");
+				return;
+			}
+			if (finished) return;
+			finished = true;
+			activePrefetchCleanups.delete(finish);
+			if (timer !== void 0) clearTimeout(timer);
+			if (d.error == null) {
+				attempt(() => {
+					extractUsersFromRpcResult(d.result);
+					const cached = {
+						time: Date.now(),
+						msg: clone(d)
+					};
+					rpcCache.delete(key);
+					rpcCache.set(key, cached);
+					while (rpcCache.size > RPC_MAX_ENTRIES) rpcCache.delete(rpcCache.keys().next().value);
+				});
+				clearOwnInflight();
+				flight.resolve(d);
+			} else {
+				clearOwnInflight();
+				flight.reject(d.error);
+			}
+			attempt(() => w.terminate());
+		});
+		w.addEventListener("error", () => finish("error"));
+		try {
+			w.postMessage({
+				type: "RPC",
+				id,
+				method: "fetch",
+				params
+			});
+			return true;
+		} catch {
+			finish("post-error");
+			return false;
+		}
+	}
+	function hookWorker(yielded, onRpcQuery) {
 		workerDisposed = false;
 		activeYielded = yielded;
 		let hookDisposed = false;
@@ -12566,9 +12787,26 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 								operationName
 							});
 							if (!isVolatile(q)) {
+								if (!unfilteredMediaList && onRpcQuery) attempt(() => {
+									const strippedHeaders = {};
+									for (const [hk, hv] of Object.entries(h)) {
+										if (/^authorization$/i.test(hk)) continue;
+										strippedHeaders[hk] = String(hv);
+									}
+									onRpcQuery({
+										endpoint: String(data.params[0] || "/graphql"),
+										query: queryStr,
+										variables: varsObj,
+										headers: strippedHeaders,
+										auth: Boolean(a),
+										options: data.params[4]
+									});
+								});
 								const key = rpcKey(data.params);
 								const label = String(q.query).replace(/\s+/g, " ").slice(0, 50);
+								const now = Date.now();
 								let hit = null;
+								let staleMsg = void 0;
 								let flying = null;
 								let extraKeys;
 								if (unfilteredMediaList) {
@@ -12579,7 +12817,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									for (const k of extraKeys) {
 										if (!hit) {
 											const h = rpcCache.get(k);
-											if (h && h.time >= freshFloor && Date.now() - h.time < 3e5) hit = h;
+											if (h && h.time >= freshFloor) {
+												if (now - h.time < 3e5) hit = h;
+												else if (!staleMsg && now - h.time < CFG.gqlStaleTtl) staleMsg = h.msg;
+											}
 										}
 										if (!flying) {
 											const f = rpcInflight.get(k);
@@ -12587,9 +12828,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 										}
 									}
 								} else {
-									const rpcTtl = isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q) ? 3e5 : isUserQuery(q) ? 6e4 : 15e3;
+									const rpcTtl = getQueryTtl$1(q, CFG.gqlTtl, 3e5);
 									const h = rpcCache.get(key);
-									if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) hit = h;
+									if (h && h.time >= freshFloor) {
+										if (now - h.time < rpcTtl) hit = h;
+										else if (now - h.time < CFG.gqlStaleTtl) staleMsg = h.msg;
+									}
 									flying = rpcInflight.get(key);
 								}
 								if (hit) {
@@ -12659,6 +12903,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									mutation: false,
 									epoch: rpcEpoch,
 									extraKeys,
+									staleMsg,
 									url,
 									query: queryStr,
 									variables: varsObj,
@@ -12796,10 +13041,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return `taxonomy:v2:${taxKind}:${hashGqlQuery(parsed?.query || "")}`;
 	}
 	function getQueryTtl(parsed) {
-		if (isTaxonomyQuery(parsed)) return TAXONOMY_TTL;
-		if (isMediaListQuery(parsed)) return 3e5;
-		if (isViewerQuery(parsed)) return 3e5;
-		return CFG.gqlTtl;
+		return getQueryTtl$1(parsed, CFG.gqlTtl, TAXONOMY_TTL);
 	}
 	function loadStoredTaxonomy(storageKey) {
 		try {
@@ -13208,7 +13450,9 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return count;
 	}
 	var learned = new Map();
+	var learnedRpc = new Map();
 	var ROUTES_KEY = "routes:v4";
+	var RPC_ROUTES_KEY = "rpcRoutes:v1";
 	var ROUTES_TTL = 2592e6;
 	var defaultRouteFlags = () => ({
 		gqlCache: CFG.gqlTtl > 0,
@@ -13223,18 +13467,36 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var autoPrefetchCancel = null;
 	var dwellCancel = null;
 	var pendingAutoPrefetchCancels = new Set();
+	var httpRoutesDirty = false;
+	var rpcRoutesDirty = false;
 	function writeLearnedRoutes() {
 		if (routesDisposed) return;
-		attempt(() => {
-			const out = {};
-			for (const [shape, v] of [...learned].slice(-40)) out[shape] = {
-				t: v.t,
-				id: v.route.id,
-				static: !!v.route.static,
-				reqs: v.reqs
-			};
-			coreStorage?.set(ROUTES_KEY, out);
-		});
+		if (httpRoutesDirty) {
+			httpRoutesDirty = false;
+			attempt(() => {
+				const out = {};
+				for (const [shape, v] of [...learned].slice(-40)) out[shape] = {
+					t: v.t,
+					id: v.route.id,
+					static: !!v.route.static,
+					reqs: v.reqs
+				};
+				coreStorage?.set(ROUTES_KEY, out);
+			});
+		}
+		if (rpcRoutesDirty) {
+			rpcRoutesDirty = false;
+			attempt(() => {
+				const out = {};
+				for (const [shape, v] of [...learnedRpc].slice(-40)) out[shape] = {
+					t: v.t,
+					id: v.route.id,
+					static: !!v.route.static,
+					reqs: v.reqs
+				};
+				coreStorage?.set(RPC_ROUTES_KEY, out);
+			});
+		}
 	}
 	function clearPendingAutoPrefetchTimers() {
 		for (const cancel of pendingAutoPrefetchCancels) cancel();
@@ -13265,9 +13527,18 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			routeTimers = null;
 			persistDebounced = null;
 			learned.clear();
+			learnedRpc.clear();
+			httpRoutesDirty = false;
+			rpcRoutesDirty = false;
 			prefetched.clear();
 			stamps.length = 0;
 			learning = {
+				key: "",
+				started: 0,
+				route: null,
+				reqs: []
+			};
+			learningRpc = {
 				key: "",
 				started: 0,
 				route: null,
@@ -13281,23 +13552,36 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	};
 	function loadRoutes() {
 		attempt(() => {
+			const now = Date.now();
 			const raw = coreStorage?.get(ROUTES_KEY, null);
 			const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-			if (data && typeof data === "object") {
-				const now = Date.now();
-				for (const [shape, v] of Object.entries(data)) {
-					if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
-					const reqs = v.reqs.filter((r) => r && typeof r.body === "string" && typeof r.url === "string" && isGraphQL(r.url) && r.headers && typeof r.headers === "object");
-					if (reqs.length) learned.set(shape, {
-						route: {
-							shape,
-							id: v.id,
-							static: !!v.static
-						},
-						reqs,
-						t: v.t
-					});
-				}
+			if (data && typeof data === "object") for (const [shape, v] of Object.entries(data)) {
+				if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
+				const reqs = v.reqs.filter((r) => r && typeof r.body === "string" && typeof r.url === "string" && isGraphQL(r.url) && r.headers && typeof r.headers === "object");
+				if (reqs.length) learned.set(shape, {
+					route: {
+						shape,
+						id: v.id,
+						static: !!v.static
+					},
+					reqs,
+					t: v.t
+				});
+			}
+			const rawRpc = coreStorage?.get(RPC_ROUTES_KEY, null);
+			const rpcData = typeof rawRpc === "string" ? JSON.parse(rawRpc) : rawRpc;
+			if (rpcData && typeof rpcData === "object") for (const [shape, v] of Object.entries(rpcData)) {
+				if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
+				const reqs = v.reqs.filter((r) => r && typeof r.query === "string" && typeof r.endpoint === "string" && isGraphQL(r.endpoint) && r.variables && typeof r.variables === "object" && r.headers && typeof r.headers === "object");
+				if (reqs.length) learnedRpc.set(shape, {
+					route: {
+						shape,
+						id: v.id,
+						static: !!v.static
+					},
+					reqs,
+					t: v.t
+				});
 			}
 		});
 	}
@@ -13307,10 +13591,21 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		route: null,
 		reqs: []
 	};
+	var learningRpc = {
+		key: "",
+		started: 0,
+		route: null,
+		reqs: []
+	};
 	function refreshLearning() {
 		const key = win.location.pathname + (STATIC_ROUTE.test(win.location.pathname) ? win.location.search : "");
-		if (learning.key === key) return;
-		learning = {
+		if (learning.key !== key) learning = {
+			key,
+			started: 0,
+			route: here(),
+			reqs: []
+		};
+		if (learningRpc.key !== key) learningRpc = {
 			key,
 			started: 0,
 			route: here(),
@@ -13376,6 +13671,44 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				t: Date.now()
 			});
 		}
+		httpRoutesDirty = true;
+		persistRoutes();
+	}
+	function rememberRpcQuery(capture) {
+		refreshLearning();
+		if (!routeFlags.workerCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learningRpc.route) return;
+		if (!learningRpc.started) learningRpc.started = Date.now();
+		if (Date.now() - learningRpc.started > CFG.learnWindowMs) return;
+		if (learningRpc.reqs.length >= CFG.learnMaxReqs) return;
+		if (!isGraphQL(capture.endpoint)) return;
+		if (isMutation({ query: capture.query }) || isVolatile({ query: capture.query })) return;
+		if (!learningRpc.route.static && !hasPageId(capture.variables, learningRpc.route.id)) return;
+		const headers = {};
+		for (const [k, v] of Object.entries(capture.headers || {})) {
+			if (/^authorization$/i.test(k)) continue;
+			headers[k] = String(v);
+		}
+		let clonedVars = {};
+		try {
+			clonedVars = JSON.parse(JSON.stringify(capture.variables || {}));
+		} catch {
+			return;
+		}
+		learningRpc.reqs.push({
+			endpoint: capture.endpoint,
+			query: capture.query,
+			variables: clonedVars,
+			headers,
+			auth: Boolean(capture.auth),
+			options: capture.options
+		});
+		learnedRpc.delete(learningRpc.route.shape);
+		learnedRpc.set(learningRpc.route.shape, {
+			route: learningRpc.route,
+			reqs: [...learningRpc.reqs],
+			t: Date.now()
+		});
+		rpcRoutesDirty = true;
 		persistRoutes();
 	}
 	function getReplayAuthToken() {
@@ -13422,12 +13755,48 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 		return sent;
 	}
+	function replayRpcRoute(known, route, yielded) {
+		if (routesDisposed || !routeFlags.workerCache || yielded()) return 0;
+		let sent = 0;
+		for (const request of known.reqs) {
+			if (isMutation({ query: request.query }) || isVolatile({ query: request.query })) continue;
+			let variables;
+			try {
+				variables = JSON.parse(JSON.stringify(request.variables || {}));
+			} catch {
+				continue;
+			}
+			if (!known.route.static && !sameId(known.route.id, route.id)) {
+				if (!replacePageId(variables, known.route.id, route.id)) continue;
+			}
+			if (request.auth && !getReplayAuthToken()) continue;
+			if (prefetchWorkerQuery({
+				endpoint: request.endpoint,
+				query: request.query,
+				variables,
+				headers: request.headers || {},
+				auth: Boolean(request.auth),
+				options: request.options
+			}, yielded)) {
+				stamps.push(Date.now());
+				sent++;
+			}
+		}
+		return sent;
+	}
 	var triggerEarlyStart = (yielded) => {
 		attempt(() => {
-			if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache || navigator.connection?.saveData) return;
+			if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache && !routeFlags.workerCache || navigator.connection?.saveData) return;
 			const route = here();
-			const known = route && learned.get(route.shape);
-			if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+			if (!route) return;
+			if (routeFlags.gqlCache) {
+				const known = learned.get(route.shape);
+				if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+			}
+			if (routeFlags.workerCache) {
+				const knownRpc = learnedRpc.get(route.shape);
+				if (knownRpc) stats.earlyStarts += replayRpcRoute(knownRpc, route, yielded);
+			}
 		});
 	};
 	var prefetched = new Map();
@@ -13453,18 +13822,23 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (userId || targetUser) prefetchWorkerList(listType, userId, targetUser || void 0, yielded);
 			return;
 		}
-		if (!routeFlags.gqlCache) return;
+		if (!routeFlags.gqlCache && !routeFlags.workerCache) return;
 		const route = parseRoute(url.pathname, url.search);
 		if (!route || route.static) return;
-		const known = learned.get(route.shape);
-		if (!known || known.route.static) return;
-		if (typeof known.route.id !== typeof route.id) {
-			if (typeof known.route.id === "number" && typeof route.id === "string") {
-				if (userMap.get(route.id.toLowerCase()) !== known.route.id) return;
-			} else if (typeof known.route.id === "string" && typeof route.id === "number") {
-				if (userMap.get(known.route.id.toLowerCase()) !== route.id) return;
-			} else return;
-		}
+		const templateMatchesRoute = (entry) => {
+			if (!entry || entry.route.static) return false;
+			if (typeof entry.route.id !== typeof route.id) {
+				if (typeof entry.route.id === "number" && typeof route.id === "string") return userMap.get(route.id.toLowerCase()) === entry.route.id;
+				if (typeof entry.route.id === "string" && typeof route.id === "number") return userMap.get(entry.route.id.toLowerCase()) === route.id;
+				return false;
+			}
+			return true;
+		};
+		const knownHttp = routeFlags.gqlCache ? learned.get(route.shape) : void 0;
+		const knownRpc = routeFlags.workerCache ? learnedRpc.get(route.shape) : void 0;
+		const httpOk = templateMatchesRoute(knownHttp);
+		const rpcOk = templateMatchesRoute(knownRpc);
+		if (!httpOk && !rpcOk) return;
 		const current = here();
 		if (current && current.shape === route.shape && sameId(current.id, route.id)) return;
 		const key = `${route.shape}|${String(route.id).toLowerCase()}`;
@@ -13479,8 +13853,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				prefetched.delete(oldest);
 			}
 		}
-		if (stamps.length + known.reqs.length > CFG.prefetchMaxPerMin) return;
-		const sent = replayRoute(known, route, yielded);
+		const plannedReqs = (httpOk ? knownHttp.reqs.length : 0) + (rpcOk ? knownRpc.reqs.length : 0);
+		if (stamps.length + plannedReqs > CFG.prefetchMaxPerMin) return;
+		let sent = 0;
+		if (httpOk) sent += replayRoute(knownHttp, route, yielded);
+		if (rpcOk) sent += replayRpcRoute(knownRpc, route, yielded);
 		if (sent) {
 			prefetched.set(key, now);
 			stats.prefetched += sent;
@@ -13597,7 +13974,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				type: "toggle",
 				def: true,
 				title: "Cache Site API Requests",
-				help: "Temporarily caches AniList's own page requests (15 s fresh, 5 min fallback on errors) and merges duplicate requests sent at the same time."
+				help: "Temporarily caches AniList's own page requests (15 s–5 min fresh depending on page type, 10 min fallback on errors) and merges duplicate requests sent at the same time."
 			},
 			{
 				key: "fastLoadWorkerCache",
@@ -13618,9 +13995,9 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				key: "fastLoadEarlyStart",
 				type: "toggle",
 				def: true,
-				dependsOn: ["fastLoadGqlCache"],
+				dependsOnAny: ["fastLoadGqlCache", "fastLoadWorkerCache"],
 				title: "Start Page Requests Earlier",
-				help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires Cache Site API Requests."
+				help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires at least one cache option above."
 			},
 			{
 				key: "fastLoadLazyMedia",
@@ -13686,7 +14063,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const gqlCacheOn = Boolean(ctx.get("fastLoadGqlCache")) && CFG.gqlTtl > 0;
 			const workerCacheOn = Boolean(ctx.get("fastLoadWorkerCache"));
 			const prefetchOn = Boolean(ctx.get("fastLoadPrefetch")) && (gqlCacheOn || workerCacheOn);
-			const earlyStartOn = Boolean(ctx.get("fastLoadEarlyStart")) && gqlCacheOn;
+			const earlyStartOn = Boolean(ctx.get("fastLoadEarlyStart")) && (gqlCacheOn || workerCacheOn);
 			const lazyMediaOn = Boolean(ctx.get("fastLoadLazyMedia")) && CFG.lazyMedia;
 			const rowSkippingOn = Boolean(ctx.get("fastLoadRowSkipping")) && CFG.rowSkipping;
 			const coalesceObserversOn = Boolean(ctx.get("fastLoadCoalesceObservers")) && CFG.coalesceObservers;
@@ -13783,7 +14160,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				});
 			}
 			if (workerCacheOn) {
-				const unhookWorker = attempt(() => hookWorker(yielded));
+				const unhookWorker = attempt(() => hookWorker(yielded, rememberRpcQuery));
 				if (unhookWorker) ctx.onCleanup(unhookWorker);
 			}
 			if (coalesceObserversOn) {
@@ -13791,7 +14168,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (undoObservers) ctx.onCleanup(undoObservers);
 			}
 			if (lazyMediaOn) {
-				const undoLazyMedia = attempt(installLazyMedia);
+				const undoLazyMedia = attempt(() => installLazyMedia({ listen: ctx.listen }));
 				if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
 			}
 			if (rowSkippingOn) {
@@ -13805,7 +14182,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				loadRoutes();
 				triggerEarlyStart(yielded);
 				navListeners.push(() => triggerEarlyStart(yielded));
-			} else if (prefetchOn && gqlCacheOn) loadRoutes();
+			} else if (prefetchOn) loadRoutes();
 			if (prefetchOn) {
 				if (workerCacheOn) {
 					navListeners.push(() => scheduleAutoPrefetch(yielded, 500));

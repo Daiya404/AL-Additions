@@ -23,14 +23,12 @@ import {
   clearLastAuth,
   onRpcClear
 } from './state';
-import { stats, attempt } from './config';
+import { CFG, stats, attempt } from './config';
 import {
-  isMediaListQuery,
-  isTaxonomyQuery,
+  MEDIA_LIST_TTL_MS,
+  getQueryTtl,
   isUnfilteredMediaListQuery,
   resolveMediaListQuery,
-  isUserQuery,
-  isViewerQuery,
   isMutation,
   isVolatile,
   buildQueryCacheKey,
@@ -48,6 +46,16 @@ function isSupplementalMediaListQuery(queryStr: string): boolean {
 
 export { lastAuth, clearLastAuth };
 
+/** Metadata captured from a non-list Worker RPC fetch for route learning and prefetching. */
+export interface RpcRouteCapture {
+  endpoint: string;
+  query: string;
+  variables: Record<string, any>;
+  headers: Record<string, string>;
+  auth: boolean;
+  options?: any;
+}
+
 /** Tracks pending RPC `fetch` requests per Worker instance so `onIn` can cache and emit hooks. */
 export const workerPending = new WeakMap<
   object,
@@ -58,6 +66,7 @@ export const workerPending = new WeakMap<
       mutation: boolean;
       epoch?: number;
       extraKeys?: string[];
+      staleMsg?: any;
       url?: string;
       query?: string;
       variables?: Record<string, any>;
@@ -83,9 +92,25 @@ const activePrefetchCleanups = new Set<() => void>();
 const isWorkerInactive = (yielded?: () => boolean): boolean =>
   workerDisposed || Boolean(yielded?.()) || Boolean(activeYielded?.());
 
-const RPC_MAX_ENTRIES = 32;
+const RPC_MAX_ENTRIES = 64;
 const PREFETCH_COOLDOWN_MS = 60_000;
 const PREFETCH_KEYS_MAX = 200;
+let prefetchSeq = 0;
+
+function isTransientRpcError(err: any): boolean {
+  if (err == null) return false;
+  const status = typeof err === 'object' ? Number(err.status ?? err.statusCode) : NaN;
+  if (status === 429 || (status >= 500 && status <= 599)) return true;
+  if (status >= 400 && status < 500) return false;
+  const msg = String(typeof err === 'string' ? err : err?.message ?? err?.error ?? err).toLowerCase();
+  // Never mask definitive client, auth, or not-found errors with stale cached data.
+  if (/\b(?:401|403|404|not found|unauthorized|forbidden|private|invalid|validation)\b/.test(msg)) {
+    return false;
+  }
+  return /\b(?:429|5\d\d|too many requests|rate.?limit|timeout|timed out|network|failed to fetch|internal server|bad gateway|service unavailable|gateway timeout)\b/.test(
+    msg
+  );
+}
 
 const clone = (v: any) => {
   try {
@@ -353,6 +378,24 @@ export const onIn = function (this: any, ev: MessageEvent) {
       });
     }
     return clearGlobalCache();
+  }
+  if (d.error != null && p.epoch === rpcEpoch && p.staleMsg && isTransientRpcError(d.error)) {
+    stats.staleServed++;
+    fastLoadRpcLog?.debug('Serving stale RPC fallback on transient error:', d.error);
+    const fallbackMsg = { ...clone(p.staleMsg), id: d.id };
+    ev.stopImmediatePropagation();
+    if (
+      !p.query ||
+      !deliverWorkerReplyWithHooks(worker, fallbackMsg, {
+        url: p.url || '/graphql',
+        query: p.query,
+        variables: p.variables || {},
+        operationName: p.operationName
+      })
+    ) {
+      dispatchWorkerMessage(worker, fallbackMsg);
+    }
+    return;
   }
   if (p.key && d.error == null && p.epoch === rpcEpoch) {
     attempt(() => {
@@ -648,13 +691,117 @@ export function prefetchWorkerList(
 }
 
 /**
+ * Spawns an ephemeral Web Worker to prefetch a learned non-list RPC query into `rpcCache`,
+ * sharing `rpcInflight` deduplication and cleaning up on timeout or disposal.
+ * @param req Learned RPC request descriptor (with live auth injected when `req.auth` is true).
+ * @param yielded Optional predicate returning `true` when standalone FastLoad has taken over.
+ * @returns `true` if a prefetch worker message was dispatched.
+ */
+export function prefetchWorkerQuery(req: RpcRouteCapture, yielded?: () => boolean): boolean {
+  if (isWorkerInactive(yielded) || coreHooks?.isPrefetchSuppressed()) return false;
+  const url = findWorkerUrl();
+  if (!url || !WorkerCtor) return false;
+
+  const headers: Record<string, string> = { ...(req.headers || {}) };
+  if (req.auth) {
+    const authVal = lastAuth || coreHooks?.getAuthHeader() || '';
+    if (!authVal) return false;
+    headers.Authorization = authVal;
+    headers.authorization = authVal;
+  }
+  const params = [req.endpoint, req.query, req.variables, headers, req.options];
+  const key = rpcKey(params);
+  const now = Date.now();
+  const ttl = getQueryTtl({ query: req.query, variables: req.variables }, CFG.gqlTtl, 5 * 60_000);
+  const existing = rpcCache.get(key);
+  if ((existing && existing.time >= freshFloor && now - existing.time < ttl) || rpcInflight.has(key)) {
+    return false;
+  }
+
+  let w: Worker;
+  try {
+    w = new WorkerCtor(url, workerOpts);
+  } catch (err) {
+    fastLoadRpcLog?.debug('Route prefetch worker failed to start', err);
+    return false;
+  }
+  const id = `alfl_prefetch_route_${now}_${++prefetchSeq}`;
+  let resolver!: (val: any) => void;
+  let rejecter!: (err: any) => void;
+  const flightPromise = new Promise((resolve, reject) => {
+    resolver = resolve;
+    rejecter = reject;
+  });
+  flightPromise.catch(() => {});
+  const flight = { promise: flightPromise, resolve: resolver, reject: rejecter };
+  rpcInflight.set(key, flight);
+
+  const clearOwnInflight = () => {
+    if (rpcInflight.get(key) === flight) rpcInflight.delete(key);
+  };
+
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (reason = 'finished') => {
+    if (finished) return;
+    finished = true;
+    activePrefetchCleanups.delete(finish);
+    if (timer !== undefined) clearTimeout(timer);
+    clearOwnInflight();
+    flight.reject(new Error(reason));
+    attempt(() => w.terminate());
+  };
+  timer = setTimeout(() => finish('timeout'), 30_000);
+  activePrefetchCleanups.add(finish);
+
+  const startEpoch = rpcEpoch;
+  w.addEventListener('message', (ev: MessageEvent) => {
+    const d: any = ev.data;
+    if (!d || d.type !== 'RPC' || String(d.id) !== id) return;
+    if (startEpoch !== rpcEpoch || isWorkerInactive(yielded)) {
+      finish('stale');
+      return;
+    }
+    if (finished) return;
+    finished = true;
+    activePrefetchCleanups.delete(finish);
+    if (timer !== undefined) clearTimeout(timer);
+    if (d.error == null) {
+      attempt(() => {
+        extractUsersFromRpcResult(d.result);
+        const cached = { time: Date.now(), msg: clone(d) };
+        rpcCache.delete(key);
+        rpcCache.set(key, cached);
+        while (rpcCache.size > RPC_MAX_ENTRIES) rpcCache.delete(rpcCache.keys().next().value as string);
+      });
+      clearOwnInflight();
+      flight.resolve(d);
+    } else {
+      clearOwnInflight();
+      flight.reject(d.error);
+    }
+    attempt(() => w.terminate());
+  });
+  w.addEventListener('error', () => finish('error'));
+
+  try {
+    w.postMessage({ type: 'RPC', id, method: 'fetch', params });
+    return true;
+  } catch {
+    finish('post-error');
+    return false;
+  }
+}
+
+/**
  * Hooks the page's `Worker` constructor and `Worker.prototype.postMessage` to capture
  * AniList's worker script URL, serve `rpcCache`/`rpcInflight` hits, block suppressed RPCs,
  * and persist `rpc:listTpl:v2` for background list prefetching.
  * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @param onRpcQuery Optional callback invoked with sanitized metadata for non-list RPC queries.
  * @returns Cleanup callback that restores `Worker` and terminates active prefetch workers.
  */
-export function hookWorker(yielded: () => boolean): CleanupFn {
+export function hookWorker(yielded: () => boolean, onRpcQuery?: (capture: RpcRouteCapture) => void): CleanupFn {
   workerDisposed = false;
   activeYielded = yielded;
   let hookDisposed = false;
@@ -816,9 +963,28 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
               });
             }
             if (!isVolatile(q)) {
+              if (!unfilteredMediaList && onRpcQuery) {
+                attempt(() => {
+                  const strippedHeaders: Record<string, string> = {};
+                  for (const [hk, hv] of Object.entries(h)) {
+                    if (/^authorization$/i.test(hk)) continue;
+                    strippedHeaders[hk] = String(hv);
+                  }
+                  onRpcQuery({
+                    endpoint: String(data.params[0] || '/graphql'),
+                    query: queryStr,
+                    variables: varsObj,
+                    headers: strippedHeaders,
+                    auth: Boolean(a),
+                    options: data.params[4]
+                  });
+                });
+              }
               const key = rpcKey(data.params);
               const label = String(q.query).replace(/\s+/g, ' ').slice(0, 50);
+              const now = Date.now();
               let hit: any = null;
+              let staleMsg: any = undefined;
               let flying: any = null;
               let extraKeys: string[] | undefined;
 
@@ -838,8 +1004,12 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
                 for (const k of extraKeys) {
                   if (!hit) {
                     const h = rpcCache.get(k);
-                    if (h && h.time >= freshFloor && Date.now() - h.time < 5 * 60_000) {
-                      hit = h;
+                    if (h && h.time >= freshFloor) {
+                      if (now - h.time < MEDIA_LIST_TTL_MS) {
+                        hit = h;
+                      } else if (!staleMsg && now - h.time < CFG.gqlStaleTtl) {
+                        staleMsg = h.msg;
+                      }
                     }
                   }
                   if (!flying) {
@@ -848,15 +1018,14 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
                   }
                 }
               } else {
-                const rpcTtl =
-                  isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q)
-                    ? 5 * 60_000
-                    : isUserQuery(q)
-                    ? 60_000
-                    : 15_000;
+                const rpcTtl = getQueryTtl(q, CFG.gqlTtl, 5 * 60_000);
                 const h = rpcCache.get(key);
-                if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) {
-                  hit = h;
+                if (h && h.time >= freshFloor) {
+                  if (now - h.time < rpcTtl) {
+                    hit = h;
+                  } else if (now - h.time < CFG.gqlStaleTtl) {
+                    staleMsg = h.msg;
+                  }
                 }
                 flying = rpcInflight.get(key);
               }
@@ -932,6 +1101,7 @@ export function hookWorker(yielded: () => boolean): CleanupFn {
                 mutation: false,
                 epoch: rpcEpoch,
                 extraKeys,
+                staleMsg,
                 url,
                 query: queryStr,
                 variables: varsObj,

@@ -11,10 +11,19 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 ### Added
 
 - **Extended List Sort Options:** adds a new toggle under **AniList Enhancements** that shows sort direction indicators (`▲` / `▼`) in the user anime/manga list Sort dropdown and pairs every built-in AniList sort option with its opposite direction, composing cleanly with **Fuzzy Search** and category subroutes (excluding `/compare`).
-- **AniList Fast Load:** split into 7 plain-English sub-switches (all enabled by default, turning on **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, **Batch Page-Change Watchers**, and **Start Page Requests Earlier**): **Cache Site API Requests**, **Cache User List Loads** (now independent of `fetch` caching), **Preload Next Pages** (requires at least one cache option), **Start Page Requests Earlier** (requires **Cache Site API Requests**), **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, and **Batch Page-Change Watchers**. Dependent options lock live in Settings via reusable `dependsOn` / `dependsOnAny` sibling locking without clearing saved values.
+- **AniList Fast Load:**
+  - Split into 7 plain-English sub-switches (**Cache Site API Requests**, **Cache User List Loads**, **Preload Next Pages**, **Start Page Requests Earlier**, **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, and **Batch Page-Change Watchers**). Dependent options lock live in Settings via reusable `dependsOn` / `dependsOnAny` sibling locking without clearing saved values.
+  - Added transient-error stale fallback and `rpcRoutes:v1` route learning/hover prefetch (auth headers stripped, sharing the `12/min` prefetch budget) for background Worker RPC loads.
 - **Compare View:**
   - Added a **Lists** filter section (**Both lists**, **Only yours**, and **Only theirs**; only **Both lists** is enabled by default) above **Status** so you can inspect entries present on only one user's list without affecting the default shared-only view. Missing-side cells show muted `Not on list` status and `—` score (always sorted below real entries, including `0`-scored shared rows), status counts update dynamically for the selected **Lists** buckets, **Select all** / **Clear all** stay scoped to **Status**, and one-sided options disable automatically if full-list loading falls back to AniList's native compare query.
   - Added a title search input at the top of the **Filter** card (matching across `userPreferred`, `romaji`, `english`, and `native` titles, with a clear `×` button and a `· Search` indicator on the collapsed mobile badge). When **Fuzzy Search → User Anime/Manga Lists** is enabled, Compare View reuses it via an internal service contract with `/animelist` parity (typos, acronyms, CJK, and catalog synonyms when no strong substring match exists).
+
+### Changed
+
+- **AniList Fast Load:**
+  - Enabled all 7 sub-switches by default (turning on **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, **Batch Page-Change Watchers**, and **Start Page Requests Earlier**), decoupled **Cache User List Loads** from `fetch` caching, and updated **Start Page Requests Earlier** to work whenever either cache option is enabled.
+  - Raised fresh cache TTL to **3 min** for slow-changing pages (`User`, favorites, stats, anime/manga/character/staff/studio, and pure `followers`/`following` lists), raised stale error fallback to **10 min**, and increased the Worker RPC cache cap from `32` to `64`.
+  - Exempted hero cover posters (`.cover-wrap img.cover`, `fetchPriority="high"`), profile avatars, and the nav logo from lazy loading, and expanded off-screen row skipping to search results, favorites grids, relations, characters/staff, recommendations, and reviews.
 
 ---
 

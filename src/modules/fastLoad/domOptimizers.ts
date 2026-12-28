@@ -4,17 +4,39 @@ import { CFG, stats, attempt, idle } from './config';
 
 const patchedCreateFns = new WeakSet<Function>();
 
+const HERO_PRIORITY_SEL = '.cover-wrap img.cover';
+const HERO_EAGER_SEL = '.cover-wrap img.cover, .banner-content img.avatar, .logo img';
+
+function promoteHeroImg(el: any): void {
+  if (!el || el.nodeType !== 1 || el.localName !== 'img') return;
+  try {
+    el.loading = 'eager';
+    el.decoding = 'sync';
+    if (typeof el.matches === 'function' && el.matches(HERO_PRIORITY_SEL)) {
+      el.fetchPriority = 'high';
+    }
+  } catch {
+  }
+}
+
 /**
  * Patches `createElement`, `innerHTML`, and `insertAdjacentHTML` so newly created
- * media elements default to lazy loading without overriding explicit attributes.
- * @returns Cleanup callback that restores the original descriptors and prototypes.
+ * media elements default to lazy loading without overriding explicit attributes,
+ * while promoting above-the-fold hero/cover/logo images back to eager loading.
+ * @returns Cleanup callback that restores the original descriptors, timers, and prototypes.
  */
-export function installLazyMedia(): CleanupFn {
+export function installLazyMedia(deps?: {
+  listen?: (t: EventTarget, type: string, fn: any, opts?: any) => CleanupFn;
+}): CleanupFn {
   const restores: Array<() => void> = [];
   const lazify = (el: any) => {
     if (!el || el.nodeType !== 1) return;
     switch (el.localName) {
       case 'img':
+        if (typeof el.matches === 'function' && el.matches(HERO_EAGER_SEL)) {
+          promoteHeroImg(el);
+          break;
+        }
         if (!el.hasAttribute('loading')) el.loading = 'lazy';
         if (!el.hasAttribute('decoding')) el.decoding = 'async';
         break;
@@ -144,7 +166,42 @@ export function installLazyMedia(): CleanupFn {
     });
   });
 
+  // `createElement('img')` cannot identify hero images before classes/parents exist,
+  // so re-promote mounted cover/avatar/logo elements shortly after boot and navigation.
+  let disposed = false;
+  let heroTimers: any[] = [];
+  const promoteHeroImages = () => {
+    if (disposed) return;
+    attempt(() => {
+      doc.querySelectorAll(HERO_EAGER_SEL).forEach(promoteHeroImg);
+    });
+  };
+  const scheduleHeroPromote = () => {
+    heroTimers.forEach(clearTimeout);
+    heroTimers = [];
+    if (disposed) return;
+    promoteHeroImages();
+    heroTimers = [0, 250].map((ms) => setTimeout(promoteHeroImages, ms));
+  };
+  onNav(scheduleHeroPromote);
+  const addListener =
+    deps?.listen ??
+    ((t: EventTarget, type: string, fn: any, opts?: any): CleanupFn => {
+      t.addEventListener(type, fn, opts);
+      return () => t.removeEventListener(type, fn, opts);
+    });
+  if (doc.readyState !== 'loading') {
+    scheduleHeroPromote();
+  } else {
+    restores.push(addListener(doc, 'DOMContentLoaded', () => scheduleHeroPromote(), { once: true }));
+  }
+
   return () => {
+    disposed = true;
+    heroTimers.forEach(clearTimeout);
+    heroTimers = [];
+    const navIdx = navListeners.indexOf(scheduleHeroPromote);
+    if (navIdx >= 0) navListeners.splice(navIdx, 1);
     for (let i = restores.length - 1; i >= 0; i--) {
       attempt(restores[i]);
     }
@@ -155,7 +212,13 @@ export function installLazyMedia(): CleanupFn {
 const ROW_GROUPS = [
   { selector: '.medialist .entry.row', h: 56 },
   { selector: '.medialist .entry-card', h: 220 },
-  { selector: '.activity-entry', h: 160 }
+  { selector: '.activity-entry', h: 160 },
+  { selector: '.results .media-card', h: 260 },
+  { selector: '.favourites-wrap .favourite', h: 115 },
+  { selector: '.media-preview-card', h: 115 },
+  { selector: '.role-card', h: 80 },
+  { selector: '.recommendation-card', h: 180 },
+  { selector: '.review-card', h: 120 }
 ];
 
 function injectCSS(text: string): CleanupFn {

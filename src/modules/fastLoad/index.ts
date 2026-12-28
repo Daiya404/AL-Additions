@@ -36,6 +36,7 @@ import {
   initRoutes,
   cleanupRoutes,
   loadRoutes,
+  rememberRpcQuery,
   triggerEarlyStart,
   scheduleAutoPrefetch,
   installPointerPrefetch
@@ -56,7 +57,7 @@ defineModule({
       type: 'toggle',
       def: true,
       title: 'Cache Site API Requests',
-      help: "Temporarily caches AniList's own page requests (15 s fresh, 5 min fallback on errors) and merges duplicate requests sent at the same time."
+      help: "Temporarily caches AniList's own page requests (15 s–5 min fresh depending on page type, 10 min fallback on errors) and merges duplicate requests sent at the same time."
     },
     {
       key: 'fastLoadWorkerCache',
@@ -77,9 +78,9 @@ defineModule({
       key: 'fastLoadEarlyStart',
       type: 'toggle',
       def: true,
-      dependsOn: ['fastLoadGqlCache'],
+      dependsOnAny: ['fastLoadGqlCache', 'fastLoadWorkerCache'],
       title: 'Start Page Requests Earlier',
-      help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires Cache Site API Requests."
+      help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires at least one cache option above."
     },
     {
       key: 'fastLoadLazyMedia',
@@ -154,7 +155,7 @@ defineModule({
     const gqlCacheOn = Boolean(ctx.get<boolean>('fastLoadGqlCache')) && CFG.gqlTtl > 0;
     const workerCacheOn = Boolean(ctx.get<boolean>('fastLoadWorkerCache'));
     const prefetchOn = Boolean(ctx.get<boolean>('fastLoadPrefetch')) && (gqlCacheOn || workerCacheOn);
-    const earlyStartOn = Boolean(ctx.get<boolean>('fastLoadEarlyStart')) && gqlCacheOn;
+    const earlyStartOn = Boolean(ctx.get<boolean>('fastLoadEarlyStart')) && (gqlCacheOn || workerCacheOn);
     const lazyMediaOn = Boolean(ctx.get<boolean>('fastLoadLazyMedia')) && CFG.lazyMedia;
     const rowSkippingOn = Boolean(ctx.get<boolean>('fastLoadRowSkipping')) && CFG.rowSkipping;
     const coalesceObserversOn = Boolean(ctx.get<boolean>('fastLoadCoalesceObservers')) && CFG.coalesceObservers;
@@ -263,7 +264,7 @@ defineModule({
     }
     // Worker RPC list caching is independent of `window.fetch` wrapping.
     if (workerCacheOn) {
-      const unhookWorker = attempt(() => hookWorker(yielded));
+      const unhookWorker = attempt(() => hookWorker(yielded, rememberRpcQuery));
       if (unhookWorker) ctx.onCleanup(unhookWorker);
     }
     if (coalesceObserversOn) {
@@ -271,7 +272,7 @@ defineModule({
       if (undoObservers) ctx.onCleanup(undoObservers);
     }
     if (lazyMediaOn) {
-      const undoLazyMedia = attempt(installLazyMedia);
+      const undoLazyMedia = attempt(() => installLazyMedia({ listen: ctx.listen }));
       if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
     }
     if (rowSkippingOn) {
@@ -283,7 +284,7 @@ defineModule({
       loadRoutes();
       triggerEarlyStart(yielded);
       navListeners.push(() => triggerEarlyStart(yielded));
-    } else if (prefetchOn && gqlCacheOn) {
+    } else if (prefetchOn) {
       loadRoutes();
     }
 

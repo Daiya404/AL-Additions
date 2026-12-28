@@ -6,7 +6,7 @@ export const CFG = {
   observerBatchMs: 80,
 
   gqlTtl: 15_000,
-  gqlStaleTtl: 5 * 60_000,
+  gqlStaleTtl: 10 * 60_000,
   gqlMaxBytes: 64 * 1024 * 1024,
   gqlMaxEntryBytes: 24 * 1024 * 1024,
 

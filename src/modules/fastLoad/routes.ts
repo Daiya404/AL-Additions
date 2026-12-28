@@ -15,7 +15,7 @@ import {
 import { CFG, stats, attempt } from './config';
 import { isGraphQL } from './graphql';
 import { isMutation, isVolatile } from './helpers';
-import { lastAuth, prefetchWorkerList } from './worker';
+import { lastAuth, prefetchWorkerList, prefetchWorkerQuery, type RpcRouteCapture } from './worker';
 import type { CleanupFn, DebouncedFn, FeatureContext } from '../../types';
 
 const sameId = (a: any, b: any) =>
@@ -113,7 +113,10 @@ export function replacePageId(value: any, from: any, to: any): number {
 
 /** Persisted map of learned route shapes to their initial GraphQL request templates. */
 export const learned = new Map<string, any>();
+/** Persisted map of learned route shapes to their initial Worker RPC request templates. */
+export const learnedRpc = new Map<string, any>();
 const ROUTES_KEY = 'routes:v4';
+const RPC_ROUTES_KEY = 'rpcRoutes:v1';
 const ROUTES_TTL = 30 * 86400e3;
 
 /** Timer helpers injected from `FeatureContext` so route timers auto-cancel on module disposal. */
@@ -145,14 +148,29 @@ let autoPrefetchCancel: CleanupFn | null = null;
 let dwellCancel: CleanupFn | null = null;
 const pendingAutoPrefetchCancels = new Set<CleanupFn>();
 
+let httpRoutesDirty = false;
+let rpcRoutesDirty = false;
+
 function writeLearnedRoutes(): void {
   if (routesDisposed) return;
-  attempt(() => {
-    const out: Record<string, any> = {};
-    for (const [shape, v] of [...learned].slice(-40))
-      out[shape] = { t: v.t, id: v.route.id, static: !!v.route.static, reqs: v.reqs };
-    coreStorage?.set(ROUTES_KEY, out);
-  });
+  if (httpRoutesDirty) {
+    httpRoutesDirty = false;
+    attempt(() => {
+      const out: Record<string, any> = {};
+      for (const [shape, v] of [...learned].slice(-40))
+        out[shape] = { t: v.t, id: v.route.id, static: !!v.route.static, reqs: v.reqs };
+      coreStorage?.set(ROUTES_KEY, out);
+    });
+  }
+  if (rpcRoutesDirty) {
+    rpcRoutesDirty = false;
+    attempt(() => {
+      const out: Record<string, any> = {};
+      for (const [shape, v] of [...learnedRpc].slice(-40))
+        out[shape] = { t: v.t, id: v.route.id, static: !!v.route.static, reqs: v.reqs };
+      coreStorage?.set(RPC_ROUTES_KEY, out);
+    });
+  }
 }
 
 function clearPendingAutoPrefetchTimers(): void {
@@ -196,9 +214,13 @@ export function cleanupRoutes(disposeTimers = false): void {
     routeTimers = null;
     persistDebounced = null;
     learned.clear();
+    learnedRpc.clear();
+    httpRoutesDirty = false;
+    rpcRoutesDirty = false;
     prefetched.clear();
     stamps.length = 0;
     learning = { key: '', started: 0, route: null, reqs: [] };
+    learningRpc = { key: '', started: 0, route: null, reqs: [] };
   }
 }
 
@@ -208,13 +230,13 @@ export const persistRoutes = () => {
   persistDebounced?.();
 };
 
-/** Restores non-expired learned route templates from `coreStorage`, filtering to valid GraphQL URLs. */
+/** Restores non-expired learned HTTP and Worker RPC route templates from `coreStorage`. */
 export function loadRoutes() {
   attempt(() => {
+    const now = Date.now();
     const raw = coreStorage?.get<any>(ROUTES_KEY, null);
     const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (data && typeof data === 'object') {
-      const now = Date.now();
       for (const [shape, v] of Object.entries(data) as any) {
         if (!v || !Array.isArray(v.reqs) || typeof v.t !== 'number' || now - v.t > ROUTES_TTL) continue;
         const reqs = v.reqs.filter(
@@ -229,6 +251,25 @@ export function loadRoutes() {
         if (reqs.length) learned.set(shape, { route: { shape, id: v.id, static: !!v.static }, reqs, t: v.t });
       }
     }
+    const rawRpc = coreStorage?.get<any>(RPC_ROUTES_KEY, null);
+    const rpcData = typeof rawRpc === 'string' ? JSON.parse(rawRpc) : rawRpc;
+    if (rpcData && typeof rpcData === 'object') {
+      for (const [shape, v] of Object.entries(rpcData) as any) {
+        if (!v || !Array.isArray(v.reqs) || typeof v.t !== 'number' || now - v.t > ROUTES_TTL) continue;
+        const reqs = v.reqs.filter(
+          (r: any) =>
+            r &&
+            typeof r.query === 'string' &&
+            typeof r.endpoint === 'string' &&
+            isGraphQL(r.endpoint) &&
+            r.variables &&
+            typeof r.variables === 'object' &&
+            r.headers &&
+            typeof r.headers === 'object'
+        );
+        if (reqs.length) learnedRpc.set(shape, { route: { shape, id: v.id, static: !!v.static }, reqs, t: v.t });
+      }
+    }
   });
 }
 
@@ -238,12 +279,22 @@ let learning: { key: string; started: number; route: any; reqs: any[] } = {
   route: null,
   reqs: []
 };
+let learningRpc: { key: string; started: number; route: any; reqs: any[] } = {
+  key: '',
+  started: 0,
+  route: null,
+  reqs: []
+};
 
-/** Resets the per-navigation query learning window when the current pathname changes. */
+/** Resets the per-navigation query learning windows when the current pathname changes. */
 export function refreshLearning() {
   const key = win.location.pathname + (STATIC_ROUTE.test(win.location.pathname) ? win.location.search : '');
-  if (learning.key === key) return;
-  learning = { key, started: 0, route: here(), reqs: [] };
+  if (learning.key !== key) {
+    learning = { key, started: 0, route: here(), reqs: [] };
+  }
+  if (learningRpc.key !== key) {
+    learningRpc = { key, started: 0, route: here(), reqs: [] };
+  }
 }
 
 /**
@@ -306,6 +357,51 @@ export function rememberQuery(desc: any, parsed: any) {
     });
   }
 
+  httpRoutesDirty = true;
+  persistRoutes();
+}
+
+/**
+ * Records an initial non-list Worker RPC query under the active route shape within
+ * `CFG.learnWindowMs`, stripping `Authorization` headers before storing under `rpcRoutes:v1`.
+ * @param capture Sanitized Worker RPC request metadata.
+ */
+export function rememberRpcQuery(capture: RpcRouteCapture): void {
+  refreshLearning();
+  if (!routeFlags.workerCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learningRpc.route) return;
+  if (!learningRpc.started) learningRpc.started = Date.now();
+  if (Date.now() - learningRpc.started > CFG.learnWindowMs) return;
+  if (learningRpc.reqs.length >= CFG.learnMaxReqs) return;
+  if (!isGraphQL(capture.endpoint)) return;
+  if (isMutation({ query: capture.query }) || isVolatile({ query: capture.query })) return;
+  if (!learningRpc.route.static && !hasPageId(capture.variables, learningRpc.route.id)) return;
+
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(capture.headers || {})) {
+    if (/^authorization$/i.test(k)) continue;
+    headers[k] = String(v);
+  }
+  let clonedVars: Record<string, any> = {};
+  try {
+    clonedVars = JSON.parse(JSON.stringify(capture.variables || {}));
+  } catch {
+    return;
+  }
+  learningRpc.reqs.push({
+    endpoint: capture.endpoint,
+    query: capture.query,
+    variables: clonedVars,
+    headers,
+    auth: Boolean(capture.auth),
+    options: capture.options
+  });
+  learnedRpc.delete(learningRpc.route.shape);
+  learnedRpc.set(learningRpc.route.shape, {
+    route: learningRpc.route,
+    reqs: [...learningRpc.reqs],
+    t: Date.now()
+  });
+  rpcRoutesDirty = true;
   persistRoutes();
 }
 
@@ -367,15 +463,71 @@ export function replayRoute(known: any, route: any, yielded: () => boolean) {
 }
 
 /**
- * Dispatches learned queries immediately upon route entry when `CFG.earlyStart` is enabled.
+ * Replays learned Worker RPC queries for a target route via `prefetchWorkerQuery`.
+ * @param known Learned RPC route template entry from `learnedRpc`.
+ * @param route Target parsed route descriptor.
+ * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
+ * @returns Count of RPC prefetch messages dispatched.
+ */
+export function replayRpcRoute(known: any, route: any, yielded: () => boolean): number {
+  if (routesDisposed || !routeFlags.workerCache || yielded()) return 0;
+  let sent = 0;
+  for (const request of known.reqs) {
+    if (isMutation({ query: request.query }) || isVolatile({ query: request.query })) continue;
+    let variables: Record<string, any>;
+    try {
+      variables = JSON.parse(JSON.stringify(request.variables || {}));
+    } catch {
+      continue;
+    }
+    if (!known.route.static && !sameId(known.route.id, route.id)) {
+      if (!replacePageId(variables, known.route.id, route.id)) continue;
+    }
+    if (request.auth && !getReplayAuthToken()) continue;
+    if (
+      prefetchWorkerQuery(
+        {
+          endpoint: request.endpoint,
+          query: request.query,
+          variables,
+          headers: request.headers || {},
+          auth: Boolean(request.auth),
+          options: request.options
+        },
+        yielded
+      )
+    ) {
+      stamps.push(Date.now());
+      sent++;
+    }
+  }
+  return sent;
+}
+
+/**
+ * Dispatches learned HTTP and Worker RPC queries immediately upon route entry when enabled.
  * @param yielded Predicate returning `true` when standalone FastLoad has taken over.
  */
 export const triggerEarlyStart = (yielded: () => boolean) => {
   attempt(() => {
-    if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache || (navigator as any).connection?.saveData) return;
+    if (
+      routesDisposed ||
+      !routeFlags.earlyStart ||
+      (!routeFlags.gqlCache && !routeFlags.workerCache) ||
+      (navigator as any).connection?.saveData
+    ) {
+      return;
+    }
     const route = here();
-    const known = route && learned.get(route.shape);
-    if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+    if (!route) return;
+    if (routeFlags.gqlCache) {
+      const known = learned.get(route.shape);
+      if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+    }
+    if (routeFlags.workerCache) {
+      const knownRpc = learnedRpc.get(route.shape);
+      if (knownRpc) stats.earlyStarts += replayRpcRoute(knownRpc, route, yielded);
+    }
   });
 };
 
@@ -417,21 +569,30 @@ export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
     return;
   }
 
-  if (!routeFlags.gqlCache) return;
+  if (!routeFlags.gqlCache && !routeFlags.workerCache) return;
 
   const route = parseRoute(url.pathname, url.search);
   if (!route || route.static) return;
-  const known = learned.get(route.shape);
-  if (!known || known.route.static) return;
-  if (typeof known.route.id !== typeof route.id) {
-    if (typeof known.route.id === 'number' && typeof route.id === 'string') {
-      if (userMap.get(route.id.toLowerCase()) !== known.route.id) return;
-    } else if (typeof known.route.id === 'string' && typeof route.id === 'number') {
-      if (userMap.get(known.route.id.toLowerCase()) !== route.id) return;
-    } else {
-      return;
+
+  const templateMatchesRoute = (entry: any): boolean => {
+    if (!entry || entry.route.static) return false;
+    if (typeof entry.route.id !== typeof route.id) {
+      if (typeof entry.route.id === 'number' && typeof route.id === 'string') {
+        return userMap.get(route.id.toLowerCase()) === entry.route.id;
+      }
+      if (typeof entry.route.id === 'string' && typeof route.id === 'number') {
+        return userMap.get(entry.route.id.toLowerCase()) === route.id;
+      }
+      return false;
     }
-  }
+    return true;
+  };
+
+  const knownHttp = routeFlags.gqlCache ? learned.get(route.shape) : undefined;
+  const knownRpc = routeFlags.workerCache ? learnedRpc.get(route.shape) : undefined;
+  const httpOk = templateMatchesRoute(knownHttp);
+  const rpcOk = templateMatchesRoute(knownRpc);
+  if (!httpOk && !rpcOk) return;
 
   const current = here();
   if (current && current.shape === route.shape && sameId(current.id, route.id)) return;
@@ -449,9 +610,12 @@ export function prefetchFor(anchor: HTMLAnchorElement, yielded: () => boolean) {
       prefetched.delete(oldest);
     }
   }
-  if (stamps.length + known.reqs.length > CFG.prefetchMaxPerMin) return;
+  const plannedReqs = (httpOk ? knownHttp.reqs.length : 0) + (rpcOk ? knownRpc.reqs.length : 0);
+  if (stamps.length + plannedReqs > CFG.prefetchMaxPerMin) return;
 
-  const sent = replayRoute(known, route, yielded);
+  let sent = 0;
+  if (httpOk) sent += replayRoute(knownHttp, route, yielded);
+  if (rpcOk) sent += replayRpcRoute(knownRpc, route, yielded);
   if (sent) {
     prefetched.set(key, now);
     stats.prefetched += sent;
