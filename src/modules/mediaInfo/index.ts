@@ -111,6 +111,8 @@ defineModule({
     let saving = false;
     let routeAt = Date.now();
     let cancelSchedule: CleanupFn | null = null;
+    // Holds fetched media/viewer data if the API finishes before `.sidebar > .data` mounts.
+    let readyData: { key: string; info: any; fmt: string } | null = null;
     // Caps consecutive failed metadata fetches per route key to avoid hammering the API.
     let retry = { key: null as string | null, at: 0, count: 0 };
     const MAX_FAILURES = 3;
@@ -126,6 +128,11 @@ defineModule({
         cancelSchedule = null;
         render();
       }, ms);
+    };
+    const ensureMountPoll = (ms = 250): void => {
+      // Do not reset an active poll timer on body mutations, or busy Vue renders delay mounting.
+      if (cancelSchedule) return;
+      schedule(ms);
     };
 
     function renderConnect(
@@ -263,13 +270,16 @@ defineModule({
         schedule(200);
         return;
       }
+      if (force) readyData = null;
       if (!force && retry.key === key && (retry.count >= MAX_FAILURES || Date.now() < retry.at)) return;
-      if (!findSpot()) {
-        if (Date.now() - routeAt < 15000) schedule(800);
-        return;
-      }
 
-      if (!ctx.api.hasAuth()) return renderConnect(key, 'none', rc);
+      if (!ctx.api.hasAuth()) {
+        if (!findSpot()) {
+          if (Date.now() - routeAt < 15000) ensureMountPoll(250);
+          return;
+        }
+        return renderConnect(key, 'none', rc);
+      }
 
       const g = gen;
       const stale = (): boolean => disposed || g !== gen || rc.signal.aborted || currentRoute?.id !== route.id;
@@ -280,28 +290,41 @@ defineModule({
       try {
         let info: any = null;
         let fmt: string | null = null;
-        try {
-          info = await rc.api.media.get(route.id, route.type, { throwAuth: true });
-          if (stale()) return;
-          if (info) fmt = (await rc.api.viewer())?.scoreFormat || null;
-        } catch (e: any) {
-          if (stale()) return;
-          if (e?.auth) return renderConnect(key, 'rejected', rc);
-          info = null;
+        if (!force && readyData?.key === key) {
+          info = readyData.info;
+          fmt = readyData.fmt;
+        } else {
+          try {
+            // Fetch media metadata and viewer score format in parallel before waiting for sidebar DOM.
+            const [fetchedInfo, viewerInfo] = await Promise.all([
+              rc.api.media.get(route.id, route.type, { throwAuth: true }),
+              tryOr(() => rc.api.viewer())
+            ]);
+            if (stale()) return;
+            info = fetchedInfo;
+            fmt = viewerInfo?.scoreFormat || null;
+          } catch (e: any) {
+            if (stale()) return;
+            if (e?.auth) return renderConnect(key, 'rejected', rc);
+            info = null;
+          }
         }
 
         if (stale()) return;
         if (!info || !fmt) {
+          readyData = null;
           if (!ctx.api.hasAuth()) return renderConnect(key, 'none', rc);
           retry = { key, at: Date.now() + 15000, count: retry.key === key ? retry.count + 1 : 1 };
           if (retry.count < MAX_FAILURES) schedule(15500);
           return;
         }
+        readyData = { key, info, fmt };
         const spot = findSpot();
         if (!spot) {
-          schedule(800);
+          if (Date.now() - routeAt < 15000) ensureMountPoll(250);
           return;
         }
+        readyData = null;
 
         const entry = info.mediaListEntry || { score: 0, progress: 0 };
         const max = maxOf(info, route.type);
@@ -509,21 +532,32 @@ defineModule({
       currentRc = rc;
       gen++;
       shown = null;
+      readyData = null;
       rerender = false;
       routeAt = Date.now();
       retry = { key: null, at: 0, count: 0 };
       panel()?.remove();
 
-      // Defer longer on initial document load while Vue hydrates the sidebar.
-      schedule(document.readyState === 'complete' ? 500 : 1200);
-      rc.listen(window, 'load', () => schedule(500), { once: true });
+      // Start fetching immediately on route entry instead of waiting for hydration timers.
+      void render();
+      rc.listen(window, 'load', () => {
+        if (!panel() && !rendering && !saving) void render();
+      }, { once: true });
       rc.listen(window, 'focus', () => {
         if (panel()?.dataset.mode === 'connect' && ctx.api.hasAuth()) render(true);
       });
       rc.onBodyMutation(() => {
         if (currentRoute !== r || panel() || rendering || saving) return;
         if (retry.key === `${r.type}:${r.id}` && retry.count >= MAX_FAILURES) return;
-        schedule(500);
+        if (readyData?.key === `${r.type}:${r.id}`) {
+          if (findSpot()) void render();
+          return;
+        }
+        if (findSpot()) {
+          void render();
+        } else if (Date.now() - routeAt < 15000) {
+          ensureMountPoll(250);
+        }
       });
       return () => {
         cancelSchedule?.();
@@ -533,6 +567,7 @@ defineModule({
           currentRc = null;
         }
         rerender = false;
+        readyData = null;
         gen++;
         shown = null;
         panel()?.remove();
@@ -543,6 +578,7 @@ defineModule({
       currentRoute = null;
       currentRc = null;
       rerender = false;
+      readyData = null;
       gen++;
       cancelSchedule?.();
       cancelSchedule = null;

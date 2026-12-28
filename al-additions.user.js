@@ -17733,6 +17733,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			let saving = false;
 			let routeAt = Date.now();
 			let cancelSchedule = null;
+			let readyData = null;
 			let retry = {
 				key: null,
 				at: 0,
@@ -17751,6 +17752,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					cancelSchedule = null;
 					render();
 				}, ms);
+			};
+			const ensureMountPoll = (ms = 250) => {
+				if (cancelSchedule) return;
+				schedule(ms);
 			};
 			function renderConnect(key, reason = "none", rc = currentRc) {
 				const spot = findSpot();
@@ -17842,12 +17847,15 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					schedule(200);
 					return;
 				}
+				if (force) readyData = null;
 				if (!force && retry.key === key && (retry.count >= MAX_FAILURES || Date.now() < retry.at)) return;
-				if (!findSpot()) {
-					if (Date.now() - routeAt < 15e3) schedule(800);
-					return;
+				if (!ctx.api.hasAuth()) {
+					if (!findSpot()) {
+						if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
+						return;
+					}
+					return renderConnect(key, "none", rc);
 				}
-				if (!ctx.api.hasAuth()) return renderConnect(key, "none", rc);
 				const g = gen;
 				const stale = () => disposed || g !== gen || rc.signal.aborted || currentRoute?.id !== route.id;
 				cancelSchedule?.();
@@ -17857,10 +17865,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				try {
 					let info = null;
 					let fmt = null;
-					try {
-						info = await rc.api.media.get(route.id, route.type, { throwAuth: true });
+					if (!force && readyData?.key === key) {
+						info = readyData.info;
+						fmt = readyData.fmt;
+					} else try {
+						const [fetchedInfo, viewerInfo] = await Promise.all([rc.api.media.get(route.id, route.type, { throwAuth: true }), tryOr(() => rc.api.viewer())]);
 						if (stale()) return;
-						if (info) fmt = (await rc.api.viewer())?.scoreFormat || null;
+						info = fetchedInfo;
+						fmt = viewerInfo?.scoreFormat || null;
 					} catch (e) {
 						if (stale()) return;
 						if (e?.auth) return renderConnect(key, "rejected", rc);
@@ -17868,6 +17880,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					}
 					if (stale()) return;
 					if (!info || !fmt) {
+						readyData = null;
 						if (!ctx.api.hasAuth()) return renderConnect(key, "none", rc);
 						retry = {
 							key,
@@ -17877,11 +17890,17 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						if (retry.count < MAX_FAILURES) schedule(15500);
 						return;
 					}
+					readyData = {
+						key,
+						info,
+						fmt
+					};
 					const spot = findSpot();
 					if (!spot) {
-						schedule(800);
+						if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
 						return;
 					}
+					readyData = null;
 					const entry = info.mediaListEntry || {
 						score: 0,
 						progress: 0
@@ -18066,6 +18085,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				currentRc = rc;
 				gen++;
 				shown = null;
+				readyData = null;
 				rerender = false;
 				routeAt = Date.now();
 				retry = {
@@ -18074,15 +18094,22 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					count: 0
 				};
 				panel()?.remove();
-				schedule(document.readyState === "complete" ? 500 : 1200);
-				rc.listen(window, "load", () => schedule(500), { once: true });
+				render();
+				rc.listen(window, "load", () => {
+					if (!panel() && !rendering && !saving) render();
+				}, { once: true });
 				rc.listen(window, "focus", () => {
 					if (panel()?.dataset.mode === "connect" && ctx.api.hasAuth()) render(true);
 				});
 				rc.onBodyMutation(() => {
 					if (currentRoute !== r || panel() || rendering || saving) return;
 					if (retry.key === `${r.type}:${r.id}` && retry.count >= MAX_FAILURES) return;
-					schedule(500);
+					if (readyData?.key === `${r.type}:${r.id}`) {
+						if (findSpot()) render();
+						return;
+					}
+					if (findSpot()) render();
+					else if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
 				});
 				return () => {
 					cancelSchedule?.();
@@ -18092,6 +18119,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						currentRc = null;
 					}
 					rerender = false;
+					readyData = null;
 					gen++;
 					shown = null;
 					panel()?.remove();
@@ -18102,6 +18130,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				currentRoute = null;
 				currentRc = null;
 				rerender = false;
+				readyData = null;
 				gen++;
 				cancelSchedule?.();
 				cancelSchedule = null;

@@ -24,6 +24,7 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
   - Enabled all 7 sub-switches by default (turning on **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, **Batch Page-Change Watchers**, and **Start Page Requests Earlier**), decoupled **Cache User List Loads** from `fetch` caching, and updated **Start Page Requests Earlier** to work whenever either cache option is enabled.
   - Raised fresh cache TTL to **3 min** for slow-changing pages (`User`, favorites, stats, anime/manga/character/staff/studio, and pure `followers`/`following` lists), raised stale error fallback to **10 min**, and increased the Worker RPC cache cap from `32` to `64`.
   - Exempted hero cover posters (`.cover-wrap img.cover`, `fetchPriority="high"`), profile avatars, and the nav logo from lazy loading, and expanded off-screen row skipping to search results, favorites grids, relations, characters/staff, recommendations, and reviews.
+- **List Score & Progress Editor:** starts fetching media metadata and viewer score format in parallel immediately on route entry (instead of waiting for hydration timers or `.sidebar > .data`) and mounts the panel as soon as the sidebar appears without postponing on busy DOM updates.
 
 ---
 
