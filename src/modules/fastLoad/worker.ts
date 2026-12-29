@@ -67,6 +67,7 @@ export const workerPending = new WeakMap<
       epoch?: number;
       extraKeys?: string[];
       staleMsg?: any;
+      expectedPageId?: string;
       url?: string;
       query?: string;
       variables?: Record<string, any>;
@@ -146,10 +147,17 @@ export const isRpcFetch = (d: any) =>
  * @returns Canonical cache key string prefixed with `'rpc'`.
  */
 export const rpcKey = (params: any[]) => {
-  const [endpoint, query, variables, headers] = params;
+  const [endpoint, query, variables, headers, options] = params;
   const auth = String(headers?.Authorization ?? headers?.authorization ?? '');
-  return buildQueryCacheKey('rpc', endpoint, query, variables, auth);
+  const base = buildQueryCacheKey('rpc', endpoint, query, variables, auth);
+  const pageId = typeof options?.page?.id === 'string' ? options.page.id : '';
+  // Isolate non-list RPC entries by AniList's normalizr `options.page.id` so distinct page keys never collide.
+  return pageId && !base.startsWith('rpc:MediaListCollection:') ? `${base}\u0001${pageId}` : base;
 };
+
+function hasPageIdMismatch(expectedPageId: string | undefined, result: any): boolean {
+  return Boolean(expectedPageId && typeof result?.result === 'string' && result.result !== expectedPageId);
+}
 
 function hasMediaListNextChunk(res: any): boolean {
   if (!res || typeof res !== 'object') return false;
@@ -403,6 +411,10 @@ export const onIn = function (this: any, ev: MessageEvent) {
       const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
       // Do not cache partial chunked responses under canonical unfiltered keys.
       if (unfilteredMlcMatch && hasNextChunk) {
+        return;
+      }
+      if (hasPageIdMismatch(p.expectedPageId, d.result)) {
+        fastLoadRpcLog?.debug('Skipped caching mismatched page ID:', p.expectedPageId, d.result?.result);
         return;
       }
 
@@ -767,6 +779,14 @@ export function prefetchWorkerQuery(req: RpcRouteCapture, yielded?: () => boolea
     activePrefetchCleanups.delete(finish);
     if (timer !== undefined) clearTimeout(timer);
     if (d.error == null) {
+      const expectedPageId = typeof req.options?.page?.id === 'string' ? req.options.page.id : undefined;
+      if (hasPageIdMismatch(expectedPageId, d.result)) {
+        fastLoadRpcLog?.debug('Route prefetch page ID mismatch:', expectedPageId, d.result?.result);
+        clearOwnInflight();
+        flight.reject(new Error('page-id-mismatch'));
+        attempt(() => w.terminate());
+        return;
+      }
       attempt(() => {
         extractUsersFromRpcResult(d.result);
         const cached = { time: Date.now(), msg: clone(d) };
@@ -1102,6 +1122,7 @@ export function hookWorker(yielded: () => boolean, onRpcQuery?: (capture: RpcRou
                 epoch: rpcEpoch,
                 extraKeys,
                 staleMsg,
+                expectedPageId: typeof data.params[4]?.page?.id === 'string' ? data.params[4].page.id : undefined,
                 url,
                 query: queryStr,
                 variables: varsObj,

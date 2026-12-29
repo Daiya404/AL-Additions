@@ -12099,9 +12099,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var findWorkerUrl = () => workerUrl || performance.getEntriesByType("resource").map((e) => e.name).find((n) => /\.worker\.js(?:\?|$)/.test(n)) || attempt(() => coreStorage?.get("workerUrl", null)) || null;
 	var isRpcFetch = (d) => !!d && d.type === "RPC" && d.method === "fetch" && Array.isArray(d.params) && typeof d.params[1] === "string";
 	var rpcKey = (params) => {
-		const [endpoint, query, variables, headers] = params;
-		return buildQueryCacheKey("rpc", endpoint, query, variables, String(headers?.Authorization ?? headers?.authorization ?? ""));
+		const [endpoint, query, variables, headers, options] = params;
+		const base = buildQueryCacheKey("rpc", endpoint, query, variables, String(headers?.Authorization ?? headers?.authorization ?? ""));
+		const pageId = typeof options?.page?.id === "string" ? options.page.id : "";
+		return pageId && !base.startsWith("rpc:MediaListCollection:") ? `${base}\u0001${pageId}` : base;
 	};
+	function hasPageIdMismatch(expectedPageId, result) {
+		return Boolean(expectedPageId && typeof result?.result === "string" && result.result !== expectedPageId);
+	}
 	function hasMediaListNextChunk(res) {
 		if (!res || typeof res !== "object") return false;
 		return res.hasNextChunk === true || res.MediaListCollection?.hasNextChunk === true || res.data?.MediaListCollection?.hasNextChunk === true;
@@ -12269,6 +12274,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const hasNextChunk = hasMediaListNextChunk(d.result);
 			const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
 			if (unfilteredMlcMatch && hasNextChunk) return;
+			if (hasPageIdMismatch(p.expectedPageId, d.result)) {
+				fastLoadRpcLog?.debug("Skipped caching mismatched page ID:", p.expectedPageId, d.result?.result);
+				return;
+			}
 			const cached = {
 				time: Date.now(),
 				msg: clone(d)
@@ -12589,6 +12598,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			activePrefetchCleanups.delete(finish);
 			if (timer !== void 0) clearTimeout(timer);
 			if (d.error == null) {
+				const expectedPageId = typeof req.options?.page?.id === "string" ? req.options.page.id : void 0;
+				if (hasPageIdMismatch(expectedPageId, d.result)) {
+					fastLoadRpcLog?.debug("Route prefetch page ID mismatch:", expectedPageId, d.result?.result);
+					clearOwnInflight();
+					flight.reject(new Error("page-id-mismatch"));
+					attempt(() => w.terminate());
+					return;
+				}
 				attempt(() => {
 					extractUsersFromRpcResult(d.result);
 					const cached = {
@@ -12904,6 +12921,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									epoch: rpcEpoch,
 									extraKeys,
 									staleMsg,
+									expectedPageId: typeof data.params[4]?.page?.id === "string" ? data.params[4].page.id : void 0,
 									url,
 									query: queryStr,
 									variables: varsObj,
@@ -13755,6 +13773,52 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 		return sent;
 	}
+	var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	function replaceToken(str, token, replacement) {
+		const raw = String(token);
+		if (!raw) return str;
+		const re = typeof token === "number" || /^\d+$/.test(raw) ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`, "g") : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, "gi");
+		return str.replace(re, `$1${String(replacement)}`);
+	}
+	function hasToken(str, token) {
+		const raw = String(token);
+		if (!raw) return false;
+		return (typeof token === "number" || /^\d+$/.test(raw) ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`) : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, "i")).test(str);
+	}
+	function cloneAndRewriteOptions(options, from, to) {
+		if (options === void 0 || options === null) return {
+			ok: true,
+			options
+		};
+		let cloned;
+		try {
+			cloned = JSON.parse(JSON.stringify(options));
+		} catch {
+			return { ok: false };
+		}
+		if (!cloned || typeof cloned !== "object" || sameId(from, to)) return {
+			ok: true,
+			options: cloned
+		};
+		const fromUserId = typeof from === "string" ? userMap.get(from.toLowerCase()) : void 0;
+		const toUserId = typeof to === "string" ? userMap.get(to.toLowerCase()) : void 0;
+		if (typeof cloned.page?.id === "string") {
+			let nextPageId = cloned.page.id;
+			if (typeof from === typeof to) nextPageId = replaceToken(nextPageId, from, to);
+			if (fromUserId != null && toUserId != null) nextPageId = replaceToken(nextPageId, fromUserId, toUserId);
+			if (typeof from === "number" && hasToken(nextPageId, from) || fromUserId != null && fromUserId !== toUserId && hasToken(nextPageId, fromUserId) || typeof from === "string" && typeof to === "string" && hasToken(nextPageId, from) && !sameId(from, to)) return { ok: false };
+			cloned.page.id = nextPageId;
+		}
+		if (Array.isArray(cloned.schemaArgs)) cloned.schemaArgs = cloned.schemaArgs.map((arg) => {
+			if (sameId(arg, from)) return to;
+			if (fromUserId != null && toUserId != null && arg === fromUserId) return toUserId;
+			return arg;
+		});
+		return {
+			ok: true,
+			options: cloned
+		};
+	}
 	function replayRpcRoute(known, route, yielded) {
 		if (routesDisposed || !routeFlags.workerCache || yielded()) return 0;
 		let sent = 0;
@@ -13766,8 +13830,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			} catch {
 				continue;
 			}
+			let options = request.options;
 			if (!known.route.static && !sameId(known.route.id, route.id)) {
 				if (!replacePageId(variables, known.route.id, route.id)) continue;
+				const rewritten = cloneAndRewriteOptions(request.options, known.route.id, route.id);
+				if (!rewritten.ok) continue;
+				options = rewritten.options;
 			}
 			if (request.auth && !getReplayAuthToken()) continue;
 			if (prefetchWorkerQuery({
@@ -13776,7 +13844,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				variables,
 				headers: request.headers || {},
 				auth: Boolean(request.auth),
-				options: request.options
+				options
 			}, yielded)) {
 				stamps.push(Date.now());
 				sent++;

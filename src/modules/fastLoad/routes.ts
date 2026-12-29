@@ -462,6 +462,87 @@ export function replayRoute(known: any, route: any, yielded: () => boolean) {
   return sent;
 }
 
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function replaceToken(str: string, token: string | number, replacement: string | number): string {
+  const raw = String(token);
+  if (!raw) return str;
+  const isNum = typeof token === 'number' || /^\d+$/.test(raw);
+  const re = isNum
+    ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`, 'g')
+    : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, 'gi');
+  return str.replace(re, `$1${String(replacement)}`);
+}
+
+function hasToken(str: string, token: string | number): boolean {
+  const raw = String(token);
+  if (!raw) return false;
+  const isNum = typeof token === 'number' || /^\d+$/.test(raw);
+  const re = isNum
+    ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`)
+    : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, 'i');
+  return re.test(str);
+}
+
+/**
+ * Clones Worker RPC `options` (`params[4]`) and rewrites route IDs inside `options.page.id`
+ * (covering hyphenated keys like `mediaFollowing-<id>` and JSON-embedded keys like
+ * `forumFeed-recent-{"media":<id>}`) plus `schemaArgs` / ID-keyed fields. Fails closed when
+ * `options.page.id` still embeds the source route ID after rewriting to prevent cache poisoning.
+ * @param options Original Worker RPC `options` payload.
+ * @param from Source route ID or username.
+ * @param to Target route ID or username.
+ * @returns `{ ok: true, options }` when safe to replay, or `{ ok: false }` to skip.
+ */
+function cloneAndRewriteOptions(
+  options: any,
+  from: any,
+  to: any
+): { ok: true; options: any } | { ok: false } {
+  if (options === undefined || options === null) return { ok: true, options };
+  let cloned: any;
+  try {
+    cloned = JSON.parse(JSON.stringify(options));
+  } catch {
+    return { ok: false };
+  }
+  if (!cloned || typeof cloned !== 'object' || sameId(from, to)) {
+    return { ok: true, options: cloned };
+  }
+
+  const fromUserId = typeof from === 'string' ? userMap.get(from.toLowerCase()) : undefined;
+  const toUserId = typeof to === 'string' ? userMap.get(to.toLowerCase()) : undefined;
+
+  if (typeof cloned.page?.id === 'string') {
+    let nextPageId = cloned.page.id;
+    if (typeof from === typeof to) {
+      nextPageId = replaceToken(nextPageId, from, to);
+    }
+    if (fromUserId != null && toUserId != null) {
+      nextPageId = replaceToken(nextPageId, fromUserId, toUserId);
+    }
+    // Skip replaying if the source ID remains embedded so normalizr cannot key data under the old page.
+    if (
+      (typeof from === 'number' && hasToken(nextPageId, from)) ||
+      (fromUserId != null && fromUserId !== toUserId && hasToken(nextPageId, fromUserId)) ||
+      (typeof from === 'string' && typeof to === 'string' && hasToken(nextPageId, from) && !sameId(from, to))
+    ) {
+      return { ok: false };
+    }
+    cloned.page.id = nextPageId;
+  }
+
+  if (Array.isArray(cloned.schemaArgs)) {
+    cloned.schemaArgs = cloned.schemaArgs.map((arg: any) => {
+      if (sameId(arg, from)) return to;
+      if (fromUserId != null && toUserId != null && arg === fromUserId) return toUserId;
+      return arg;
+    });
+  }
+
+  return { ok: true, options: cloned };
+}
+
 /**
  * Replays learned Worker RPC queries for a target route via `prefetchWorkerQuery`.
  * @param known Learned RPC route template entry from `learnedRpc`.
@@ -480,8 +561,12 @@ export function replayRpcRoute(known: any, route: any, yielded: () => boolean): 
     } catch {
       continue;
     }
+    let options = request.options;
     if (!known.route.static && !sameId(known.route.id, route.id)) {
       if (!replacePageId(variables, known.route.id, route.id)) continue;
+      const rewritten = cloneAndRewriteOptions(request.options, known.route.id, route.id);
+      if (!rewritten.ok) continue;
+      options = rewritten.options;
     }
     if (request.auth && !getReplayAuthToken()) continue;
     if (
@@ -492,7 +577,7 @@ export function replayRpcRoute(known: any, route: any, yielded: () => boolean): 
           variables,
           headers: request.headers || {},
           auth: Boolean(request.auth),
-          options: request.options
+          options
         },
         yielded
       )

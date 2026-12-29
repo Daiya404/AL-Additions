@@ -2539,6 +2539,121 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       }
     });
 
+    it('rewrites options.page.id on Worker RPC route replay and refuses to cache mismatched page IDs', async () => {
+      vi.useFakeTimers();
+      const origWorker = (window as any).Worker;
+      const dispatched: any[] = [];
+      let returnWrongPageId = false;
+
+      class MockWorker extends EventTarget {
+        constructor(_url: string) {
+          super();
+        }
+        postMessage(msg: any) {
+          dispatched.push(msg);
+          if (String(msg.id).startsWith('alfl_prefetch_route_')) {
+            setTimeout(() => {
+              const pageId = returnWrongPageId ? 'mediaFollowing-152677' : msg.params[4]?.page?.id;
+              this.dispatchEvent(
+                new MessageEvent('message', {
+                  data: {
+                    type: 'RPC',
+                    id: msg.id,
+                    result: { entities: { page: { [pageId]: { pageData: [1] } } }, result: pageId }
+                  }
+                })
+              );
+            }, 0);
+          }
+        }
+        terminate() {}
+      }
+
+      let stopHook: (() => void) | null = null;
+      try {
+        flRpcCache.clear();
+        learnedRpc.clear();
+        (window as any).Worker = MockWorker;
+        stopHook = hookWorker(() => false, rememberRpcQuery);
+
+        history.replaceState({}, '', '/anime/152677/');
+        initRoutes(
+          {
+            timeout: (fn, ms) => {
+              const id = setTimeout(fn, ms);
+              return () => clearTimeout(id);
+            },
+            debounce: (fn, ms) => {
+              let t: any;
+              const wrapped: any = (...a: any[]) => {
+                clearTimeout(t);
+                t = setTimeout(() => fn(...a), ms);
+              };
+              wrapped.cancel = () => clearTimeout(t);
+              return wrapped;
+            }
+          },
+          { gqlCache: true, workerCache: true, prefetch: true, earlyStart: true }
+        );
+
+        const pageWorker = new window.Worker('https://anilist.co/js/app.worker.js');
+        const followingQuery =
+          'query($id:Int,$page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){mediaList(mediaId:$id,isFollowing:true){id}}}';
+        const forumQuery =
+          'query($id:Int,$page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){threads(mediaCategoryId:$id){id}}}';
+
+        pageWorker.postMessage({
+          type: 'RPC',
+          id: 'follow-1',
+          method: 'fetch',
+          params: ['/graphql', followingQuery, { id: 152677, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-152677' } }]
+        });
+        pageWorker.postMessage({
+          type: 'RPC',
+          id: 'forum-1',
+          method: 'fetch',
+          params: ['/graphql', forumQuery, { id: 152677, page: 1, perPage: 2 }, {}, { page: { id: 'forumFeed-recent-{"media":152677}' } }]
+        });
+
+        dispatched.length = 0;
+        const anchor = document.createElement('a');
+        anchor.href = 'https://anilist.co/anime/128712/';
+        prefetchFor(anchor, () => false);
+
+        expect(dispatched).toHaveLength(2);
+        expect(dispatched[0].params[2]).toEqual({ id: 128712, page: 1, perPage: 5 });
+        expect(dispatched[0].params[4]).toEqual({ page: { id: 'mediaFollowing-128712' } });
+        expect(dispatched[1].params[2]).toEqual({ id: 128712, page: 1, perPage: 2 });
+        expect(dispatched[1].params[4]).toEqual({ page: { id: 'forumFeed-recent-{"media":128712}' } });
+
+        await vi.advanceTimersByTimeAsync(10);
+        const goodFollowKey = rpcKey(['/graphql', followingQuery, { id: 128712, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-128712' } }]);
+        expect(flRpcCache.get(goodFollowKey)?.msg?.result?.result).toBe('mediaFollowing-128712');
+
+        // Distinct options.page.id must not collide in rpcKey.
+        const otherKey = rpcKey(['/graphql', followingQuery, { id: 128712, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-999' } }]);
+        expect(otherKey).not.toBe(goodFollowKey);
+
+        // If a Worker ever replies with a mismatched normalizr page ID, refuse to cache it.
+        flRpcCache.clear();
+        returnWrongPageId = true;
+        const anchor2 = document.createElement('a');
+        anchor2.href = 'https://anilist.co/anime/20811/';
+        prefetchFor(anchor2, () => false);
+        await vi.advanceTimersByTimeAsync(10);
+        const badFollowKey = rpcKey(['/graphql', followingQuery, { id: 20811, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-20811' } }]);
+        expect(flRpcCache.has(badFollowKey)).toBe(false);
+      } finally {
+        stopHook?.();
+        flRpcCache.clear();
+        learnedRpc.clear();
+        gmStore.del('ala_mod_fastLoad_rpcRoutes:v1');
+        history.replaceState({}, '', '/');
+        (window as any).Worker = origWorker;
+        vi.useRealTimers();
+      }
+    });
+
     it('exempts hero cover, avatar, and logo images from lazy loading and adds all 6 row-skipping selectors', () => {
       document.body.innerHTML = `
         <div class="nav"><div class="logo"><img loading="lazy" decoding="async" alt="logo"></div></div>
