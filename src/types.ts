@@ -233,6 +233,10 @@ export interface SettingOption {
   validate?: (v: any) => any;
   /** Parent setting key used to nest dependent sub-options in the settings UI. */
   childOf?: string;
+  /** Sibling option keys that must all be checked for this option to remain interactive. */
+  dependsOn?: string[];
+  /** Sibling option keys where at least one must be checked for this option to remain interactive. */
+  dependsOnAny?: string[];
   /** Automatically enables the parent toggle when a non-empty `list`/`json` value is saved. */
   autoEnableParentWhenNonEmpty?: boolean;
   /** Custom visual editor handler for `type: 'json'` settings. */

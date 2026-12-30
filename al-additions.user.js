@@ -8492,10 +8492,69 @@
         margin-left: auto;
         margin-right: 8px;
       }
+      .ala-compare-search-wrap {
+        position: relative;
+        margin-bottom: 12px;
+      }
+      .ala-compare-search-input {
+        width: 100%;
+        box-sizing: border-box;
+        background: rgb(var(--color-background));
+        color: rgb(var(--color-text));
+        border: 1px solid rgba(var(--color-text-lighter), .2);
+        border-radius: 4px;
+        padding: 6px 24px 6px 8px;
+        font: inherit;
+        font-size: 1.2rem;
+        outline: none;
+        transition: border-color .15s ease;
+      }
+      .ala-compare-search-input::placeholder {
+        color: rgb(var(--color-text-lighter));
+        opacity: .75;
+      }
+      .ala-compare-search-input:focus {
+        border-color: rgb(var(--color-blue));
+      }
+      .ala-compare-search-input::-webkit-search-cancel-button {
+        display: none;
+      }
+      .ala-compare-search-clear {
+        position: absolute;
+        right: 4px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: rgb(var(--color-text-lighter));
+        font-size: 15px;
+        line-height: 1;
+        cursor: pointer;
+        border-radius: 50%;
+      }
+      .ala-compare-search-clear:hover {
+        color: rgb(var(--color-text));
+      }
+      .ala-compare-section-label {
+        font-size: 1.05rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        color: rgb(var(--color-text-lighter));
+        margin-bottom: 8px;
+      }
       .ala-compare-status-list {
         display: flex;
         flex-direction: column;
         gap: 9px;
+      }
+      .ala-compare-presence-list {
+        margin-bottom: 12px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid rgba(var(--color-text-lighter), .15);
       }
       .ala-compare-status-item {
         display: flex;
@@ -8508,6 +8567,21 @@
       }
       .ala-compare-status-item:hover {
         color: rgb(var(--color-blue));
+      }
+      .ala-compare-status-item.ala-disabled {
+        opacity: .5;
+        cursor: not-allowed;
+      }
+      .ala-compare-status-item.ala-disabled:hover {
+        color: rgb(var(--color-text));
+      }
+      .ala-compare-status-item.ala-disabled .ala-compare-cb {
+        cursor: not-allowed;
+      }
+      #ala-compare-table .entry .score.ala-missing,
+      #ala-compare-table .entry .status.ala-missing {
+        color: rgb(var(--color-text-lighter));
+        opacity: .7;
       }
       .ala-compare-cb {
         accent-color: rgb(var(--color-blue));
@@ -8772,11 +8846,36 @@
 		"Paused",
 		"Dropped"
 	];
+	var MISSING_STATUS = "Not on list";
+	var PRESENCE_ITEMS = [
+		{
+			key: "both",
+			label: "Both lists"
+		},
+		{
+			key: "onlyYours",
+			label: "Only yours"
+		},
+		{
+			key: "onlyTheirs",
+			label: "Only theirs"
+		}
+	];
+	var DEFAULT_PRESENCE = ["both"];
+	function normalizeSearchPlain(raw) {
+		return (raw || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+	}
 	function createCompareState() {
 		return {
 			activeSortCol: "otherScore",
 			activeSortDir: "desc",
 			activeStatuses: new Set(STATUSES),
+			activePresence: new Set(DEFAULT_PRESENCE),
+			activeQuery: "",
+			mediaType: "ANIME",
+			fuzzyMatcher: null,
+			fuzzySession: null,
+			fuzzyItems: [],
 			lastProcessedCount: -1,
 			currentRoute: "",
 			isLoadingAll: false,
@@ -8792,17 +8891,32 @@
 	function resetCompareFilters(state) {
 		state.activeSortCol = "otherScore";
 		state.activeSortDir = "desc";
+		state.activeQuery = "";
 		for (const s of STATUSES) state.activeStatuses.add(s);
+		state.activePresence.clear();
+		for (const p of DEFAULT_PRESENCE) state.activePresence.add(p);
 	}
 	var isComparePage = () => /\/(animelist|mangalist)\/compare/i.test(location.pathname);
 	function normalizeStatus(raw) {
 		const s = (raw || "").trim().toLowerCase();
+		if (s === "not on list" || s === "—") return MISSING_STATUS;
 		if (s.includes("plan")) return "Planning";
 		if (s.includes("complete")) return "Completed";
 		if (s.includes("current") || s.includes("watch") || s.includes("read") || s.includes("repeat")) return "Current";
 		if (s.includes("pause") || s.includes("hold")) return "Paused";
 		if (s.includes("drop")) return "Dropped";
 		return raw ? raw.trim() : "Planning";
+	}
+	function resolvePresence(yourMissing, otherMissing) {
+		if (yourMissing) return "onlyTheirs";
+		if (otherMissing) return "onlyYours";
+		return "both";
+	}
+	function getEntryMediaId(el) {
+		const link = el.querySelector(".title a, a.title");
+		if (!link) return null;
+		const m = (link.getAttribute("href") || link.pathname || "").match(/\/(?:anime|manga)\/(\d+)/i);
+		return m ? parseInt(m[1], 10) : null;
 	}
 	var readScore = (el) => {
 		const attr = el?.getAttribute("score");
@@ -8819,13 +8933,22 @@
 		const statuses = el.querySelectorAll(".status");
 		const yourStatusEl = el.querySelector(".status[label=\"Your Status\"]") || statuses[0];
 		const otherStatusEl = Array.from(statuses).find((s) => s !== yourStatusEl) || statuses[1];
+		const yourStatus = normalizeStatus(yourStatusEl?.textContent || "");
+		const otherStatus = normalizeStatus(otherStatusEl?.textContent || "");
+		const yourMissing = yourStatus === MISSING_STATUS;
+		const otherMissing = otherStatus === MISSING_STATUS;
 		const data = {
 			el,
+			mediaId: getEntryMediaId(el),
 			title,
+			searchTitles: title ? [normalizeSearchPlain(title)] : [],
 			yourScore: readScore(yourScoreEl),
 			otherScore: readScore(otherScoreEl),
-			yourStatus: normalizeStatus(yourStatusEl?.textContent || ""),
-			otherStatus: normalizeStatus(otherStatusEl?.textContent || "")
+			yourStatus,
+			otherStatus,
+			yourMissing,
+			otherMissing,
+			presence: resolvePresence(yourMissing, otherMissing)
 		};
 		el._alaCompareData = data;
 		return data;
@@ -8838,6 +8961,8 @@
 			});
 			return dir === "asc" ? cmp : -cmp;
 		}
+		const aMissing = col === "yourScore" ? a.yourMissing : a.otherMissing;
+		if (aMissing !== (col === "yourScore" ? b.yourMissing : b.otherMissing)) return aMissing ? 1 : -1;
 		const aVal = col === "yourScore" ? a.yourScore : a.otherScore;
 		const bVal = col === "yourScore" ? b.yourScore : b.otherScore;
 		if (aVal !== bVal) return dir === "asc" ? aVal - bVal : bVal - aVal;
@@ -8930,11 +9055,48 @@
 			renderHeaderContent(el, baseText, col === activeCol, activeDir);
 		}
 	}
+	function rowMatchesFilter(d, state) {
+		if (!state.activePresence.has(d.presence)) return false;
+		if (d.presence === "onlyYours") return state.activeStatuses.has(d.yourStatus);
+		if (d.presence === "onlyTheirs") return state.activeStatuses.has(d.otherStatus);
+		return state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+	}
+	function formatMobileBadge(state) {
+		const statusPart = `${state.activeStatuses.size}/${STATUSES.length}`;
+		const hasBoth = state.activePresence.has("both");
+		const extraCount = (state.activePresence.has("onlyYours") ? 1 : 0) + (state.activePresence.has("onlyTheirs") ? 1 : 0);
+		let badge;
+		if (hasBoth && extraCount === 0) badge = statusPart;
+		else if (hasBoth) badge = `${statusPart} +${extraCount}`;
+		else badge = `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+		return state.activeQuery.trim() ? `${badge} · Search` : badge;
+	}
+	function refreshActiveCompareFilter(state) {
+		const sidebar = document.getElementById("ala-compare-sidebar");
+		if (sidebar) {
+			const badge = sidebar.querySelector(".ala-compare-active-badge");
+			if (badge) badge.textContent = formatMobileBadge(state);
+		}
+		const target = getActiveCompareContainer();
+		if (!target) return;
+		applyFilter(state, target, Array.from(target.querySelectorAll(".entry:not(.header)")));
+	}
 	function applyFilter(state, listContainer, entries) {
+		const queryNorm = normalizeSearchPlain(state.activeQuery);
+		let fuzzyIds = null;
+		if (queryNorm && state.fuzzyMatcher && state.fuzzyItems.length > 0) {
+			if (!state.fuzzySession) state.fuzzySession = state.fuzzyMatcher.prepare(state.fuzzyItems, state.mediaType);
+			fuzzyIds = state.fuzzySession.match(state.activeQuery);
+		}
 		let visibleCount = 0;
 		for (const el of entries) {
 			const d = getEntryData(el);
-			const show = state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+			let show = rowMatchesFilter(d, state);
+			if (show && queryNorm) {
+				const substringHit = (d.searchTitles ?? [normalizeSearchPlain(d.title)]).some((t) => t.includes(queryNorm));
+				const fuzzyHit = fuzzyIds !== null && d.mediaId != null && fuzzyIds.has(d.mediaId);
+				show = substringHit || fuzzyHit;
+			}
 			el.classList.toggle("ala-hidden", !show);
 			el.style.display = "";
 			if (show) visibleCount++;
@@ -8944,9 +9106,9 @@
 			if (!emptyEl) {
 				emptyEl = document.createElement("div");
 				emptyEl.className = "ala-compare-empty";
-				emptyEl.textContent = "No entries match the selected status filters.";
 				listContainer.appendChild(emptyEl);
 			}
+			emptyEl.textContent = state.activePresence.size === 0 ? "Select at least one list option to show entries." : queryNorm ? "No entries match the current search and status filters." : "No entries match the selected status filters.";
 			emptyEl.style.display = "";
 		} else if (emptyEl) emptyEl.style.display = "none";
 	}
@@ -8965,6 +9127,11 @@
 		}
 	}
 	function updateStatusCounts(state, sidebar, entries) {
+		const presenceCounts = {
+			both: 0,
+			onlyYours: 0,
+			onlyTheirs: 0
+		};
 		const counts = {
 			Completed: 0,
 			Planning: 0,
@@ -8974,15 +9141,34 @@
 		};
 		for (const el of entries) {
 			const d = getEntryData(el);
-			const counted = new Set([d.yourStatus, d.otherStatus]);
+			presenceCounts[d.presence]++;
+			if (!state.activePresence.has(d.presence)) continue;
+			const counted = new Set();
+			if (!d.yourMissing) counted.add(d.yourStatus);
+			if (!d.otherMissing) counted.add(d.otherStatus);
 			for (const s of counted) if (s in counts) counts[s]++;
 		}
+		sidebar.querySelectorAll(".ala-compare-presence-count").forEach((span) => {
+			const key = span.dataset.presence;
+			if (key && key in presenceCounts) span.textContent = String(presenceCounts[key]);
+		});
 		sidebar.querySelectorAll(".ala-compare-count").forEach((span) => {
 			const status = span.dataset.status;
 			if (status && status in counts) span.textContent = String(counts[status]);
 		});
 		const badge = sidebar.querySelector(".ala-compare-active-badge");
-		if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
+		if (badge) badge.textContent = formatMobileBadge(state);
+	}
+	function setPresenceFallbackMode(sidebar, fallbackOnly) {
+		sidebar.querySelectorAll(".ala-compare-presence-cb").forEach((cb) => {
+			const key = cb.dataset.presence;
+			if (!key || key === "both") return;
+			cb.disabled = fallbackOnly;
+			const label = cb.closest(".ala-compare-status-item");
+			label?.classList.toggle("ala-disabled", fallbackOnly);
+			if (fallbackOnly) label?.setAttribute("title", "Requires full list load");
+			else label?.removeAttribute("title");
+		});
 	}
 	function setNativeEmptySuppressed(suppressed) {
 		document.documentElement?.classList.toggle("ala-compare-suppress-native-empty", suppressed);
@@ -9036,11 +9222,15 @@
 		return document.getElementById("ala-compare-table") || fallback || document.querySelector(".ala-compare-main .compare") || null;
 	}
 	function triggerFilterUpdate(state, sidebar, fallback) {
-		const badge = sidebar.querySelector(".ala-compare-active-badge");
-		if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
 		const target = getActiveCompareContainer(fallback);
-		if (!target) return;
-		applyFilter(state, target, Array.from(target.querySelectorAll(".entry:not(.header)")));
+		if (!target) {
+			const badge = sidebar.querySelector(".ala-compare-active-badge");
+			if (badge) badge.textContent = formatMobileBadge(state);
+			return;
+		}
+		const currentEntries = Array.from(target.querySelectorAll(".entry:not(.header)"));
+		updateStatusCounts(state, sidebar, currentEntries);
+		applyFilter(state, target, currentEntries);
 	}
 	function triggerSort(state, col, fallback) {
 		if (state.activeSortCol === col) state.activeSortDir = state.activeSortDir === "asc" ? "desc" : "asc";
@@ -9117,21 +9307,49 @@
 			});
 		}
 		state.lastProcessedCount = -1;
+		state.activeQuery = "";
+		state.fuzzySession = null;
+		state.fuzzyItems = [];
 	}
 	function renderSidebarCard(rc, state, sidebar, compareRoot) {
 		if (sidebar.querySelector(".ala-compare-card")) return;
 		sidebar.innerHTML = `
     <details class="ala-compare-card" ${window.innerWidth <= 850 ? "" : "open"}>
       <summary class="ala-compare-card-title">
-        <span>Status Filter</span>
-        <span class="ala-compare-active-badge">${state.activeStatuses.size}/${STATUSES.length}</span>
+        <span>Filter</span>
+        <span class="ala-compare-active-badge">${formatMobileBadge(state)}</span>
         <span class="ala-compare-arrow-icon">▼</span>
       </summary>
       <div class="ala-compare-content">
+        <div class="ala-compare-search-wrap">
+          <input
+            type="search"
+            class="ala-compare-search-input"
+            placeholder="Search title..."
+            aria-label="Search compare list by title"
+            autocomplete="off"
+          >
+          <button
+            type="button"
+            class="ala-compare-search-clear"
+            aria-label="Clear search"
+            hidden
+          >×</button>
+        </div>
+        <div class="ala-compare-section-label">Lists</div>
+        <div class="ala-compare-status-list ala-compare-presence-list">
+          ${PRESENCE_ITEMS.map(({ key, label }) => `
+            <label class="ala-compare-status-item">
+              <input type="checkbox" class="ala-compare-cb ala-compare-presence-cb" data-presence="${key}" ${state.activePresence.has(key) ? "checked" : ""}>
+              <span class="ala-compare-cb-label">${label}</span>
+              <span class="ala-compare-count ala-compare-presence-count" data-presence="${key}">0</span>
+            </label>`).join("")}
+        </div>
+        <div class="ala-compare-section-label">Status</div>
         <div class="ala-compare-status-list">
           ${STATUSES.map((s) => `
             <label class="ala-compare-status-item">
-              <input type="checkbox" class="ala-compare-cb" data-status="${s}" ${state.activeStatuses.has(s) ? "checked" : ""}>
+              <input type="checkbox" class="ala-compare-cb ala-compare-status-cb" data-status="${s}" ${state.activeStatuses.has(s) ? "checked" : ""}>
               <span class="ala-compare-cb-label">${s}</span>
               <span class="ala-compare-count" data-status="${s}">0</span>
             </label>`).join("")}
@@ -9161,7 +9379,15 @@
 			}
 		};
 		rc.listen(window, "resize", syncDetailsOpen);
-		sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => {
+		sidebar.querySelectorAll(".ala-compare-presence-cb").forEach((cb) => {
+			cb.addEventListener("change", () => {
+				const key = cb.dataset.presence;
+				if (cb.checked) state.activePresence.add(key);
+				else state.activePresence.delete(key);
+				triggerFilterUpdate(state, sidebar, compareRoot);
+			});
+		});
+		sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => {
 			cb.addEventListener("change", () => {
 				const st = cb.dataset.status;
 				if (cb.checked) state.activeStatuses.add(st);
@@ -9171,14 +9397,50 @@
 		});
 		sidebar.querySelector("#ala-compare-all")?.addEventListener("click", () => {
 			for (const s of STATUSES) state.activeStatuses.add(s);
-			sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => cb.checked = true);
+			sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => cb.checked = true);
 			triggerFilterUpdate(state, sidebar, compareRoot);
 		});
 		sidebar.querySelector("#ala-compare-none")?.addEventListener("click", () => {
 			state.activeStatuses.clear();
-			sidebar.querySelectorAll(".ala-compare-cb").forEach((cb) => cb.checked = false);
+			sidebar.querySelectorAll(".ala-compare-status-cb").forEach((cb) => cb.checked = false);
 			triggerFilterUpdate(state, sidebar, compareRoot);
 		});
+		const searchInput = sidebar.querySelector(".ala-compare-search-input");
+		const searchClear = sidebar.querySelector(".ala-compare-search-clear");
+		if (searchInput) {
+			searchInput.value = state.activeQuery;
+			if (searchClear) searchClear.hidden = !searchInput.value;
+			let cancelSearchTimer = null;
+			const cancelPendingSearch = () => {
+				cancelSearchTimer?.();
+				cancelSearchTimer = null;
+			};
+			const scheduleSearch = (val) => {
+				cancelPendingSearch();
+				cancelSearchTimer = rc.timeout(() => {
+					cancelSearchTimer = null;
+					state.activeQuery = val;
+					triggerFilterUpdate(state, sidebar, compareRoot);
+				}, 80);
+			};
+			rc.listen(searchInput, "input", () => {
+				const val = searchInput.value;
+				if (searchClear) searchClear.hidden = !val;
+				if (!val.trim()) {
+					cancelPendingSearch();
+					state.activeQuery = "";
+					triggerFilterUpdate(state, sidebar, compareRoot);
+				} else scheduleSearch(val);
+			});
+			if (searchClear) rc.listen(searchClear, "click", () => {
+				cancelPendingSearch();
+				searchInput.value = "";
+				searchClear.hidden = true;
+				state.activeQuery = "";
+				triggerFilterUpdate(state, sidebar, compareRoot);
+				searchInput.focus();
+			});
+		}
 	}
 	function findCompareHeaders(header) {
 		const headerCells = header ? Array.from(header.children) : [];
@@ -9333,15 +9595,22 @@
 		return /^https?:\/\//i.test(trimmed) ? trimmed : "";
 	}
 	function resolveCompareCoverUrl(otherEntry, myEntry) {
-		return safeCoverUrl$2(otherEntry.media?.coverImage?.medium) || safeCoverUrl$2(otherEntry.media?.coverImage?.large) || safeCoverUrl$2(otherEntry.media?.coverImage?.extraLarge) || safeCoverUrl$2(myEntry.media?.coverImage?.medium) || safeCoverUrl$2(myEntry.media?.coverImage?.large) || safeCoverUrl$2(myEntry.media?.coverImage?.extraLarge);
+		return safeCoverUrl$2(otherEntry?.media?.coverImage?.medium) || safeCoverUrl$2(otherEntry?.media?.coverImage?.large) || safeCoverUrl$2(otherEntry?.media?.coverImage?.extraLarge) || safeCoverUrl$2(myEntry?.media?.coverImage?.medium) || safeCoverUrl$2(myEntry?.media?.coverImage?.large) || safeCoverUrl$2(myEntry?.media?.coverImage?.extraLarge);
 	}
 	function buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers = true) {
-		const mediaId = otherEntry.mediaId;
-		const title = otherEntry.media?.title?.userPreferred || otherEntry.media?.title?.romaji || otherEntry.media?.title?.english || myEntry.media?.title?.userPreferred || "Unknown";
-		const yourScore = myEntry.score || 0;
-		const otherScore = otherEntry.score || 0;
-		const yourStatus = normalizeStatus(myEntry.status);
-		const otherStatus = normalizeStatus(otherEntry.status);
+		const mediaId = (otherEntry ?? myEntry).mediaId;
+		const title = otherEntry?.media?.title?.userPreferred || otherEntry?.media?.title?.romaji || otherEntry?.media?.title?.english || myEntry?.media?.title?.userPreferred || myEntry?.media?.title?.romaji || myEntry?.media?.title?.english || "Unknown";
+		const yourMissing = !myEntry;
+		const otherMissing = !otherEntry;
+		const yourScore = yourMissing ? 0 : myEntry.score || 0;
+		const otherScore = otherMissing ? 0 : otherEntry.score || 0;
+		const yourStatus = yourMissing ? MISSING_STATUS : normalizeStatus(myEntry.status);
+		const otherStatus = otherMissing ? MISSING_STATUS : normalizeStatus(otherEntry.status);
+		const presence = resolvePresence(yourMissing, otherMissing);
+		const yourScoreText = yourMissing ? "—" : String(yourScore > 0 ? yourScore : 0);
+		const otherScoreText = otherMissing ? "—" : String(otherScore > 0 ? otherScore : 0);
+		const yourMissingCls = yourMissing ? " ala-missing" : "";
+		const otherMissingCls = otherMissing ? " ala-missing" : "";
 		const row = document.createElement("div");
 		row.className = "entry";
 		if (scopeAttr) row.setAttribute(scopeAttr, "");
@@ -9350,10 +9619,10 @@
     <div class="title"${attrStr}>
       <a href="/${type.toLowerCase()}/${mediaId}/" class=""${attrStr}></a>
     </div>
-    <div class="score" label="Score" score="${yourScore}"${attrStr}><span>${yourScore > 0 ? yourScore : "0"}</span></div>
-    <div class="score" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScore > 0 ? otherScore : "0"}</span></div>
-    <div class="status" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
-    <div class="status" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
+    <div class="score${yourMissingCls}" label="Score" score="${yourScore}"${attrStr}><span>${yourScoreText}</span></div>
+    <div class="score${otherMissingCls}" label="${safeOtherName}'s Score" score="${otherScore}"${attrStr}><span>${otherScoreText}</span></div>
+    <div class="status${yourMissingCls}" label="Your Status"${attrStr}><span>${yourStatus}</span></div>
+    <div class="status${otherMissingCls}" label="${safeOtherName}'s Status"${attrStr}><span>${otherStatus}</span></div>
   `;
 		const titleCell = row.querySelector(".title");
 		const link = titleCell?.querySelector("a") ?? null;
@@ -9375,15 +9644,41 @@
 			}, { once: true });
 			titleCell.insertBefore(img, link);
 		}
+		const mergedTitle = {
+			userPreferred: otherEntry?.media?.title?.userPreferred ?? myEntry?.media?.title?.userPreferred ?? null,
+			romaji: otherEntry?.media?.title?.romaji ?? myEntry?.media?.title?.romaji ?? null,
+			english: otherEntry?.media?.title?.english ?? myEntry?.media?.title?.english ?? null,
+			native: otherEntry?.media?.title?.native ?? myEntry?.media?.title?.native ?? null
+		};
 		row._alaCompareData = {
 			el: row,
+			mediaId,
 			title,
+			searchTitles: Array.from(new Set([
+				otherEntry?.media?.title?.userPreferred,
+				otherEntry?.media?.title?.romaji,
+				otherEntry?.media?.title?.english,
+				otherEntry?.media?.title?.native,
+				myEntry?.media?.title?.userPreferred,
+				myEntry?.media?.title?.romaji,
+				myEntry?.media?.title?.english,
+				myEntry?.media?.title?.native
+			].filter((s) => typeof s === "string" && s.trim().length > 0).map(normalizeSearchPlain).filter(Boolean))),
 			yourScore,
 			otherScore,
 			yourStatus,
-			otherStatus
+			otherStatus,
+			yourMissing,
+			otherMissing,
+			presence
 		};
-		return row;
+		return {
+			row,
+			fuzzyItem: {
+				id: mediaId,
+				title: mergedTitle
+			}
+		};
 	}
 	function mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes) {
 		const main = compareRoot.parentElement || document.querySelector(".ala-compare-main");
@@ -9478,7 +9773,10 @@
 			const otherTarget = otherId || otherName;
 			if (!viewerTarget || !otherTarget) {
 				ctx.log.debug("Missing viewer or other user for getMediaList, keeping fallback");
-				if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted) state.loadFailed = true;
+				if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted) {
+					state.loadFailed = true;
+					setPresenceFallbackMode(sidebar, true);
+				}
 				return;
 			}
 			const [myListRes, otherListRes] = await Promise.all([rc.api.getMediaList(viewerTarget, type, {
@@ -9496,30 +9794,44 @@
 			const safeOtherName = esc(otherListRes.user?.name || otherName || "User");
 			const scopeAttr = Array.from(compareRoot.attributes).map((a) => a.name).find((n) => /^data-v-[a-f0-9]+$/i.test(n));
 			const seenMediaIds = new Set();
-			const matchedNodes = [];
+			const unionNodes = [];
+			const fuzzyItems = [];
 			for (const otherEntry of otherListRes.allEntries) {
 				const mediaId = otherEntry.mediaId;
 				if (seenMediaIds.has(mediaId)) continue;
-				const myEntry = myMap.get(mediaId);
-				if (!myEntry) continue;
 				seenMediaIds.add(mediaId);
-				matchedNodes.push(buildCompareRow(otherEntry, myEntry, type, safeOtherName, scopeAttr, showCovers));
+				const { row, fuzzyItem } = buildCompareRow(otherEntry, myMap.get(mediaId) ?? null, type, safeOtherName, scopeAttr, showCovers);
+				unionNodes.push(row);
+				fuzzyItems.push(fuzzyItem);
 			}
-			ctx.log.debug("Matched entries via MediaListCollection:", matchedNodes.length);
-			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, matchedNodes);
+			for (const myEntry of myListRes.allEntries) {
+				const mediaId = myEntry.mediaId;
+				if (seenMediaIds.has(mediaId)) continue;
+				seenMediaIds.add(mediaId);
+				const { row, fuzzyItem } = buildCompareRow(null, myEntry, type, safeOtherName, scopeAttr, showCovers);
+				unionNodes.push(row);
+				fuzzyItems.push(fuzzyItem);
+			}
+			ctx.log.debug("Loaded union entries via MediaListCollection:", unionNodes.length);
+			const customTable = mountCompareTable(state, compareRoot, type, safeOtherName, scopeAttr, unionNodes);
 			if (!customTable) return;
 			setMainLoadingState(compareRoot, false);
 			setNativeEmptySuppressed(false);
 			compareRoot.style.display = "none";
 			disableNativeScrollers(compareRoot);
-			state.lastProcessedCount = matchedNodes.length;
+			state.mediaType = type;
+			state.fuzzyItems = fuzzyItems;
+			state.fuzzySession = null;
+			state.lastProcessedCount = unionNodes.length;
 			state.isCompareLoaded = true;
-			updateStatusCounts(state, sidebar, matchedNodes);
-			applyFilter(state, customTable, matchedNodes);
+			setPresenceFallbackMode(sidebar, false);
+			updateStatusCounts(state, sidebar, unionNodes);
+			applyFilter(state, customTable, unionNodes);
 		} catch (err) {
 			if (state.loadAbortState === abortState && !abortState.abort && !rc.signal.aborted && !isAbortError(err)) {
 				state.loadFailed = true;
 				setNativeEmptySuppressed(false);
+				setPresenceFallbackMode(sidebar, true);
 				ctx.log.error("CompareView getMediaList error:", err);
 			}
 		} finally {
@@ -9566,6 +9878,18 @@
 			const showCovers = ctx.get("compareViewCovers");
 			const state = createCompareState();
 			ctx.hooks.blockRpc(createCompareRpcBlocker(state));
+			ctx.services.onAvailable("fuzzySearch:matchMedia", (svc) => {
+				state.fuzzyMatcher = svc;
+				state.fuzzySession = null;
+				if (state.activeQuery.trim()) refreshActiveCompareFilter(state);
+				return () => {
+					if (state.fuzzyMatcher === svc) {
+						state.fuzzyMatcher = null;
+						state.fuzzySession = null;
+						if (!state.disposed && state.activeQuery.trim()) refreshActiveCompareFilter(state);
+					}
+				};
+			});
 			ctx.onRoute(() => isComparePage(), (rc) => {
 				if (state.disposed) return;
 				state.currentRoute = rc.pathname;
@@ -10687,16 +11011,16 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 	});
 	var CFG = {
-		lazyMedia: false,
-		rowSkipping: false,
-		coalesceObservers: false,
+		lazyMedia: true,
+		rowSkipping: true,
+		coalesceObservers: true,
 		observerBatchMs: 80,
 		gqlTtl: 15e3,
-		gqlStaleTtl: 3e5,
+		gqlStaleTtl: 6e5,
 		gqlMaxBytes: 67108864,
 		gqlMaxEntryBytes: 25165824,
 		prefetch: true,
-		earlyStart: false,
+		earlyStart: true,
 		prefetchMaxPerMin: 12,
 		prefetchDwellMs: 200,
 		learnWindowMs: 8e3,
@@ -10883,12 +11207,26 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (win.__ALFL_ID_MAP__ === idToUserMap) delete win.__ALFL_ID_MAP__;
 	}
 	var patchedCreateFns = new WeakSet();
-	function installLazyMedia() {
+	var HERO_PRIORITY_SEL = ".cover-wrap img.cover";
+	var HERO_EAGER_SEL = ".cover-wrap img.cover, .banner-content img.avatar, .logo img";
+	function promoteHeroImg(el) {
+		if (!el || el.nodeType !== 1 || el.localName !== "img") return;
+		try {
+			el.loading = "eager";
+			el.decoding = "sync";
+			if (typeof el.matches === "function" && el.matches(HERO_PRIORITY_SEL)) el.fetchPriority = "high";
+		} catch {}
+	}
+	function installLazyMedia(deps) {
 		const restores = [];
 		const lazify = (el) => {
 			if (!el || el.nodeType !== 1) return;
 			switch (el.localName) {
 				case "img":
+					if (typeof el.matches === "function" && el.matches(HERO_EAGER_SEL)) {
+						promoteHeroImg(el);
+						break;
+					}
 					if (!el.hasAttribute("loading")) el.loading = "lazy";
 					if (!el.hasAttribute("decoding")) el.decoding = "async";
 					break;
@@ -10995,7 +11333,34 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (ElementProto.insertAdjacentHTML === patchedInsert) ElementProto.insertAdjacentHTML = native;
 			});
 		});
+		let disposed = false;
+		let heroTimers = [];
+		const promoteHeroImages = () => {
+			if (disposed) return;
+			attempt(() => {
+				doc.querySelectorAll(HERO_EAGER_SEL).forEach(promoteHeroImg);
+			});
+		};
+		const scheduleHeroPromote = () => {
+			heroTimers.forEach(clearTimeout);
+			heroTimers = [];
+			if (disposed) return;
+			promoteHeroImages();
+			heroTimers = [0, 250].map((ms) => setTimeout(promoteHeroImages, ms));
+		};
+		onNav(scheduleHeroPromote);
+		const addListener = deps?.listen ?? ((t, type, fn, opts) => {
+			t.addEventListener(type, fn, opts);
+			return () => t.removeEventListener(type, fn, opts);
+		});
+		if (doc.readyState !== "loading") scheduleHeroPromote();
+		else restores.push(addListener(doc, "DOMContentLoaded", () => scheduleHeroPromote(), { once: true }));
 		return () => {
+			disposed = true;
+			heroTimers.forEach(clearTimeout);
+			heroTimers = [];
+			const navIdx = navListeners.indexOf(scheduleHeroPromote);
+			if (navIdx >= 0) navListeners.splice(navIdx, 1);
 			for (let i = restores.length - 1; i >= 0; i--) attempt(restores[i]);
 		};
 	}
@@ -11011,6 +11376,30 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		{
 			selector: ".activity-entry",
 			h: 160
+		},
+		{
+			selector: ".results .media-card",
+			h: 260
+		},
+		{
+			selector: ".favourites-wrap .favourite",
+			h: 115
+		},
+		{
+			selector: ".media-preview-card",
+			h: 115
+		},
+		{
+			selector: ".role-card",
+			h: 80
+		},
+		{
+			selector: ".recommendation-card",
+			h: 180
+		},
+		{
+			selector: ".review-card",
+			h: 120
 		}
 	];
 	function injectCSS(text) {
@@ -11497,7 +11886,29 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return resolveMediaListQuery(parsed).canonical;
 	}
 	var isViewerQuery = (parsed) => scanGqlRoot(String(parsed?.query || "")).fields.has("Viewer");
-	var isUserQuery = (parsed) => scanGqlRoot(String(parsed?.query || "")).fields.has("User") && !isVolatile(parsed);
+	var MEDIA_LIST_TTL_MS = 3e5;
+	var SLOW_ENTITY_TTL_MS = 18e4;
+	var SLOW_ENTITY_ROOTS = [
+		"User",
+		"Media",
+		"Character",
+		"Staff",
+		"Studio"
+	];
+	function isSlowEntityQuery(parsed) {
+		if (isVolatile(parsed)) return false;
+		const queryStr = String(parsed?.query || "");
+		const { fields } = scanGqlRoot(queryStr);
+		if (SLOW_ENTITY_ROOTS.some((root) => fields.has(root))) return true;
+		if (fields.size === 1 && fields.has("Page")) return /\b(?:followers|following)\b/.test(stripGqlCommentsAndStrings(queryStr));
+		return false;
+	}
+	function getQueryTtl$1(parsed, defaultTtl, taxonomyTtl) {
+		if (isTaxonomyQuery(parsed)) return taxonomyTtl;
+		if (isMediaListQuery(parsed) || isViewerQuery(parsed)) return MEDIA_LIST_TTL_MS;
+		if (isSlowEntityQuery(parsed)) return SLOW_ENTITY_TTL_MS;
+		return defaultTtl;
+	}
 	var isMutation = (parsed) => scanGqlRoot(String(parsed?.query || "")).hasMutation;
 	var isVolatile = (parsed) => /\b(?:notifications|activities|Activity|Notification)\s*\(/.test(stripGqlCommentsAndStrings(String(parsed?.query || "")));
 	var noStore = (d) => d.cache === "no-store" || d.cache === "reload" || !!d.headers.get("cache-control")?.toLowerCase().includes("no-store");
@@ -11665,9 +12076,19 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var activeYielded = null;
 	var activePrefetchCleanups = new Set();
 	var isWorkerInactive = (yielded) => workerDisposed || Boolean(yielded?.()) || Boolean(activeYielded?.());
-	var RPC_MAX_ENTRIES = 32;
+	var RPC_MAX_ENTRIES = 64;
 	var PREFETCH_COOLDOWN_MS = 6e4;
 	var PREFETCH_KEYS_MAX = 200;
+	var prefetchSeq = 0;
+	function isTransientRpcError(err) {
+		if (err == null) return false;
+		const status = typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
+		if (status === 429 || status >= 500 && status <= 599) return true;
+		if (status >= 400 && status < 500) return false;
+		const msg = String(typeof err === "string" ? err : err?.message ?? err?.error ?? err).toLowerCase();
+		if (/\b(?:401|403|404|not found|unauthorized|forbidden|private|invalid|validation)\b/.test(msg)) return false;
+		return /\b(?:429|5\d\d|too many requests|rate.?limit|timeout|timed out|network|failed to fetch|internal server|bad gateway|service unavailable|gateway timeout)\b/.test(msg);
+	}
 	var clone = (v) => {
 		try {
 			return (win.structuredClone || structuredClone)(v);
@@ -11678,9 +12099,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	var findWorkerUrl = () => workerUrl || performance.getEntriesByType("resource").map((e) => e.name).find((n) => /\.worker\.js(?:\?|$)/.test(n)) || attempt(() => coreStorage?.get("workerUrl", null)) || null;
 	var isRpcFetch = (d) => !!d && d.type === "RPC" && d.method === "fetch" && Array.isArray(d.params) && typeof d.params[1] === "string";
 	var rpcKey = (params) => {
-		const [endpoint, query, variables, headers] = params;
-		return buildQueryCacheKey("rpc", endpoint, query, variables, String(headers?.Authorization ?? headers?.authorization ?? ""));
+		const [endpoint, query, variables, headers, options] = params;
+		const base = buildQueryCacheKey("rpc", endpoint, query, variables, String(headers?.Authorization ?? headers?.authorization ?? ""));
+		const pageId = typeof options?.page?.id === "string" ? options.page.id : "";
+		return pageId && !base.startsWith("rpc:MediaListCollection:") ? `${base}\u0001${pageId}` : base;
 	};
+	function hasPageIdMismatch(expectedPageId, result) {
+		return Boolean(expectedPageId && typeof result?.result === "string" && result.result !== expectedPageId);
+	}
 	function hasMediaListNextChunk(res) {
 		if (!res || typeof res !== "object") return false;
 		return res.hasNextChunk === true || res.MediaListCollection?.hasNextChunk === true || res.data?.MediaListCollection?.hasNextChunk === true;
@@ -11828,10 +12254,30 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			});
 			return clearGlobalCache();
 		}
+		if (d.error != null && p.epoch === rpcEpoch && p.staleMsg && isTransientRpcError(d.error)) {
+			stats.staleServed++;
+			fastLoadRpcLog?.debug("Serving stale RPC fallback on transient error:", d.error);
+			const fallbackMsg = {
+				...clone(p.staleMsg),
+				id: d.id
+			};
+			ev.stopImmediatePropagation();
+			if (!p.query || !deliverWorkerReplyWithHooks(worker, fallbackMsg, {
+				url: p.url || "/graphql",
+				query: p.query,
+				variables: p.variables || {},
+				operationName: p.operationName
+			})) dispatchWorkerMessage(worker, fallbackMsg);
+			return;
+		}
 		if (p.key && d.error == null && p.epoch === rpcEpoch) attempt(() => {
 			const hasNextChunk = hasMediaListNextChunk(d.result);
 			const unfilteredMlcMatch = p.key?.match(/^rpc:MediaListCollection:([A-Z]+):([^:]+):\{\}(?::([a-z0-9]+))?$/i);
 			if (unfilteredMlcMatch && hasNextChunk) return;
+			if (hasPageIdMismatch(p.expectedPageId, d.result)) {
+				fastLoadRpcLog?.debug("Skipped caching mismatched page ID:", p.expectedPageId, d.result?.result);
+				return;
+			}
 			const cached = {
 				time: Date.now(),
 				msg: clone(d)
@@ -12076,7 +12522,123 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			finish("post-error");
 		}
 	}
-	function hookWorker(yielded) {
+	function prefetchWorkerQuery(req, yielded) {
+		if (isWorkerInactive(yielded) || coreHooks?.isPrefetchSuppressed()) return false;
+		const url = findWorkerUrl();
+		if (!url || !WorkerCtor) return false;
+		const headers = { ...req.headers || {} };
+		if (req.auth) {
+			const authVal = lastAuth || coreHooks?.getAuthHeader() || "";
+			if (!authVal) return false;
+			headers.Authorization = authVal;
+			headers.authorization = authVal;
+		}
+		const params = [
+			req.endpoint,
+			req.query,
+			req.variables,
+			headers,
+			req.options
+		];
+		const key = rpcKey(params);
+		const now = Date.now();
+		const ttl = getQueryTtl$1({
+			query: req.query,
+			variables: req.variables
+		}, CFG.gqlTtl, 3e5);
+		const existing = rpcCache.get(key);
+		if (existing && existing.time >= freshFloor && now - existing.time < ttl || rpcInflight.has(key)) return false;
+		let w;
+		try {
+			w = new WorkerCtor(url, workerOpts);
+		} catch (err) {
+			fastLoadRpcLog?.debug("Route prefetch worker failed to start", err);
+			return false;
+		}
+		const id = `alfl_prefetch_route_${now}_${++prefetchSeq}`;
+		let resolver;
+		let rejecter;
+		const flightPromise = new Promise((resolve, reject) => {
+			resolver = resolve;
+			rejecter = reject;
+		});
+		flightPromise.catch(() => {});
+		const flight = {
+			promise: flightPromise,
+			resolve: resolver,
+			reject: rejecter
+		};
+		rpcInflight.set(key, flight);
+		const clearOwnInflight = () => {
+			if (rpcInflight.get(key) === flight) rpcInflight.delete(key);
+		};
+		let finished = false;
+		let timer;
+		const finish = (reason = "finished") => {
+			if (finished) return;
+			finished = true;
+			activePrefetchCleanups.delete(finish);
+			if (timer !== void 0) clearTimeout(timer);
+			clearOwnInflight();
+			flight.reject(new Error(reason));
+			attempt(() => w.terminate());
+		};
+		timer = setTimeout(() => finish("timeout"), 3e4);
+		activePrefetchCleanups.add(finish);
+		const startEpoch = rpcEpoch;
+		w.addEventListener("message", (ev) => {
+			const d = ev.data;
+			if (!d || d.type !== "RPC" || String(d.id) !== id) return;
+			if (startEpoch !== rpcEpoch || isWorkerInactive(yielded)) {
+				finish("stale");
+				return;
+			}
+			if (finished) return;
+			finished = true;
+			activePrefetchCleanups.delete(finish);
+			if (timer !== void 0) clearTimeout(timer);
+			if (d.error == null) {
+				const expectedPageId = typeof req.options?.page?.id === "string" ? req.options.page.id : void 0;
+				if (hasPageIdMismatch(expectedPageId, d.result)) {
+					fastLoadRpcLog?.debug("Route prefetch page ID mismatch:", expectedPageId, d.result?.result);
+					clearOwnInflight();
+					flight.reject(new Error("page-id-mismatch"));
+					attempt(() => w.terminate());
+					return;
+				}
+				attempt(() => {
+					extractUsersFromRpcResult(d.result);
+					const cached = {
+						time: Date.now(),
+						msg: clone(d)
+					};
+					rpcCache.delete(key);
+					rpcCache.set(key, cached);
+					while (rpcCache.size > RPC_MAX_ENTRIES) rpcCache.delete(rpcCache.keys().next().value);
+				});
+				clearOwnInflight();
+				flight.resolve(d);
+			} else {
+				clearOwnInflight();
+				flight.reject(d.error);
+			}
+			attempt(() => w.terminate());
+		});
+		w.addEventListener("error", () => finish("error"));
+		try {
+			w.postMessage({
+				type: "RPC",
+				id,
+				method: "fetch",
+				params
+			});
+			return true;
+		} catch {
+			finish("post-error");
+			return false;
+		}
+	}
+	function hookWorker(yielded, onRpcQuery) {
 		workerDisposed = false;
 		activeYielded = yielded;
 		let hookDisposed = false;
@@ -12242,9 +12804,26 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 								operationName
 							});
 							if (!isVolatile(q)) {
+								if (!unfilteredMediaList && onRpcQuery) attempt(() => {
+									const strippedHeaders = {};
+									for (const [hk, hv] of Object.entries(h)) {
+										if (/^authorization$/i.test(hk)) continue;
+										strippedHeaders[hk] = String(hv);
+									}
+									onRpcQuery({
+										endpoint: String(data.params[0] || "/graphql"),
+										query: queryStr,
+										variables: varsObj,
+										headers: strippedHeaders,
+										auth: Boolean(a),
+										options: data.params[4]
+									});
+								});
 								const key = rpcKey(data.params);
 								const label = String(q.query).replace(/\s+/g, " ").slice(0, 50);
+								const now = Date.now();
 								let hit = null;
+								let staleMsg = void 0;
 								let flying = null;
 								let extraKeys;
 								if (unfilteredMediaList) {
@@ -12255,7 +12834,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									for (const k of extraKeys) {
 										if (!hit) {
 											const h = rpcCache.get(k);
-											if (h && h.time >= freshFloor && Date.now() - h.time < 3e5) hit = h;
+											if (h && h.time >= freshFloor) {
+												if (now - h.time < 3e5) hit = h;
+												else if (!staleMsg && now - h.time < CFG.gqlStaleTtl) staleMsg = h.msg;
+											}
 										}
 										if (!flying) {
 											const f = rpcInflight.get(k);
@@ -12263,9 +12845,12 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 										}
 									}
 								} else {
-									const rpcTtl = isMediaListQuery(q) || isViewerQuery(q) || isTaxonomyQuery(q) ? 3e5 : isUserQuery(q) ? 6e4 : 15e3;
+									const rpcTtl = getQueryTtl$1(q, CFG.gqlTtl, 3e5);
 									const h = rpcCache.get(key);
-									if (h && h.time >= freshFloor && Date.now() - h.time < rpcTtl) hit = h;
+									if (h && h.time >= freshFloor) {
+										if (now - h.time < rpcTtl) hit = h;
+										else if (now - h.time < CFG.gqlStaleTtl) staleMsg = h.msg;
+									}
 									flying = rpcInflight.get(key);
 								}
 								if (hit) {
@@ -12335,6 +12920,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 									mutation: false,
 									epoch: rpcEpoch,
 									extraKeys,
+									staleMsg,
+									expectedPageId: typeof data.params[4]?.page?.id === "string" ? data.params[4].page.id : void 0,
 									url,
 									query: queryStr,
 									variables: varsObj,
@@ -12472,10 +13059,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return `taxonomy:v2:${taxKind}:${hashGqlQuery(parsed?.query || "")}`;
 	}
 	function getQueryTtl(parsed) {
-		if (isTaxonomyQuery(parsed)) return TAXONOMY_TTL;
-		if (isMediaListQuery(parsed)) return 3e5;
-		if (isViewerQuery(parsed)) return 3e5;
-		return CFG.gqlTtl;
+		return getQueryTtl$1(parsed, CFG.gqlTtl, TAXONOMY_TTL);
 	}
 	function loadStoredTaxonomy(storageKey) {
 		try {
@@ -12884,33 +13468,64 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return count;
 	}
 	var learned = new Map();
+	var learnedRpc = new Map();
 	var ROUTES_KEY = "routes:v4";
+	var RPC_ROUTES_KEY = "rpcRoutes:v1";
 	var ROUTES_TTL = 2592e6;
+	var defaultRouteFlags = () => ({
+		gqlCache: CFG.gqlTtl > 0,
+		workerCache: true,
+		prefetch: CFG.prefetch,
+		earlyStart: CFG.earlyStart
+	});
+	var routeFlags = defaultRouteFlags();
 	var routesDisposed = false;
 	var routeTimers = null;
 	var persistDebounced = null;
 	var autoPrefetchCancel = null;
 	var dwellCancel = null;
 	var pendingAutoPrefetchCancels = new Set();
+	var httpRoutesDirty = false;
+	var rpcRoutesDirty = false;
 	function writeLearnedRoutes() {
 		if (routesDisposed) return;
-		attempt(() => {
-			const out = {};
-			for (const [shape, v] of [...learned].slice(-40)) out[shape] = {
-				t: v.t,
-				id: v.route.id,
-				static: !!v.route.static,
-				reqs: v.reqs
-			};
-			coreStorage?.set(ROUTES_KEY, out);
-		});
+		if (httpRoutesDirty) {
+			httpRoutesDirty = false;
+			attempt(() => {
+				const out = {};
+				for (const [shape, v] of [...learned].slice(-40)) out[shape] = {
+					t: v.t,
+					id: v.route.id,
+					static: !!v.route.static,
+					reqs: v.reqs
+				};
+				coreStorage?.set(ROUTES_KEY, out);
+			});
+		}
+		if (rpcRoutesDirty) {
+			rpcRoutesDirty = false;
+			attempt(() => {
+				const out = {};
+				for (const [shape, v] of [...learnedRpc].slice(-40)) out[shape] = {
+					t: v.t,
+					id: v.route.id,
+					static: !!v.route.static,
+					reqs: v.reqs
+				};
+				coreStorage?.set(RPC_ROUTES_KEY, out);
+			});
+		}
 	}
 	function clearPendingAutoPrefetchTimers() {
 		for (const cancel of pendingAutoPrefetchCancels) cancel();
 		pendingAutoPrefetchCancels.clear();
 	}
-	function initRoutes(timers) {
+	function initRoutes(timers, flags) {
 		routesDisposed = false;
+		if (flags) routeFlags = {
+			...defaultRouteFlags(),
+			...flags
+		};
 		if (timers) {
 			persistDebounced?.cancel();
 			routeTimers = timers;
@@ -12926,12 +13541,22 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		dwellCancel = null;
 		clearPendingAutoPrefetchTimers();
 		if (disposeTimers) {
+			routeFlags = defaultRouteFlags();
 			routeTimers = null;
 			persistDebounced = null;
 			learned.clear();
+			learnedRpc.clear();
+			httpRoutesDirty = false;
+			rpcRoutesDirty = false;
 			prefetched.clear();
 			stamps.length = 0;
 			learning = {
+				key: "",
+				started: 0,
+				route: null,
+				reqs: []
+			};
+			learningRpc = {
 				key: "",
 				started: 0,
 				route: null,
@@ -12945,23 +13570,36 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	};
 	function loadRoutes() {
 		attempt(() => {
+			const now = Date.now();
 			const raw = coreStorage?.get(ROUTES_KEY, null);
 			const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-			if (data && typeof data === "object") {
-				const now = Date.now();
-				for (const [shape, v] of Object.entries(data)) {
-					if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
-					const reqs = v.reqs.filter((r) => r && typeof r.body === "string" && typeof r.url === "string" && isGraphQL(r.url) && r.headers && typeof r.headers === "object");
-					if (reqs.length) learned.set(shape, {
-						route: {
-							shape,
-							id: v.id,
-							static: !!v.static
-						},
-						reqs,
-						t: v.t
-					});
-				}
+			if (data && typeof data === "object") for (const [shape, v] of Object.entries(data)) {
+				if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
+				const reqs = v.reqs.filter((r) => r && typeof r.body === "string" && typeof r.url === "string" && isGraphQL(r.url) && r.headers && typeof r.headers === "object");
+				if (reqs.length) learned.set(shape, {
+					route: {
+						shape,
+						id: v.id,
+						static: !!v.static
+					},
+					reqs,
+					t: v.t
+				});
+			}
+			const rawRpc = coreStorage?.get(RPC_ROUTES_KEY, null);
+			const rpcData = typeof rawRpc === "string" ? JSON.parse(rawRpc) : rawRpc;
+			if (rpcData && typeof rpcData === "object") for (const [shape, v] of Object.entries(rpcData)) {
+				if (!v || !Array.isArray(v.reqs) || typeof v.t !== "number" || now - v.t > ROUTES_TTL) continue;
+				const reqs = v.reqs.filter((r) => r && typeof r.query === "string" && typeof r.endpoint === "string" && isGraphQL(r.endpoint) && r.variables && typeof r.variables === "object" && r.headers && typeof r.headers === "object");
+				if (reqs.length) learnedRpc.set(shape, {
+					route: {
+						shape,
+						id: v.id,
+						static: !!v.static
+					},
+					reqs,
+					t: v.t
+				});
 			}
 		});
 	}
@@ -12971,10 +13609,21 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		route: null,
 		reqs: []
 	};
+	var learningRpc = {
+		key: "",
+		started: 0,
+		route: null,
+		reqs: []
+	};
 	function refreshLearning() {
 		const key = win.location.pathname + (STATIC_ROUTE.test(win.location.pathname) ? win.location.search : "");
-		if (learning.key === key) return;
-		learning = {
+		if (learning.key !== key) learning = {
+			key,
+			started: 0,
+			route: here(),
+			reqs: []
+		};
+		if (learningRpc.key !== key) learningRpc = {
 			key,
 			started: 0,
 			route: here(),
@@ -12983,7 +13632,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	function rememberQuery(desc, parsed) {
 		refreshLearning();
-		if (!(CFG.prefetch || CFG.earlyStart) || !learning.route) return;
+		if (!routeFlags.gqlCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learning.route) return;
 		if (!learning.started) learning.started = Date.now();
 		if (Date.now() - learning.started > CFG.learnWindowMs) return;
 		if (learning.reqs.length >= CFG.learnMaxReqs) return;
@@ -13040,6 +13689,44 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				t: Date.now()
 			});
 		}
+		httpRoutesDirty = true;
+		persistRoutes();
+	}
+	function rememberRpcQuery(capture) {
+		refreshLearning();
+		if (!routeFlags.workerCache || !(routeFlags.prefetch || routeFlags.earlyStart) || !learningRpc.route) return;
+		if (!learningRpc.started) learningRpc.started = Date.now();
+		if (Date.now() - learningRpc.started > CFG.learnWindowMs) return;
+		if (learningRpc.reqs.length >= CFG.learnMaxReqs) return;
+		if (!isGraphQL(capture.endpoint)) return;
+		if (isMutation({ query: capture.query }) || isVolatile({ query: capture.query })) return;
+		if (!learningRpc.route.static && !hasPageId(capture.variables, learningRpc.route.id)) return;
+		const headers = {};
+		for (const [k, v] of Object.entries(capture.headers || {})) {
+			if (/^authorization$/i.test(k)) continue;
+			headers[k] = String(v);
+		}
+		let clonedVars = {};
+		try {
+			clonedVars = JSON.parse(JSON.stringify(capture.variables || {}));
+		} catch {
+			return;
+		}
+		learningRpc.reqs.push({
+			endpoint: capture.endpoint,
+			query: capture.query,
+			variables: clonedVars,
+			headers,
+			auth: Boolean(capture.auth),
+			options: capture.options
+		});
+		learnedRpc.delete(learningRpc.route.shape);
+		learnedRpc.set(learningRpc.route.shape, {
+			route: learningRpc.route,
+			reqs: [...learningRpc.reqs],
+			t: Date.now()
+		});
+		rpcRoutesDirty = true;
 		persistRoutes();
 	}
 	function getReplayAuthToken() {
@@ -13050,7 +13737,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	}
 	var stamps = [];
 	function replayRoute(known, route, yielded) {
-		if (routesDisposed || yielded()) return 0;
+		if (routesDisposed || !routeFlags.gqlCache || yielded()) return 0;
 		let sent = 0;
 		for (const request of known.reqs) {
 			let parsed;
@@ -13086,18 +13773,104 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 		return sent;
 	}
+	var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	function replaceToken(str, token, replacement) {
+		const raw = String(token);
+		if (!raw) return str;
+		const re = typeof token === "number" || /^\d+$/.test(raw) ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`, "g") : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, "gi");
+		return str.replace(re, `$1${String(replacement)}`);
+	}
+	function hasToken(str, token) {
+		const raw = String(token);
+		if (!raw) return false;
+		return (typeof token === "number" || /^\d+$/.test(raw) ? new RegExp(`(^|[^0-9])${escapeRegExp(raw)}(?=$|[^0-9])`) : new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(raw)}(?=$|[^A-Za-z0-9_])`, "i")).test(str);
+	}
+	function cloneAndRewriteOptions(options, from, to) {
+		if (options === void 0 || options === null) return {
+			ok: true,
+			options
+		};
+		let cloned;
+		try {
+			cloned = JSON.parse(JSON.stringify(options));
+		} catch {
+			return { ok: false };
+		}
+		if (!cloned || typeof cloned !== "object" || sameId(from, to)) return {
+			ok: true,
+			options: cloned
+		};
+		const fromUserId = typeof from === "string" ? userMap.get(from.toLowerCase()) : void 0;
+		const toUserId = typeof to === "string" ? userMap.get(to.toLowerCase()) : void 0;
+		if (typeof cloned.page?.id === "string") {
+			let nextPageId = cloned.page.id;
+			if (typeof from === typeof to) nextPageId = replaceToken(nextPageId, from, to);
+			if (fromUserId != null && toUserId != null) nextPageId = replaceToken(nextPageId, fromUserId, toUserId);
+			if (typeof from === "number" && hasToken(nextPageId, from) || fromUserId != null && fromUserId !== toUserId && hasToken(nextPageId, fromUserId) || typeof from === "string" && typeof to === "string" && hasToken(nextPageId, from) && !sameId(from, to)) return { ok: false };
+			cloned.page.id = nextPageId;
+		}
+		if (Array.isArray(cloned.schemaArgs)) cloned.schemaArgs = cloned.schemaArgs.map((arg) => {
+			if (sameId(arg, from)) return to;
+			if (fromUserId != null && toUserId != null && arg === fromUserId) return toUserId;
+			return arg;
+		});
+		return {
+			ok: true,
+			options: cloned
+		};
+	}
+	function replayRpcRoute(known, route, yielded) {
+		if (routesDisposed || !routeFlags.workerCache || yielded()) return 0;
+		let sent = 0;
+		for (const request of known.reqs) {
+			if (isMutation({ query: request.query }) || isVolatile({ query: request.query })) continue;
+			let variables;
+			try {
+				variables = JSON.parse(JSON.stringify(request.variables || {}));
+			} catch {
+				continue;
+			}
+			let options = request.options;
+			if (!known.route.static && !sameId(known.route.id, route.id)) {
+				if (!replacePageId(variables, known.route.id, route.id)) continue;
+				const rewritten = cloneAndRewriteOptions(request.options, known.route.id, route.id);
+				if (!rewritten.ok) continue;
+				options = rewritten.options;
+			}
+			if (request.auth && !getReplayAuthToken()) continue;
+			if (prefetchWorkerQuery({
+				endpoint: request.endpoint,
+				query: request.query,
+				variables,
+				headers: request.headers || {},
+				auth: Boolean(request.auth),
+				options
+			}, yielded)) {
+				stamps.push(Date.now());
+				sent++;
+			}
+		}
+		return sent;
+	}
 	var triggerEarlyStart = (yielded) => {
 		attempt(() => {
-			if (routesDisposed || navigator.connection?.saveData) return;
+			if (routesDisposed || !routeFlags.earlyStart || !routeFlags.gqlCache && !routeFlags.workerCache || navigator.connection?.saveData) return;
 			const route = here();
-			const known = route && learned.get(route.shape);
-			if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+			if (!route) return;
+			if (routeFlags.gqlCache) {
+				const known = learned.get(route.shape);
+				if (known) stats.earlyStarts += replayRoute(known, route, yielded);
+			}
+			if (routeFlags.workerCache) {
+				const knownRpc = learnedRpc.get(route.shape);
+				if (knownRpc) stats.earlyStarts += replayRpcRoute(knownRpc, route, yielded);
+			}
 		});
 	};
 	var prefetched = new Map();
 	onCacheClear(() => prefetched.clear());
 	function prefetchFor(anchor, yielded) {
-		if (routesDisposed || yielded() || coreHooks?.isPrefetchSuppressed()) return;
+		if (routesDisposed || !routeFlags.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return;
 		const now = Date.now();
 		if (doc.hidden || now < pausedUntil || navigator.connection?.saveData) return;
 		let url;
@@ -13109,6 +13882,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (url.origin !== win.location.origin) return;
 		const listMatch = url.pathname.match(/^\/(?:user\/([^/]+)\/)?(animelist|mangalist)/i);
 		if (listMatch) {
+			if (!routeFlags.workerCache) return;
 			const targetUser = (listMatch[1] ? safeDecodeURIComponent(listMatch[1]) : "") || getLocalUsername();
 			const listType = listMatch[2].toLowerCase() === "mangalist" ? "MANGA" : "ANIME";
 			const myId = coreSession?.peek().userId || 0;
@@ -13116,17 +13890,23 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			if (userId || targetUser) prefetchWorkerList(listType, userId, targetUser || void 0, yielded);
 			return;
 		}
+		if (!routeFlags.gqlCache && !routeFlags.workerCache) return;
 		const route = parseRoute(url.pathname, url.search);
 		if (!route || route.static) return;
-		const known = learned.get(route.shape);
-		if (!known || known.route.static) return;
-		if (typeof known.route.id !== typeof route.id) {
-			if (typeof known.route.id === "number" && typeof route.id === "string") {
-				if (userMap.get(route.id.toLowerCase()) !== known.route.id) return;
-			} else if (typeof known.route.id === "string" && typeof route.id === "number") {
-				if (userMap.get(known.route.id.toLowerCase()) !== route.id) return;
-			} else return;
-		}
+		const templateMatchesRoute = (entry) => {
+			if (!entry || entry.route.static) return false;
+			if (typeof entry.route.id !== typeof route.id) {
+				if (typeof entry.route.id === "number" && typeof route.id === "string") return userMap.get(route.id.toLowerCase()) === entry.route.id;
+				if (typeof entry.route.id === "string" && typeof route.id === "number") return userMap.get(entry.route.id.toLowerCase()) === route.id;
+				return false;
+			}
+			return true;
+		};
+		const knownHttp = routeFlags.gqlCache ? learned.get(route.shape) : void 0;
+		const knownRpc = routeFlags.workerCache ? learnedRpc.get(route.shape) : void 0;
+		const httpOk = templateMatchesRoute(knownHttp);
+		const rpcOk = templateMatchesRoute(knownRpc);
+		if (!httpOk && !rpcOk) return;
 		const current = here();
 		if (current && current.shape === route.shape && sameId(current.id, route.id)) return;
 		const key = `${route.shape}|${String(route.id).toLowerCase()}`;
@@ -13141,8 +13921,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				prefetched.delete(oldest);
 			}
 		}
-		if (stamps.length + known.reqs.length > CFG.prefetchMaxPerMin) return;
-		const sent = replayRoute(known, route, yielded);
+		const plannedReqs = (httpOk ? knownHttp.reqs.length : 0) + (rpcOk ? knownRpc.reqs.length : 0);
+		if (stamps.length + plannedReqs > CFG.prefetchMaxPerMin) return;
+		let sent = 0;
+		if (httpOk) sent += replayRoute(knownHttp, route, yielded);
+		if (rpcOk) sent += replayRpcRoute(knownRpc, route, yielded);
 		if (sent) {
 			prefetched.set(key, now);
 			stats.prefetched += sent;
@@ -13150,7 +13933,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		}
 	}
 	function canRunAutoPrefetch(yielded) {
-		if (routesDisposed || !CFG.prefetch || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
+		if (routesDisposed || !routeFlags.prefetch || !routeFlags.workerCache || yielded() || coreHooks?.isPrefetchSuppressed()) return false;
 		const now = Date.now();
 		if (doc.hidden || now < pausedUntil || navigator.connection?.saveData) return false;
 		if (win.location.pathname.toLowerCase().includes("/compare")) return false;
@@ -13196,7 +13979,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			cancel = routeTimers.timeout(() => {
 				settled = true;
 				pendingAutoPrefetchCancels.delete(cancel);
-				if (routesDisposed || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
+				if (routesDisposed || !routeFlags.workerCache || win.location.pathname !== scheduledPath || !canRunAutoPrefetch(yielded)) return;
 				attempt(() => prefetchWorkerList(type, userId, userName, yielded));
 			}, delay);
 			if (!settled) pendingAutoPrefetchCancels.add(cancel);
@@ -13253,6 +14036,59 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		requiresReload: true,
 		title: "AniList Fast Load",
 		help: "Performance optimizer: lazy media, off-screen row skipping, observer coalescing, safe GraphQL cache/de-duplication with stale fallback, navigation prefetch and early request start.",
+		options: [
+			{
+				key: "fastLoadGqlCache",
+				type: "toggle",
+				def: true,
+				title: "Cache Site API Requests",
+				help: "Temporarily caches AniList's own page requests (15 s–5 min fresh depending on page type, 10 min fallback on errors) and merges duplicate requests sent at the same time."
+			},
+			{
+				key: "fastLoadWorkerCache",
+				type: "toggle",
+				def: true,
+				title: "Cache User List Loads",
+				help: "Caches and deduplicates AniList's background list loading (Anime/Manga lists bypass normal page requests)."
+			},
+			{
+				key: "fastLoadPrefetch",
+				type: "toggle",
+				def: true,
+				dependsOnAny: ["fastLoadGqlCache", "fastLoadWorkerCache"],
+				title: "Preload Next Pages",
+				help: "Quietly preloads pages when you hover over links and warms Anime/Manga lists in the background while viewing a profile. Requires at least one cache option above."
+			},
+			{
+				key: "fastLoadEarlyStart",
+				type: "toggle",
+				def: true,
+				dependsOnAny: ["fastLoadGqlCache", "fastLoadWorkerCache"],
+				title: "Start Page Requests Earlier",
+				help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires at least one cache option above."
+			},
+			{
+				key: "fastLoadLazyMedia",
+				type: "toggle",
+				def: true,
+				title: "Lazy Media Loading",
+				help: "Delays loading off-screen images, iframes, and videos until you scroll near them."
+			},
+			{
+				key: "fastLoadRowSkipping",
+				type: "toggle",
+				def: true,
+				title: "Skip Off-Screen List & Feed Rows",
+				help: "Avoids rendering rows far above or below your screen in long lists and activity feeds so scrolling and opening pages feel lighter."
+			},
+			{
+				key: "fastLoadCoalesceObservers",
+				type: "toggle",
+				def: true,
+				title: "Batch Page-Change Watchers",
+				help: "Groups rapid bursts of page DOM updates into a single pass every 80 ms to cut CPU spikes during navigation and list renders."
+			}
+		],
 		debug: {
 			label: "Fast Load",
 			title: "Fast Load Debug",
@@ -13292,6 +14128,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				ctx.log.warn("Built-in Fast Load skipped: the standalone AniList Fast Load script is already running. Uninstall it to use the built-in version.");
 				return;
 			}
+			const gqlCacheOn = Boolean(ctx.get("fastLoadGqlCache")) && CFG.gqlTtl > 0;
+			const workerCacheOn = Boolean(ctx.get("fastLoadWorkerCache"));
+			const prefetchOn = Boolean(ctx.get("fastLoadPrefetch")) && (gqlCacheOn || workerCacheOn);
+			const earlyStartOn = Boolean(ctx.get("fastLoadEarlyStart")) && (gqlCacheOn || workerCacheOn);
+			const lazyMediaOn = Boolean(ctx.get("fastLoadLazyMedia")) && CFG.lazyMedia;
+			const rowSkippingOn = Boolean(ctx.get("fastLoadRowSkipping")) && CFG.rowSkipping;
+			const coalesceObserversOn = Boolean(ctx.get("fastLoadCoalesceObservers")) && CFG.coalesceObservers;
 			win.__ALA_FAST_LOAD__ = "0.4.3";
 			builtInRunning = true;
 			setCoreHooks(ctx.hooks);
@@ -13301,8 +14144,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			initRoutes({
 				timeout: ctx.timeout,
 				debounce: ctx.debounce
+			}, {
+				gqlCache: gqlCacheOn,
+				workerCache: workerCacheOn,
+				prefetch: prefetchOn,
+				earlyStart: earlyStartOn
 			});
-			ctx.hooks.registerCacheBridge({
+			if (gqlCacheOn || workerCacheOn) ctx.hooks.registerCacheBridge({
 				getGqlStore: () => store,
 				getRpcCache: () => rpcCache,
 				getRpcInflight: () => rpcInflight,
@@ -13369,7 +14217,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				}
 				inflight.clear();
 			});
-			if (CFG.gqlTtl > 0 && typeof win.fetch === "function") {
+			if (gqlCacheOn && typeof win.fetch === "function") {
 				uninstallFetch = installGraphQLLayer(yielded);
 				releaseFetchOwner = ctx.hooks.markFetchOwner(true);
 				ctx.onCleanup(() => {
@@ -13378,32 +14226,36 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					releaseFetchOwner?.();
 					releaseFetchOwner = null;
 				});
-				const unhookWorker = attempt(() => hookWorker(yielded));
+			}
+			if (workerCacheOn) {
+				const unhookWorker = attempt(() => hookWorker(yielded, rememberRpcQuery));
 				if (unhookWorker) ctx.onCleanup(unhookWorker);
 			}
-			if (CFG.coalesceObservers) {
+			if (coalesceObserversOn) {
 				const undoObservers = attempt(installObserverCoalescing);
 				if (undoObservers) ctx.onCleanup(undoObservers);
 			}
-			if (CFG.lazyMedia) {
-				const undoLazyMedia = attempt(installLazyMedia);
+			if (lazyMediaOn) {
+				const undoLazyMedia = attempt(() => installLazyMedia({ listen: ctx.listen }));
 				if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
 			}
-			if (CFG.rowSkipping) {
+			if (rowSkippingOn) {
 				const undoRowSkipping = attempt(() => installRowSkipping({
 					addStyle: ctx.addStyle,
 					listen: ctx.listen
 				}));
 				if (undoRowSkipping) ctx.onCleanup(undoRowSkipping);
 			}
-			if (CFG.earlyStart) {
+			if (earlyStartOn) {
 				loadRoutes();
 				triggerEarlyStart(yielded);
 				navListeners.push(() => triggerEarlyStart(yielded));
-			} else if (CFG.prefetch) loadRoutes();
-			if (CFG.prefetch) {
-				navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
-				ctx.ready(() => scheduleAutoPrefetch(yielded, 1e3));
+			} else if (prefetchOn) loadRoutes();
+			if (prefetchOn) {
+				if (workerCacheOn) {
+					navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
+					ctx.ready(() => scheduleAutoPrefetch(yielded, 1e3));
+				}
 				installPointerPrefetch(yielded, ctx.listen, ctx.timeout);
 			}
 			ctx.onCleanup(() => {
@@ -14894,7 +15746,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 		};
 	}
-	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
+	var USER_LIST_RE$1 = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 	var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 	var isQueryableNorm = (norm) => norm.length >= 3 || norm.length === 2 && !norm.includes(" ");
 	function safeCoverUrl$1(raw) {
@@ -14961,11 +15813,11 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (typeof format !== "string" || !format) return "";
 		return FORMAT_LABELS[format] || format;
 	}
-	var patchedListSectionCtors = new WeakMap();
+	var patchedListSectionCtors$1 = new WeakMap();
 	var patchedRootVms = new WeakMap();
-	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
-	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
-	var wrapForPage = (fn, pageWin) => {
+	var getPageWin$1 = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+	var getVueInstance$1 = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
+	var wrapForPage$1 = (fn, pageWin) => {
 		const exp = globalThis.exportFunction;
 		if (typeof exp === "function") try {
 			return exp(fn, pageWin);
@@ -14981,7 +15833,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		return fallbackTitle ? fuzzyScoreStrings(rawQuery, [fallbackTitle]) >= .85 : false;
 	}
 	function setupUserListFuzzySearch(ctx, opts) {
-		ctx.onRoute(USER_LIST_RE, (rc) => {
+		ctx.onRoute(USER_LIST_RE$1, (rc) => {
 			if (!opts.isEnabled() || !rc.match) return;
 			const snap = ctx.session.peek({ reconcile: false });
 			let userName = "";
@@ -15056,7 +15908,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const bumpVueRevision = () => {
 				if (fuzzyState) fuzzyState.rev += 1;
 				if (!vueHookInstalled && patchedSections.size === 0) return;
-				const rootVm = activeRootVm || getVueInstance(document.querySelector(".medialist"));
+				const rootVm = activeRootVm || getVueInstance$1(document.querySelector(".medialist"));
 				const sections = rootVm ? getListSections(rootVm) : Array.from(patchedSections);
 				for (const sec of sections) {
 					const w = sec?._computedWatchers;
@@ -15092,7 +15944,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				return false;
 			};
 			const createNonTitleVmProxy = (sectionVm) => {
-				const Obj = getPageWin()?.Object || Object;
+				const Obj = getPageWin$1()?.Object || Object;
 				const noTitleFilters = Obj.assign(new Obj(), sectionVm.filters);
 				noTitleFilters.title = null;
 				const desc = new Obj();
@@ -15104,7 +15956,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				return Obj.create(sectionVm, descs);
 			};
 			const mergeVueEntries = (native, nonTitleEntries, sectionVm) => {
-				const merged = new ((getPageWin()?.Array) || Array)();
+				const merged = new ((getPageWin$1()?.Array) || Array)();
 				const seenIds = new Set();
 				if (Array.isArray(native)) for (const item of native) {
 					merged.push(item);
@@ -15127,7 +15979,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const titleFilter = sectionVm?.filters?.title;
 				if (typeof titleFilter !== "string") return native;
 				if (!isQueryableNorm(normalizeSearchText(titleFilter))) return native;
-				const rootVm = activeRootVm || sectionVm?.$parent || getVueInstance(document.querySelector(".medialist"));
+				const rootVm = activeRootVm || sectionVm?.$parent || getVueInstance$1(document.querySelector(".medialist"));
 				if (hasStrongNativeMatchInVue(rootVm, titleFilter, origFn)) return native;
 				if (resolvedQuery !== titleFilter) {
 					if (currentQuery !== titleFilter) {
@@ -15151,7 +16003,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (activeCtorEntry && hasStrongNativeMatchInVue(rootVm, titleFilter, activeCtorEntry.origFn)) return native;
 				const sections = getListSections(rootVm);
 				const allowedListIds = Array.isArray(rootVm?.filteredLists) ? new Set(rootVm.filteredLists) : null;
-				const pool = new ((getPageWin()?.Array) || Array)();
+				const pool = new ((getPageWin$1()?.Array) || Array)();
 				const seen = new Set();
 				for (const sec of sections) {
 					const secListId = sec?.listId ?? sec?.list?.id;
@@ -15177,13 +16029,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				let entry = patchedRootVms.get(rootVm);
 				if (!entry) {
 					const origFn = rootVm.filteredListEntries;
-					const pageWin = getPageWin();
+					const pageWin = getPageWin$1();
 					const patchedEntry = {
 						origFn,
 						activeHook: null,
 						wrappedFn: origFn
 					};
-					patchedEntry.wrappedFn = wrapForPage(function() {
+					patchedEntry.wrappedFn = wrapForPage$1(function() {
 						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
 					}, pageWin);
 					rootVm.filteredListEntries = patchedEntry.wrappedFn;
@@ -15194,7 +16046,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				activeRandomEntry = entry;
 			};
 			const bindVueMedialist = () => {
-				const rootVm = getVueInstance(document.querySelector(".medialist"));
+				const rootVm = getVueInstance$1(document.querySelector(".medialist"));
 				const sections = getListSections(rootVm);
 				if (!rootVm || sections.length === 0) return false;
 				activeRootVm = rootVm;
@@ -15202,20 +16054,20 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const sampleCtor = sections[0]?.constructor;
 				const ctorComputed = sampleCtor?.options?.computed;
 				if (!sampleCtor || !ctorComputed || typeof ctorComputed.filteredEntries !== "function") return false;
-				let entry = patchedListSectionCtors.get(sampleCtor);
+				let entry = patchedListSectionCtors$1.get(sampleCtor);
 				if (!entry) {
 					const origFn = ctorComputed.filteredEntries;
-					const pageWin = getPageWin();
+					const pageWin = getPageWin$1();
 					const patchedEntry = {
 						origFn,
 						activeHook: null,
 						wrappedFn: origFn
 					};
-					patchedEntry.wrappedFn = wrapForPage(function() {
+					patchedEntry.wrappedFn = wrapForPage$1(function() {
 						return patchedEntry.activeHook ? patchedEntry.activeHook(this, origFn) : origFn.call(this);
 					}, pageWin);
 					ctorComputed.filteredEntries = patchedEntry.wrappedFn;
-					patchedListSectionCtors.set(sampleCtor, patchedEntry);
+					patchedListSectionCtors$1.set(sampleCtor, patchedEntry);
 					entry = patchedEntry;
 				}
 				entry.activeHook = vueFilterHook;
@@ -15707,6 +16559,43 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			rc.onBodyMutation(bindInputs);
 		});
 	}
+	function createFuzzyMediaMatcherService(getSynonyms, warmSynonyms) {
+		return { prepare(items, type) {
+			warmSynonyms();
+			const records = items.map((item) => {
+				const extraSyns = getSynonyms(type, item.id) ?? [];
+				return {
+					id: item.id,
+					raw: item,
+					strings: buildPreparedStrings([...extractMediaSearchStrings(item), ...extraSyns]),
+					weight: 0
+				};
+			});
+			const byId = new Map(records.map((r) => [r.id, r]));
+			return { match(rawQuery) {
+				warmSynonyms();
+				const norm = normalizeSearchText(rawQuery);
+				if (!isQueryableNorm(norm)) return null;
+				const queryTokens = norm.split(" ").filter(Boolean);
+				const isTwoCharLatin = norm.length === 2 && !CJK_CHAR_RE.test(norm);
+				for (const rec of records) {
+					if (!rec.strings.some((s) => s.norm.includes(norm))) continue;
+					if (isStrongTitleMatch(norm, queryTokens, isTwoCharLatin, rawQuery, rec.strings)) return null;
+				}
+				const ranked = rankCandidates(rawQuery, records, {
+					limit: records.length,
+					minScore: isTwoCharLatin ? .89 : .68,
+					maxDrop: .1,
+					maxDropMinStrong: 4,
+					filter: isTwoCharLatin ? (raw) => {
+						const rec = byId.get(raw.id);
+						return Boolean(rec && hasExactAcronymMatch(norm, rec.strings));
+					} : void 0
+				});
+				return new Set(ranked.map((r) => r.id));
+			} };
+		} };
+	}
 	defineModule({
 		id: "fuzzySearch",
 		key: "fuzzySearchEnabled",
@@ -15985,6 +16874,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						return type === "ANIME" ? synonymMapAnime.get(mediaId) : synonymMapManga.get(mediaId);
 					}
 				});
+				ctx.services.provide("matchMedia", createFuzzyMediaMatcherService((type, mediaId) => (type === "ANIME" ? synonymMapAnime : synonymMapManga).get(mediaId), warmSynonyms));
 			}
 		}
 	});
@@ -16058,6 +16948,419 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				});
 				rc.onBodyMutation(() => skin(link.el()));
 			});
+		}
+	});
+	function fuzzyDateToNumber(date) {
+		if (!date) return 0;
+		const month = date.month || 0;
+		const day = date.day || 0;
+		const mm = month < 10 ? `0${month}` : `${month}`;
+		const dd = day < 10 ? `0${day}` : `${day}`;
+		return parseInt(`${date.year || 0}${mm}${dd}`, 10);
+	}
+	function getNestedValue(obj, path) {
+		if (!obj || !path) return void 0;
+		const parts = path.split(".");
+		let current = obj;
+		for (const part of parts) {
+			if (current == null || typeof current !== "object") return void 0;
+			current = current[part];
+		}
+		return current;
+	}
+	function readComparableField(entry, media, spec) {
+		const isDate = spec.endsWith(":date");
+		const rawPath = isDate ? spec.slice(0, -5) : spec;
+		const value = rawPath.startsWith("media.") ? getNestedValue(media, rawPath.slice(6)) : getNestedValue(entry, rawPath);
+		if (isDate) return fuzzyDateToNumber(value);
+		if (value === null || value === void 0 || typeof value === "string" || typeof value === "number") return value;
+	}
+	function createFieldPair(config) {
+		const { baseKey, baseLabel, needsExtras } = config;
+		return [{
+			key: baseKey,
+			label: `${baseLabel} ▼`,
+			native: true,
+			baseKey,
+			direction: "desc",
+			needsExtras
+		}, {
+			key: `${baseKey}:asc`,
+			label: `${baseLabel} ▲`,
+			native: false,
+			baseKey,
+			direction: "asc",
+			needsExtras,
+			getValue: (record) => readComparableField(record.entry, record.media, baseKey)
+		}];
+	}
+	var BUILT_IN_SORT_OPTIONS = [
+		{
+			key: "title",
+			label: "Title ▲",
+			native: true,
+			baseKey: "title",
+			direction: "asc"
+		},
+		{
+			key: "title:desc",
+			label: "Title ▼",
+			native: false,
+			baseKey: "title",
+			direction: "desc",
+			getValue: (record) => record.title
+		},
+		...createFieldPair({
+			baseKey: "score",
+			baseLabel: "Score"
+		}),
+		...createFieldPair({
+			baseKey: "progress",
+			baseLabel: "Progress"
+		}),
+		...createFieldPair({
+			baseKey: "updatedAt",
+			baseLabel: "Last Updated"
+		}),
+		...createFieldPair({
+			baseKey: "id",
+			baseLabel: "Last Added"
+		}),
+		...createFieldPair({
+			baseKey: "startedAt:date",
+			baseLabel: "Start Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "completedAt:date",
+			baseLabel: "Completed Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.startDate:date",
+			baseLabel: "Release Date",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.weightedScore",
+			baseLabel: "Weighted Score",
+			needsExtras: true
+		}),
+		...createFieldPair({
+			baseKey: "media.popularity",
+			baseLabel: "Popularity",
+			needsExtras: true
+		})
+	];
+	function createSortRegistry(initialDefs = BUILT_IN_SORT_OPTIONS) {
+		const order = [];
+		const defs = new Map();
+		const register = (def) => {
+			if (!defs.has(def.key)) order.push(def.key);
+			defs.set(def.key, def);
+		};
+		for (const def of initialDefs) register(def);
+		return {
+			register,
+			get: (key) => defs.get(key),
+			all: () => order.map((key) => defs.get(key)).filter(Boolean),
+			buildDropdownMap: () => {
+				const map = {};
+				for (const key of order) {
+					const def = defs.get(key);
+					if (def) map[def.label] = def.key;
+				}
+				return map;
+			},
+			isKnown: (key) => defs.has(key),
+			getFallbackKey: (key) => {
+				const def = defs.get(key);
+				if (!def) return "title";
+				return def.native ? def.key : def.baseKey || "title";
+			}
+		};
+	}
+	function compareScalar(a, b, dir) {
+		const aMissing = a === null || a === void 0 || typeof a === "number" && Number.isNaN(a);
+		const bMissing = b === null || b === void 0 || typeof b === "number" && Number.isNaN(b);
+		if (aMissing && bMissing) return 0;
+		if (aMissing) return 1;
+		if (bMissing) return -1;
+		let cmp = 0;
+		if (a < b) cmp = -1;
+		else if (a > b) cmp = 1;
+		return dir === "desc" ? -cmp : cmp;
+	}
+	function readTitle(media) {
+		const raw = media?.title?.userPreferred ?? media?.title?.romaji ?? media?.title?.english ?? media?.title?.native;
+		return typeof raw === "string" ? raw.toLowerCase() : "";
+	}
+	function resolveEntity(entryOrId, store) {
+		const entities = store?.state?.entities;
+		const entry = entryOrId && typeof entryOrId === "object" ? entryOrId : entities?.listEntry?.[entryOrId] ?? store?.getters?.entity?.("listEntry", entryOrId) ?? {};
+		const mediaRef = entry?.media;
+		return {
+			entry,
+			media: mediaRef && typeof mediaRef === "object" ? mediaRef : entities?.media?.[mediaRef] ?? store?.getters?.entity?.("media", mediaRef) ?? {}
+		};
+	}
+	function sortEntryIds(entryIds, def, store, pageArrayCtor) {
+		const rows = new Array(entryIds.length);
+		for (let i = 0; i < entryIds.length; i++) {
+			const id = entryIds[i];
+			const { entry, media } = resolveEntity(id, store);
+			const record = {
+				id,
+				entry,
+				media,
+				title: readTitle(media)
+			};
+			rows[i] = {
+				record,
+				value: def.getValue ? def.getValue(record) : void 0,
+				index: i
+			};
+		}
+		const direction = def.direction ?? "asc";
+		rows.sort((a, b) => {
+			let cmp = 0;
+			if (def.compare) cmp = def.compare(a.record, b.record);
+			else if (def.getValue) cmp = compareScalar(a.value, b.value, direction);
+			if (cmp !== 0) return cmp;
+			if (def.key !== "title:desc") {
+				const titleCmp = compareScalar(a.record.title, b.record.title, "asc");
+				if (titleCmp !== 0) return titleCmp;
+			}
+			return a.index - b.index;
+		});
+		if (pageArrayCtor && pageArrayCtor !== Array) try {
+			const out = new pageArrayCtor(rows.length);
+			for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+			return out;
+		} catch {}
+		const out = new Array(rows.length);
+		for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+		return out;
+	}
+	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
+	var defaultRegistry = createSortRegistry(BUILT_IN_SORT_OPTIONS);
+	var patchedListSectionCtors = new WeakMap();
+	var originalSortOptionsByFilters = new WeakMap();
+	var getPageWin = () => typeof _unsafeWindow !== "undefined" ? _unsafeWindow : window;
+	var getVueInstance = (el) => el?.wrappedJSObject?.__vue__ ?? el?.__vue__ ?? null;
+	var wrapForPage = (fn, pageWin) => {
+		const exp = globalThis.exportFunction;
+		if (typeof exp === "function") try {
+			return exp(fn, pageWin);
+		} catch {}
+		return fn;
+	};
+	function findListFiltersVm(rootVm) {
+		const seen = new Set();
+		const stack = rootVm ? [rootVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$options?._componentTag === "list-filters") return vm;
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return null;
+	}
+	function findListSectionVms(rootVm) {
+		const found = [];
+		const seen = new Set();
+		const stack = rootVm ? [rootVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$options?._componentTag === "list-section") found.push(vm);
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return found;
+	}
+	function findSortSelectVm(filtersVm) {
+		const el = filtersVm?.$el;
+		if (el && typeof el.querySelector === "function") {
+			const selectEl = el.querySelector("input[placeholder=\"Sort\"]")?.closest?.(".el-select");
+			const vm = getVueInstance(selectEl);
+			if (vm) return vm;
+		}
+		const seen = new Set();
+		const stack = filtersVm ? [filtersVm] : [];
+		while (stack.length > 0) {
+			const vm = stack.pop();
+			if (!vm || seen.has(vm)) continue;
+			seen.add(vm);
+			if (vm.$attrs?.placeholder === "Sort" || vm.$props?.placeholder === "Sort") return vm;
+			const children = vm.$children;
+			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+		}
+		return null;
+	}
+	function sortMapsEqual(a, b) {
+		const aKeys = Object.keys(a);
+		const bKeys = Object.keys(b);
+		if (aKeys.length !== bKeys.length) return false;
+		for (let i = 0; i < aKeys.length; i++) {
+			const key = aKeys[i];
+			if (key !== bKeys[i] || a[key] !== b[key]) return false;
+		}
+		return true;
+	}
+	function buildPageObject(entries, pageWin) {
+		const out = new (pageWin?.Object && pageWin.Object !== Object ? pageWin.Object : Object)();
+		for (const label of Object.keys(entries)) out[label] = entries[label];
+		return out;
+	}
+	function refreshSortSelectLabel(filtersVm) {
+		const sync = () => {
+			const selectVm = findSortSelectVm(filtersVm);
+			if (selectVm && typeof selectVm.setSelected === "function") try {
+				selectVm.setSelected();
+			} catch {}
+		};
+		if (typeof filtersVm?.$nextTick === "function") try {
+			filtersVm.$nextTick(wrapForPage(sync, getPageWin()));
+			return;
+		} catch {}
+		sync();
+	}
+	function patchListSectionCtor(sectionVm, hook, pageWin) {
+		const ctor = sectionVm?.constructor;
+		const computed = ctor?.options?.computed;
+		if (!ctor || !computed || typeof computed.listEntries !== "function") return null;
+		let entry = patchedListSectionCtors.get(ctor);
+		if (!entry) {
+			const origFn = computed.listEntries;
+			const newEntry = {
+				origFn,
+				wrappedFn: origFn,
+				activeHook: hook
+			};
+			const wrappedFn = wrapForPage(function() {
+				return newEntry.activeHook ? newEntry.activeHook(this, newEntry.origFn) : newEntry.origFn.call(this);
+			}, pageWin);
+			newEntry.wrappedFn = wrappedFn;
+			computed.listEntries = wrappedFn;
+			patchedListSectionCtors.set(ctor, newEntry);
+			entry = newEntry;
+		} else entry.activeHook = hook;
+		const watcher = sectionVm?._computedWatchers?.listEntries;
+		if (watcher && watcher.getter !== entry.wrappedFn) watcher.getter = entry.wrappedFn;
+		return entry;
+	}
+	function ensureExtrasLoaded(rootVm, requestedForList) {
+		const store = rootVm?.$store;
+		const listKey = store?.state?.medialist?.currentList;
+		const loaded = listKey ? store?.state?.medialist?.lazyLoaded?.extras?.[listKey] : false;
+		const loading = listKey ? store?.state?.medialist?.lazyLoading?.extras?.[listKey] : false;
+		const dedupeKey = typeof listKey === "string" && listKey ? listKey : "__current__";
+		if (loaded || loading || requestedForList.has(dedupeKey)) return;
+		if (typeof rootVm?.fetchListExtras === "function") {
+			requestedForList.add(dedupeKey);
+			try {
+				rootVm.fetchListExtras();
+			} catch {}
+		}
+	}
+	function setupListSort(ctx, opts) {
+		const registry = opts?.registry ?? defaultRegistry;
+		const isEnabled = opts?.isEnabled ?? (() => true);
+		const debugLog = (...args) => opts?.debugLog?.(...args);
+		ctx.onRoute(USER_LIST_RE, (rc) => {
+			if (!isEnabled()) return;
+			const pageWin = getPageWin();
+			const pageArrayCtor = pageWin?.Array && pageWin.Array !== Array ? pageWin.Array : Array;
+			const requestedExtras = new Set();
+			const patchedEntries = new Set();
+			let patchedFiltersVm = null;
+			let activeRootVm = null;
+			let cleanedUp = false;
+			const sortHook = (sectionVm, origFn) => {
+				const sortKey = typeof sectionVm?.sort === "string" ? sectionVm.sort : "";
+				const def = registry.get(sortKey);
+				if (!def || def.native) return origFn.call(sectionVm);
+				if (def.needsExtras && activeRootVm) ensureExtrasLoaded(activeRootVm, requestedExtras);
+				const filtered = sectionVm?.filteredEntries;
+				return sortEntryIds(Array.isArray(filtered) || filtered && typeof filtered.length === "number" ? filtered : [], def, sectionVm?.$store ?? activeRootVm?.$store, pageArrayCtor);
+			};
+			const syncVueBindings = () => {
+				if (cleanedUp || rc.signal.aborted || !isEnabled()) return;
+				const rootVm = getVueInstance(document.querySelector(".medialist"));
+				if (!rootVm) return;
+				activeRootVm = rootVm;
+				const filtersVm = findListFiltersVm(rootVm);
+				if (filtersVm && filtersVm.sortOptions && typeof filtersVm.sortOptions === "object") {
+					if (!originalSortOptionsByFilters.has(filtersVm)) {
+						originalSortOptionsByFilters.set(filtersVm, filtersVm.sortOptions);
+						debugLog("Captured native sortOptions on list-filters");
+					}
+					const desired = registry.buildDropdownMap();
+					if (patchedFiltersVm !== filtersVm || !sortMapsEqual(filtersVm.sortOptions, desired)) {
+						filtersVm.sortOptions = buildPageObject(desired, pageWin);
+						patchedFiltersVm = filtersVm;
+						refreshSortSelectLabel(filtersVm);
+						debugLog("Applied extended sort options:", Object.keys(desired).length);
+					}
+				}
+				const sections = findListSectionVms(rootVm);
+				for (const sec of sections) {
+					const entry = patchListSectionCtor(sec, sortHook, pageWin);
+					if (entry) patchedEntries.add(entry);
+				}
+			};
+			const resetSortIfCustom = (rootVm) => {
+				if (!rootVm) return;
+				const current = typeof rootVm.sort === "string" ? rootVm.sort : "";
+				if (!current) return;
+				const def = registry.get(current);
+				if (def && !def.native) {
+					const fallback = registry.getFallbackKey(current);
+					try {
+						rootVm.sort = fallback;
+						debugLog(`Reset custom sort "${current}" back to "${fallback}"`);
+					} catch {}
+				}
+			};
+			const teardown = () => {
+				if (cleanedUp) return;
+				cleanedUp = true;
+				if (ctx.signal.aborted) resetSortIfCustom(activeRootVm);
+				if (patchedFiltersVm) {
+					const orig = originalSortOptionsByFilters.get(patchedFiltersVm);
+					if (orig) try {
+						patchedFiltersVm.sortOptions = orig;
+						refreshSortSelectLabel(patchedFiltersVm);
+					} catch {}
+					patchedFiltersVm = null;
+				}
+				for (const entry of patchedEntries) if (entry.activeHook === sortHook) entry.activeHook = null;
+				patchedEntries.clear();
+			};
+			rc.ready(syncVueBindings);
+			rc.onBodyMutation(syncVueBindings);
+			rc.onCleanup(teardown);
+		});
+	}
+	defineModule({
+		id: "listSort",
+		key: "listSortEnabled",
+		section: "AniList Enhancements",
+		layer: "feature",
+		requiresReload: false,
+		title: "Extended List Sort Options",
+		help: "Show sort direction indicators in the list sort dropdown and add reverse sorting for every built-in AniList sort option.",
+		debug: {
+			label: "List Sort",
+			title: "List Sort Debug",
+			help: "Log sort dropdown patching, custom sort fallback resets, and lazy extra loads."
+		},
+		setup(ctx) {
+			setupListSort(ctx, { debugLog: (...args) => ctx.log.debug(...args) });
 		}
 	});
 	var RateLimiter = class {
@@ -16498,6 +17801,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			let saving = false;
 			let routeAt = Date.now();
 			let cancelSchedule = null;
+			let readyData = null;
 			let retry = {
 				key: null,
 				at: 0,
@@ -16516,6 +17820,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					cancelSchedule = null;
 					render();
 				}, ms);
+			};
+			const ensureMountPoll = (ms = 250) => {
+				if (cancelSchedule) return;
+				schedule(ms);
 			};
 			function renderConnect(key, reason = "none", rc = currentRc) {
 				const spot = findSpot();
@@ -16607,12 +17915,15 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					schedule(200);
 					return;
 				}
+				if (force) readyData = null;
 				if (!force && retry.key === key && (retry.count >= MAX_FAILURES || Date.now() < retry.at)) return;
-				if (!findSpot()) {
-					if (Date.now() - routeAt < 15e3) schedule(800);
-					return;
+				if (!ctx.api.hasAuth()) {
+					if (!findSpot()) {
+						if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
+						return;
+					}
+					return renderConnect(key, "none", rc);
 				}
-				if (!ctx.api.hasAuth()) return renderConnect(key, "none", rc);
 				const g = gen;
 				const stale = () => disposed || g !== gen || rc.signal.aborted || currentRoute?.id !== route.id;
 				cancelSchedule?.();
@@ -16622,10 +17933,14 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				try {
 					let info = null;
 					let fmt = null;
-					try {
-						info = await rc.api.media.get(route.id, route.type, { throwAuth: true });
+					if (!force && readyData?.key === key) {
+						info = readyData.info;
+						fmt = readyData.fmt;
+					} else try {
+						const [fetchedInfo, viewerInfo] = await Promise.all([rc.api.media.get(route.id, route.type, { throwAuth: true }), tryOr(() => rc.api.viewer())]);
 						if (stale()) return;
-						if (info) fmt = (await rc.api.viewer())?.scoreFormat || null;
+						info = fetchedInfo;
+						fmt = viewerInfo?.scoreFormat || null;
 					} catch (e) {
 						if (stale()) return;
 						if (e?.auth) return renderConnect(key, "rejected", rc);
@@ -16633,6 +17948,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					}
 					if (stale()) return;
 					if (!info || !fmt) {
+						readyData = null;
 						if (!ctx.api.hasAuth()) return renderConnect(key, "none", rc);
 						retry = {
 							key,
@@ -16642,11 +17958,17 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						if (retry.count < MAX_FAILURES) schedule(15500);
 						return;
 					}
+					readyData = {
+						key,
+						info,
+						fmt
+					};
 					const spot = findSpot();
 					if (!spot) {
-						schedule(800);
+						if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
 						return;
 					}
+					readyData = null;
 					const entry = info.mediaListEntry || {
 						score: 0,
 						progress: 0
@@ -16831,6 +18153,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				currentRc = rc;
 				gen++;
 				shown = null;
+				readyData = null;
 				rerender = false;
 				routeAt = Date.now();
 				retry = {
@@ -16839,15 +18162,22 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					count: 0
 				};
 				panel()?.remove();
-				schedule(document.readyState === "complete" ? 500 : 1200);
-				rc.listen(window, "load", () => schedule(500), { once: true });
+				render();
+				rc.listen(window, "load", () => {
+					if (!panel() && !rendering && !saving) render();
+				}, { once: true });
 				rc.listen(window, "focus", () => {
 					if (panel()?.dataset.mode === "connect" && ctx.api.hasAuth()) render(true);
 				});
 				rc.onBodyMutation(() => {
 					if (currentRoute !== r || panel() || rendering || saving) return;
 					if (retry.key === `${r.type}:${r.id}` && retry.count >= MAX_FAILURES) return;
-					schedule(500);
+					if (readyData?.key === `${r.type}:${r.id}`) {
+						if (findSpot()) render();
+						return;
+					}
+					if (findSpot()) render();
+					else if (Date.now() - routeAt < 15e3) ensureMountPoll(250);
 				});
 				return () => {
 					cancelSchedule?.();
@@ -16857,6 +18187,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 						currentRc = null;
 					}
 					rerender = false;
+					readyData = null;
 					gen++;
 					shown = null;
 					panel()?.remove();
@@ -16867,6 +18198,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				currentRoute = null;
 				currentRc = null;
 				rerender = false;
+				readyData = null;
 				gen++;
 				cancelSchedule?.();
 				cancelSchedule = null;
@@ -24044,6 +25376,8 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
   .ala-switch input:checked+.ala-slider:before{transform:translateX(18px)}
   .ala-switch input:disabled{cursor:not-allowed}
   .ala-switch input:disabled+.ala-slider{opacity:.5}
+  .ala-row.is-option-locked .ala-text{opacity:.55}
+  .ala-options .ala-row.is-option-locked{cursor:not-allowed}
   .ala-switch input:focus-visible+.ala-slider{outline:2px solid rgb(var(--color-blue));outline-offset:2px}
 
   .ala-btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:0 18px;border:1px solid rgba(var(--color-text-lighter),.25);border-radius:4px;background:transparent;color:rgb(var(--color-text));font:inherit;font-size:13px;cursor:pointer}
@@ -24605,6 +25939,19 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (el.closest(".ala-child-option, [data-debug-for]")) return;
 				el.disabled = !effectiveOn;
 			});
+			const isSiblingChecked = (depKey) => {
+				return !!card.querySelector(`[data-key="${depKey}"]`)?.checked;
+			};
+			for (const opt of f.options) {
+				const hasAll = Array.isArray(opt.dependsOn) && opt.dependsOn.length > 0;
+				const hasAny = Array.isArray(opt.dependsOnAny) && opt.dependsOnAny.length > 0;
+				if (!hasAll && !hasAny) continue;
+				const optEl = card.querySelector(`[data-key="${opt.key}"]`);
+				if (!optEl) continue;
+				const depsSatisfied = (!hasAll || opt.dependsOn.every(isSiblingChecked)) && (!hasAny || opt.dependsOnAny.some(isSiblingChecked));
+				optEl.closest(".ala-row")?.classList.toggle("is-option-locked", !depsSatisfied);
+				if (!depsSatisfied) optEl.disabled = true;
+			}
 			return effectiveOn;
 		};
 		const syncDebugHiddenFromCheckboxes = () => {

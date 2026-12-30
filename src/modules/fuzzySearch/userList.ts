@@ -14,10 +14,10 @@ import {
 
 // Exclude `/compare` subroutes while matching `/animelist/*` and `/mangalist/*` category URLs.
 const USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
-const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+export const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 // Allow 2-char queries only as a single token (for exact acronym lookups like `sg` or `at`).
-const isQueryableNorm = (norm: string): boolean => norm.length >= 3 || (norm.length === 2 && !norm.includes(' '));
+export const isQueryableNorm = (norm: string): boolean => norm.length >= 3 || (norm.length === 2 && !norm.includes(' '));
 
 function safeCoverUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -160,7 +160,7 @@ const wrapForPage = <T extends (...args: any[]) => any>(fn: T, pageWin: any): T 
 // Keep 2-char Latin native suppression symmetric with `rankCandidates`: only an exact
 // full acronym (not a 2-char substring) counts as a strong native match so visible
 // "Attack on Titan" does not suppress an "at" acronym match like "Anime Tamago".
-function isStrongTitleMatch(
+export function isStrongTitleMatch(
   queryNorm: string,
   queryTokens: string[],
   isTwoCharLatin: boolean,

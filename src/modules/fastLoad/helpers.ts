@@ -429,6 +429,44 @@ export const isViewerQuery = (parsed: any): boolean =>
 export const isUserQuery = (parsed: any): boolean =>
   scanGqlRoot(String(parsed?.query || '')).fields.has('User') && !isVolatile(parsed);
 
+/** Fresh cache TTL (ms) for `MediaListCollection` and `Viewer` responses. */
+export const MEDIA_LIST_TTL_MS = 5 * 60_000;
+/** Fresh cache TTL (ms) for slow-changing entity, profile, and follow-list responses. */
+export const SLOW_ENTITY_TTL_MS = 3 * 60_000;
+
+const SLOW_ENTITY_ROOTS = ['User', 'Media', 'Character', 'Staff', 'Studio'] as const;
+
+/**
+ * Checks whether a query fetches slow-changing profile/entity data (`User`, `Media`,
+ * `Character`, `Staff`, `Studio`) or pure `Page` `followers`/`following` social lists.
+ * @param parsed Parsed GraphQL request body.
+ * @returns `true` when non-volatile and eligible for `SLOW_ENTITY_TTL_MS`.
+ */
+export function isSlowEntityQuery(parsed: any): boolean {
+  if (isVolatile(parsed)) return false;
+  const queryStr = String(parsed?.query || '');
+  const { fields } = scanGqlRoot(queryStr);
+  if (SLOW_ENTITY_ROOTS.some((root) => fields.has(root))) return true;
+  if (fields.size === 1 && fields.has('Page')) {
+    return /\b(?:followers|following)\b/.test(stripGqlCommentsAndStrings(queryStr));
+  }
+  return false;
+}
+
+/**
+ * Resolves the fresh cache TTL (ms) for a classified GraphQL query.
+ * @param parsed Parsed GraphQL request body.
+ * @param defaultTtl Fallback TTL (ms) for generic queries.
+ * @param taxonomyTtl TTL (ms) for parameterless taxonomy queries.
+ * @returns Fresh cache TTL in milliseconds.
+ */
+export function getQueryTtl(parsed: any, defaultTtl: number, taxonomyTtl: number): number {
+  if (isTaxonomyQuery(parsed)) return taxonomyTtl;
+  if (isMediaListQuery(parsed) || isViewerQuery(parsed)) return MEDIA_LIST_TTL_MS;
+  if (isSlowEntityQuery(parsed)) return SLOW_ENTITY_TTL_MS;
+  return defaultTtl;
+}
+
 /**
  * Checks whether a GraphQL document defines a `mutation` operation.
  * @param parsed Parsed GraphQL request body.

@@ -16,8 +16,8 @@ import {
 import { CFG, stats, attempt } from './config';
 import {
   getTaxonomyKind,
+  getQueryTtl as resolveQueryTtl,
   isMediaListQuery,
-  isTaxonomyQuery,
   isViewerQuery,
   isMutation,
   isVolatile,
@@ -152,10 +152,7 @@ function getTaxonomyStorageKey(parsed: any): string | null {
 }
 
 function getQueryTtl(parsed: any): number {
-  if (isTaxonomyQuery(parsed)) return TAXONOMY_TTL;
-  if (isMediaListQuery(parsed)) return 5 * 60_000;
-  if (isViewerQuery(parsed)) return 5 * 60_000;
-  return CFG.gqlTtl;
+  return resolveQueryTtl(parsed, CFG.gqlTtl, TAXONOMY_TTL);
 }
 
 function loadStoredTaxonomy(storageKey: string): {

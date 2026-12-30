@@ -1,7 +1,7 @@
 import { defineModule } from '../../core/registry';
 import { COMPARE_CSS } from './styles';
 import { createCompareState, isComparePage, resetCompareFilters } from './data';
-import { cleanupCompareView, setNativeEmptySuppressed, setupCompareView } from './dom';
+import { cleanupCompareView, refreshActiveCompareFilter, setNativeEmptySuppressed, setupCompareView } from './dom';
 import { createCompareRpcBlocker, loadAllEntriesViaMediaList } from './loader';
 
 export {
@@ -43,6 +43,23 @@ defineModule({
     const state = createCompareState();
     // Registered at preload so AniList's paginated compareWithAuthList query is intercepted before firing.
     ctx.hooks.blockRpc(createCompareRpcBlocker(state));
+
+    ctx.services.onAvailable('fuzzySearch:matchMedia', (svc) => {
+      state.fuzzyMatcher = svc;
+      state.fuzzySession = null;
+      if (state.activeQuery.trim()) {
+        refreshActiveCompareFilter(state);
+      }
+      return () => {
+        if (state.fuzzyMatcher === svc) {
+          state.fuzzyMatcher = null;
+          state.fuzzySession = null;
+          if (!state.disposed && state.activeQuery.trim()) {
+            refreshActiveCompareFilter(state);
+          }
+        }
+      };
+    });
 
     ctx.onRoute(
       () => isComparePage(),
