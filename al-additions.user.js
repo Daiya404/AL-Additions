@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AL Additions
 // @namespace    daiya.al-additions-v3
-// @version      0.10.3
+// @version      0.11.0
 // @author       Daiya
 // @description  A userscript that adds extra tools to AniList, including a one-way AniList → MyAnimeList sync, a score and progress editor, airing indicators, OP/ED songs and quick links to other sites.
 // @license      GPL-3.0-or-later
@@ -17053,24 +17053,31 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		})
 	];
 	function createSortRegistry(initialDefs = BUILT_IN_SORT_OPTIONS) {
-		const order = [];
 		const defs = new Map();
 		const register = (def) => {
-			if (!defs.has(def.key)) order.push(def.key);
 			defs.set(def.key, def);
 		};
 		for (const def of initialDefs) register(def);
+		const fieldLabel = (def) => def.label.replace(/\s*[▲▼]$/, "");
 		return {
 			register,
 			get: (key) => defs.get(key),
-			all: () => order.map((key) => defs.get(key)).filter(Boolean),
-			buildDropdownMap: () => {
+			all: () => Array.from(defs.values()),
+			buildDropdownMap: (currentKey) => {
 				const map = {};
-				for (const key of order) {
-					const def = defs.get(key);
-					if (def) map[def.label] = def.key;
+				const current = currentKey ? defs.get(currentKey) : void 0;
+				for (const def of defs.values()) {
+					const label = fieldLabel(def);
+					if (!(label in map)) map[label] = def.key;
+					if (current === def) map[label] = def.key;
 				}
 				return map;
+			},
+			getToggleKey: (key) => {
+				const def = defs.get(key);
+				if (!def) return void 0;
+				const label = fieldLabel(def);
+				return Array.from(defs.values()).find((other) => other.key !== key && fieldLabel(other) === label)?.key;
 			},
 			isKnown: (key) => defs.has(key),
 			getFallbackKey: (key) => {
@@ -17133,14 +17140,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			}
 			return a.index - b.index;
 		});
+		const ids = rows.map((row) => row.record.id);
 		if (pageArrayCtor && pageArrayCtor !== Array) try {
-			const out = new pageArrayCtor(rows.length);
-			for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+			const out = new pageArrayCtor(ids.length);
+			for (let i = 0; i < ids.length; i++) out[i] = ids[i];
 			return out;
 		} catch {}
-		const out = new Array(rows.length);
-		for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
-		return out;
+		return ids;
 	}
 	var USER_LIST_RE = /^\/(?:user\/([^/]+)\/)?(animelist|mangalist)(?:\/(?!compare(?:\/|$)).*)?$/i;
 	var defaultRegistry = createSortRegistry(BUILT_IN_SORT_OPTIONS);
@@ -17155,51 +17161,26 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		} catch {}
 		return fn;
 	};
-	function findListFiltersVm(rootVm) {
+	function* walkVms(rootVm) {
 		const seen = new Set();
-		const stack = rootVm ? [rootVm] : [];
+		const stack = [rootVm];
 		while (stack.length > 0) {
 			const vm = stack.pop();
 			if (!vm || seen.has(vm)) continue;
 			seen.add(vm);
-			if (vm.$options?._componentTag === "list-filters") return vm;
+			yield vm;
 			const children = vm.$children;
-			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
+			if (children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
 		}
+	}
+	function findVm(rootVm, matches) {
+		for (const vm of walkVms(rootVm)) if (matches(vm)) return vm;
 		return null;
 	}
-	function findListSectionVms(rootVm) {
-		const found = [];
-		const seen = new Set();
-		const stack = rootVm ? [rootVm] : [];
-		while (stack.length > 0) {
-			const vm = stack.pop();
-			if (!vm || seen.has(vm)) continue;
-			seen.add(vm);
-			if (vm.$options?._componentTag === "list-section") found.push(vm);
-			const children = vm.$children;
-			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
-		}
-		return found;
-	}
+	var hasTag = (tag) => (vm) => vm.$options?._componentTag === tag;
+	var findSortSelectEl = (filtersVm) => filtersVm?.$el?.querySelector?.("input[placeholder=\"Sort\"]")?.closest?.(".el-select") ?? null;
 	function findSortSelectVm(filtersVm) {
-		const el = filtersVm?.$el;
-		if (el && typeof el.querySelector === "function") {
-			const selectEl = el.querySelector("input[placeholder=\"Sort\"]")?.closest?.(".el-select");
-			const vm = getVueInstance(selectEl);
-			if (vm) return vm;
-		}
-		const seen = new Set();
-		const stack = filtersVm ? [filtersVm] : [];
-		while (stack.length > 0) {
-			const vm = stack.pop();
-			if (!vm || seen.has(vm)) continue;
-			seen.add(vm);
-			if (vm.$attrs?.placeholder === "Sort" || vm.$props?.placeholder === "Sort") return vm;
-			const children = vm.$children;
-			if (Array.isArray(children) || children && typeof children.length === "number") for (let i = 0; i < children.length; i++) stack.push(children[i]);
-		}
-		return null;
+		return getVueInstance(findSortSelectEl(filtersVm)) ?? findVm(filtersVm, (vm) => vm.$attrs?.placeholder === "Sort" || vm.$props?.placeholder === "Sort");
 	}
 	function sortMapsEqual(a, b) {
 		const aKeys = Object.keys(a);
@@ -17228,6 +17209,73 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			return;
 		} catch {}
 		sync();
+	}
+	var DIRECTION_BUTTON_CLASS = "list-sort-direction";
+	function readCurrentSort(filtersVm, rootVm) {
+		const selected = findSortSelectVm(filtersVm)?.value;
+		if (typeof selected === "string" && selected) return selected;
+		return typeof rootVm?.sort === "string" ? rootVm.sort : "";
+	}
+	function createBarsIcon(descending) {
+		const ns = "http://www.w3.org/2000/svg";
+		const svg = document.createElementNS(ns, "svg");
+		svg.setAttribute("viewBox", "0 0 16 16");
+		svg.setAttribute("width", "16");
+		svg.setAttribute("height", "16");
+		svg.setAttribute("fill", "currentColor");
+		svg.setAttribute("aria-hidden", "true");
+		(descending ? [
+			14,
+			10,
+			6
+		] : [
+			6,
+			10,
+			14
+		]).forEach((width, i) => {
+			const bar = document.createElementNS(ns, "rect");
+			bar.setAttribute("x", "1");
+			bar.setAttribute("y", String(2 + i * 5));
+			bar.setAttribute("width", String(width));
+			bar.setAttribute("height", "2");
+			bar.setAttribute("rx", "1");
+			svg.appendChild(bar);
+		});
+		return svg;
+	}
+	function syncDirectionButton(filtersVm, registry, currentKey, onToggle) {
+		const selectEl = findSortSelectEl(filtersVm);
+		if (!selectEl) return null;
+		let button = selectEl.parentElement?.querySelector(`.${DIRECTION_BUTTON_CLASS}`);
+		if (!button) {
+			button = document.createElement("button");
+			button.type = "button";
+			button.className = DIRECTION_BUTTON_CLASS;
+			button.style.cssText = "width:20%;height:32px;margin-left:6px;padding:0;border:0;border-radius:4px;cursor:pointer;vertical-align:top;background:rgb(var(--color-foreground));color:rgb(var(--color-text));";
+			button.addEventListener("click", onToggle);
+			selectEl.style.width = "calc(80% - 6px)";
+			selectEl.insertAdjacentElement("afterend", button);
+		}
+		const descending = registry.get(currentKey)?.direction === "desc";
+		const direction = descending ? "desc" : "asc";
+		const title = descending ? "Descending. Click to sort ascending." : "Ascending. Click to sort descending.";
+		if (button.dataset.direction !== direction) {
+			button.dataset.direction = direction;
+			button.textContent = "";
+			button.appendChild(createBarsIcon(descending));
+		}
+		if (button.title !== title) {
+			button.title = title;
+			button.setAttribute("aria-label", title);
+		}
+		const disabled = !registry.getToggleKey(currentKey);
+		if (button.disabled !== disabled) button.disabled = disabled;
+		return button;
+	}
+	function removeDirectionButton(button) {
+		const selectEl = button.previousElementSibling;
+		if (selectEl) selectEl.style.width = "";
+		button.remove();
 	}
 	function patchListSectionCtor(sectionVm, hook, pageWin) {
 		const ctor = sectionVm?.constructor;
@@ -17279,6 +17327,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			const patchedEntries = new Set();
 			let patchedFiltersVm = null;
 			let activeRootVm = null;
+			let directionButton = null;
 			let cleanedUp = false;
 			const sortHook = (sectionVm, origFn) => {
 				const sortKey = typeof sectionVm?.sort === "string" ? sectionVm.sort : "";
@@ -17288,27 +17337,42 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				const filtered = sectionVm?.filteredEntries;
 				return sortEntryIds(Array.isArray(filtered) || filtered && typeof filtered.length === "number" ? filtered : [], def, sectionVm?.$store ?? activeRootVm?.$store, pageArrayCtor);
 			};
+			const toggleDirection = () => {
+				const filtersVm = patchedFiltersVm;
+				const next = registry.getToggleKey(readCurrentSort(filtersVm, activeRootVm));
+				if (!next) return;
+				syncVueBindings();
+				const selectVm = findSortSelectVm(filtersVm);
+				if (selectVm && typeof selectVm.$emit === "function") {
+					selectVm.$emit("input", next);
+					selectVm.$emit("change", next);
+				} else activeRootVm.sort = next;
+				if (typeof filtersVm?.$nextTick === "function") filtersVm.$nextTick(wrapForPage(syncVueBindings, getPageWin()));
+			};
 			const syncVueBindings = () => {
 				if (cleanedUp || rc.signal.aborted || !isEnabled()) return;
 				const rootVm = getVueInstance(document.querySelector(".medialist"));
 				if (!rootVm) return;
 				activeRootVm = rootVm;
-				const filtersVm = findListFiltersVm(rootVm);
+				const filtersVm = findVm(rootVm, hasTag("list-filters"));
 				if (filtersVm && filtersVm.sortOptions && typeof filtersVm.sortOptions === "object") {
 					if (!originalSortOptionsByFilters.has(filtersVm)) {
 						originalSortOptionsByFilters.set(filtersVm, filtersVm.sortOptions);
 						debugLog("Captured native sortOptions on list-filters");
 					}
-					const desired = registry.buildDropdownMap();
+					const currentSort = readCurrentSort(filtersVm, rootVm);
+					const desired = registry.buildDropdownMap(currentSort);
 					if (patchedFiltersVm !== filtersVm || !sortMapsEqual(filtersVm.sortOptions, desired)) {
 						filtersVm.sortOptions = buildPageObject(desired, pageWin);
 						patchedFiltersVm = filtersVm;
 						refreshSortSelectLabel(filtersVm);
 						debugLog("Applied extended sort options:", Object.keys(desired).length);
 					}
+					directionButton = syncDirectionButton(filtersVm, registry, currentSort, toggleDirection);
 				}
-				const sections = findListSectionVms(rootVm);
-				for (const sec of sections) {
+				const isSection = hasTag("list-section");
+				for (const sec of walkVms(rootVm)) {
+					if (!isSection(sec)) continue;
 					const entry = patchListSectionCtor(sec, sortHook, pageWin);
 					if (entry) patchedEntries.add(entry);
 				}
@@ -17330,6 +17394,10 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 				if (cleanedUp) return;
 				cleanedUp = true;
 				if (ctx.signal.aborted) resetSortIfCustom(activeRootVm);
+				if (directionButton) {
+					removeDirectionButton(directionButton);
+					directionButton = null;
+				}
 				if (patchedFiltersVm) {
 					const orig = originalSortOptionsByFilters.get(patchedFiltersVm);
 					if (orig) try {
@@ -17353,7 +17421,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		layer: "feature",
 		requiresReload: false,
 		title: "Extended List Sort Options",
-		help: "Show sort direction indicators in the list sort dropdown and add reverse sorting for every built-in AniList sort option.",
+		help: "Add an ascending/descending button beside the list sort dropdown for every built-in AniList sort option.",
 		debug: {
 			label: "List Sort",
 			title: "List Sort Debug",
@@ -19740,7 +19808,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 					anchor: H1_SEL,
 					position: "beforeend",
 					ownUi: true,
-					style: (sel) => `${sel},#${EDIT_ID}{display:inline-flex;align-items:center;vertical-align:middle;color:rgb(var(--color-text-lighter));opacity:.75;transition:opacity .15s,transform .15s,color .15s}${sel}{margin-left:10px}#${EDIT_ID}{margin-left:6px;cursor:pointer}${sel}:hover,#${EDIT_ID}:hover{opacity:1;color:rgb(var(--color-blue));transform:scale(1.1)}`,
+					style: (sel) => `${sel},#${EDIT_ID}{display:inline-flex;align-items:center;vertical-align:middle;position:relative;top:-2px;color:rgb(var(--color-text-lighter));opacity:.75;transition:opacity .15s,transform .15s,color .15s}${sel}{margin-left:10px}#${EDIT_ID}{margin-left:6px;cursor:pointer}${sel}:hover,#${EDIT_ID}:hover{opacity:1;color:rgb(var(--color-blue));transform:scale(1.1)}`,
 					create: () => {
 						clearTouchTimers();
 						const a = document.createElement("a");
@@ -24543,7 +24611,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		{
 			name: "MatiX221",
 			url: "https://github.com/MatiX221",
-			note: "Fuzzy Search, Missing Date Backfill, the API limit fix idea, modularising the script and microkernel architecture, general bug fixes, AniList Fast Load and Tier Labels integration and improvements, Compare View improvements, manual sync mappings, and the backup and restore feature.",
+			note: "Fuzzy Search, Extended List Sort Options, Missing Date Backfill, Developer Mode, the API limit fix idea, modularising the script and microkernel architecture, general bug fixes, AniList Fast Load and Tier Labels integration and improvements, Compare View improvements, manual sync mappings, and the backup and restore feature.",
 			works: [["MatiX221/AL-Additions", "https://github.com/MatiX221/AL-Additions"]]
 		},
 		{

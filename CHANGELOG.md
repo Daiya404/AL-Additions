@@ -6,11 +6,11 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
-## Unreleased
+## 0.11.0
 
 ### Added
 
-- **Extended List Sort Options:** adds a new toggle under **AniList Enhancements** that shows sort direction indicators (`▲` / `▼`) in the user anime/manga list Sort dropdown and pairs every built-in AniList sort option with its opposite direction, composing cleanly with **Fuzzy Search** and category subroutes (excluding `/compare`).
+- **Extended List Sort Options:** adds a new toggle under **AniList Enhancements** that puts an ascending/descending button (shown as sort bars) beside the user anime/manga list **Sort** dropdown, so every built-in AniList sort works in both directions without duplicate dropdown entries. Composes cleanly with **Fuzzy Search** and category subroutes (excluding `/compare`).
 - **AniList Fast Load:**
   - Split into 7 plain-English sub-switches (**Cache Site API Requests**, **Cache User List Loads**, **Preload Next Pages**, **Start Page Requests Earlier**, **Lazy Media Loading**, **Skip Off-Screen List & Feed Rows**, and **Batch Page-Change Watchers**). Dependent options lock live in Settings via reusable `dependsOn` / `dependsOnAny` sibling locking without clearing saved values.
   - Added transient-error stale fallback and `rpcRoutes:v1` route learning/hover prefetch (auth headers stripped, sharing the `12/min` prefetch budget) for background Worker RPC loads.
@@ -25,6 +25,10 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
   - Raised fresh cache TTL to **3 min** for slow-changing pages (`User`, favorites, stats, anime/manga/character/staff/studio, and pure `followers`/`following` lists), raised stale error fallback to **10 min**, and increased the Worker RPC cache cap from `32` to `64`.
   - Exempted hero cover posters (`.cover-wrap img.cover`, `fetchPriority="high"`), profile avatars, and the nav logo from lazy loading, and expanded off-screen row skipping to search results, favorites grids, relations, characters/staff, recommendations, and reviews.
 - **List Score & Progress Editor:** starts fetching media metadata and viewer score format in parallel immediately on route entry (instead of waiting for hydration timers or `.sidebar > .data`) and mounts the panel as soon as the sidebar appears without postponing on busy DOM updates.
+
+### Fixed
+
+- **MyAnimeList & Nyaa Links:** raised the title's MAL/Nyaa and edit-mapping icons so they line up better with the title text.
 
 ---
 
