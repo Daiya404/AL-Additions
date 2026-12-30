@@ -436,31 +436,22 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
 
     history.replaceState({}, '', '/anime/50');
     await bootModuleForTest('mediaInfo');
-    vi.advanceTimersByTime(600);
     await flushMicrotasks();
 
+    // Both reads start in parallel and abort together when leaving the route.
     expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(viewerSpy).toHaveBeenCalledTimes(1);
     expect(getSignal).toBeInstanceOf(AbortSignal);
     expect(getSignal?.aborted).toBe(false);
-
-    history.pushState({}, '', '/home');
-    expect(getSignal?.aborted).toBe(true);
-    await flushMicrotasks();
-
-    history.pushState({}, '', '/anime/51');
-    vi.advanceTimersByTime(600);
-    await flushMicrotasks();
-
-    expect(viewerSpy).toHaveBeenCalledTimes(1);
     expect(viewerSignal).toBeInstanceOf(AbortSignal);
     expect(viewerSignal?.aborted).toBe(false);
 
     history.pushState({}, '', '/home');
+    expect(getSignal?.aborted).toBe(true);
     expect(viewerSignal?.aborted).toBe(true);
     await flushMicrotasks();
 
     history.pushState({}, '', '/anime/52');
-    vi.advanceTimersByTime(600);
     await flushMicrotasks();
 
     const panel52 = document.getElementById('ala-mediaInfo-panel')!;
@@ -483,5 +474,49 @@ describe('mediaInfo module (BUG-73, BUG-74, BUG-75)', () => {
 
     disposeFeature('mediaInfo');
     expect(saveSignal?.aborted).toBe(true);
+  });
+
+  it('starts media.get and viewer in parallel before sidebar mounts and avoids duplicate fetches', async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    vi.spyOn(anilistApiClient, 'hasAuth').mockReturnValue(true);
+
+    let resolveMedia!: (v: any) => void;
+    let resolveViewer!: (v: any) => void;
+    const getSpy = vi.spyOn(anilistApiClient.media, 'get').mockImplementation(
+      () => new Promise((res) => { resolveMedia = res; }) as any
+    );
+    const viewerSpy = vi.spyOn(anilistApiClient, 'viewer').mockImplementation(
+      () => new Promise((res) => { resolveViewer = res; }) as any
+    );
+
+    history.replaceState({}, '', '/anime/77');
+    await bootModuleForTest('mediaInfo');
+
+    // Both requests fire immediately on route entry with zero timer advance and no `.sidebar > .data`.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(viewerSpy).toHaveBeenCalledTimes(1);
+
+    resolveMedia(makeMedia(77, { episodes: 12, mediaListEntry: { score: 8, progress: 4, status: 'CURRENT', completedAt: null } }));
+    resolveViewer({ id: 1, name: 'alice', scoreFormat: 'POINT_10' });
+    await flushMicrotasks();
+
+    // Still waiting for `.sidebar > .data`, panel not mounted yet.
+    expect(document.getElementById('ala-mediaInfo-panel')).toBeNull();
+
+    // Unrelated DOM churn must not re-fetch or stall mounting once sidebar appears.
+    const app = document.getElementById('app')!;
+    app.appendChild(document.createElement('span'));
+    await flushMicrotasks();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    mountSidebarAnchor();
+    vi.advanceTimersByTime(50);
+    await flushMicrotasks();
+    const panel = document.getElementById('ala-mediaInfo-panel');
+    expect(panel).not.toBeNull();
+    expect(panel?.querySelector<HTMLInputElement>('.ala-mi-score-input')?.value).toBe('8');
+    expect(panel?.querySelector<HTMLInputElement>('.ala-mi-progress-input')?.value).toBe('4');
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(viewerSpy).toHaveBeenCalledTimes(1);
   });
 });

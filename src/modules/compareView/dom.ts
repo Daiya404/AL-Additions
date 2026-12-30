@@ -1,10 +1,14 @@
 import type { RouteContext } from '../../types';
 import {
+  PRESENCE_ITEMS,
   STATUSES,
   compareEntries,
   cleanHeaderText,
   getEntryData,
+  normalizeSearchPlain,
   type CompareState,
+  type EntryData,
+  type PresenceKey,
   type SortCol,
   type SortDir
 } from './data';
@@ -143,16 +147,81 @@ export function updateSortArrows(
 }
 
 /**
- * Shows entries where both users' normalized statuses are enabled in `state.activeStatuses`.
- * @param state Compare view state holding `activeStatuses`.
+ * Evaluates the two-step compare filter: presence bucket first, then status of present side(s) only.
+ * @param d Parsed row model.
+ * @param state Compare view state holding `activePresence` and `activeStatuses`.
+ * @returns `true` when the row matches presence and status filters.
+ */
+export function rowMatchesFilter(d: EntryData, state: CompareState): boolean {
+  if (!state.activePresence.has(d.presence)) return false;
+  if (d.presence === 'onlyYours') return state.activeStatuses.has(d.yourStatus);
+  if (d.presence === 'onlyTheirs') return state.activeStatuses.has(d.otherStatus);
+  return state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+}
+
+/**
+ * Formats the compact mobile summary badge for the collapsed filter card.
+ * Shows `5/5` when only `Both lists` is active, `5/5 +N` when one-sided buckets are added,
+ * `5/5 · P/3` when `Both lists` is unchecked, and appends ` · Search` when a query is active.
+ * @param state Compare view state holding `activeStatuses`, `activePresence`, and `activeQuery`.
+ * @returns Compact summary badge string.
+ */
+export function formatMobileBadge(state: CompareState): string {
+  const statusPart = `${state.activeStatuses.size}/${STATUSES.length}`;
+  const hasBoth = state.activePresence.has('both');
+  const extraCount =
+    (state.activePresence.has('onlyYours') ? 1 : 0) +
+    (state.activePresence.has('onlyTheirs') ? 1 : 0);
+  let badge: string;
+  if (hasBoth && extraCount === 0) badge = statusPart;
+  else if (hasBoth) badge = `${statusPart} +${extraCount}`;
+  else badge = `${statusPart} · ${state.activePresence.size}/${PRESENCE_ITEMS.length}`;
+  return state.activeQuery.trim() ? `${badge} · Search` : badge;
+}
+
+/**
+ * Re-evaluates active presence, status, and title filters against the currently mounted compare table.
+ * @param state Compare view state holding active filters and optional fuzzy service.
+ */
+export function refreshActiveCompareFilter(state: CompareState): void {
+  const sidebar = document.getElementById('ala-compare-sidebar');
+  if (sidebar) {
+    const badge = sidebar.querySelector<HTMLElement>('.ala-compare-active-badge');
+    if (badge) badge.textContent = formatMobileBadge(state);
+  }
+  const target = getActiveCompareContainer();
+  if (!target) return;
+  const entries = Array.from(target.querySelectorAll<HTMLElement>('.entry:not(.header)'));
+  applyFilter(state, target, entries);
+}
+
+/**
+ * Shows entries matching active list-presence, status, and optional title search filters.
+ * Delegates fuzzy expansion to `state.fuzzyMatcher` when provided (preserving `/animelist` parity).
+ * @param state Compare view state holding `activePresence`, `activeStatuses`, `activeQuery`, and optional fuzzy matcher.
  * @param listContainer Container holding the rows and empty-state placeholder.
  * @param entries Row elements to show or hide.
  */
 export function applyFilter(state: CompareState, listContainer: HTMLElement, entries: HTMLElement[]): void {
+  const queryNorm = normalizeSearchPlain(state.activeQuery);
+  let fuzzyIds: Set<number> | null = null;
+  if (queryNorm && state.fuzzyMatcher && state.fuzzyItems.length > 0) {
+    if (!state.fuzzySession) {
+      state.fuzzySession = state.fuzzyMatcher.prepare(state.fuzzyItems, state.mediaType);
+    }
+    fuzzyIds = state.fuzzySession.match(state.activeQuery);
+  }
+
   let visibleCount = 0;
   for (const el of entries) {
     const d = getEntryData(el);
-    const show = state.activeStatuses.has(d.yourStatus) && state.activeStatuses.has(d.otherStatus);
+    let show = rowMatchesFilter(d, state);
+    if (show && queryNorm) {
+      const titles = d.searchTitles ?? [normalizeSearchPlain(d.title)];
+      const substringHit = titles.some((t) => t.includes(queryNorm));
+      const fuzzyHit = fuzzyIds !== null && d.mediaId != null && fuzzyIds.has(d.mediaId);
+      show = substringHit || fuzzyHit;
+    }
 
     // Toggle class instead of inline display so responsive CSS rules remain intact.
     el.classList.toggle('ala-hidden', !show);
@@ -166,9 +235,14 @@ export function applyFilter(state: CompareState, listContainer: HTMLElement, ent
     if (!emptyEl) {
       emptyEl = document.createElement('div');
       emptyEl.className = 'ala-compare-empty';
-      emptyEl.textContent = 'No entries match the selected status filters.';
       listContainer.appendChild(emptyEl);
     }
+    emptyEl.textContent =
+      state.activePresence.size === 0
+        ? 'Select at least one list option to show entries.'
+        : queryNorm
+          ? 'No entries match the current search and status filters.'
+          : 'No entries match the selected status filters.';
     emptyEl.style.display = '';
   } else if (emptyEl) {
     emptyEl.style.display = 'none';
@@ -213,12 +287,18 @@ export function applySort(
 }
 
 /**
- * Updates per-status entry counts (counting each row once per unique status) and the mobile active badge.
- * @param state Compare view state holding `activeStatuses`.
+ * Updates list-presence counts, dynamic per-status counts (scoped to checked `Lists` buckets,
+ * counting each row once per unique present status), and the mobile active badge.
+ * @param state Compare view state holding `activePresence` and `activeStatuses`.
  * @param sidebar Sidebar element containing count spans and active badge.
  * @param entries Row elements to aggregate.
  */
 export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, entries: HTMLElement[]): void {
+  const presenceCounts: Record<PresenceKey, number> = {
+    both: 0,
+    onlyYours: 0,
+    onlyTheirs: 0
+  };
   const counts: Record<string, number> = {
     Completed: 0,
     Planning: 0,
@@ -228,11 +308,23 @@ export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, en
   };
   for (const el of entries) {
     const d = getEntryData(el);
-    const counted = new Set([d.yourStatus, d.otherStatus]);
+    presenceCounts[d.presence]++;
+    if (!state.activePresence.has(d.presence)) continue;
+
+    const counted = new Set<string>();
+    if (!d.yourMissing) counted.add(d.yourStatus);
+    if (!d.otherMissing) counted.add(d.otherStatus);
     for (const s of counted) {
       if (s in counts) counts[s]++;
     }
   }
+
+  sidebar.querySelectorAll<HTMLElement>('.ala-compare-presence-count').forEach((span) => {
+    const key = span.dataset.presence as PresenceKey | undefined;
+    if (key && key in presenceCounts) {
+      span.textContent = String(presenceCounts[key]);
+    }
+  });
 
   sidebar.querySelectorAll<HTMLElement>('.ala-compare-count').forEach((span) => {
     const status = span.dataset.status;
@@ -243,8 +335,29 @@ export function updateStatusCounts(state: CompareState, sidebar: HTMLElement, en
 
   const badge = sidebar.querySelector<HTMLElement>('.ala-compare-active-badge');
   if (badge) {
-    badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
+    badge.textContent = formatMobileBadge(state);
   }
+}
+
+/**
+ * Enables or disables one-sided `Lists` checkboxes depending on whether full-list loading succeeded.
+ * Native AniList compare fallback only returns entries shared by both users.
+ * @param sidebar Sidebar element containing the presence checkboxes.
+ * @param fallbackOnly When `true`, disables `onlyYours` and `onlyTheirs`.
+ */
+export function setPresenceFallbackMode(sidebar: HTMLElement, fallbackOnly: boolean): void {
+  sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-presence-cb').forEach((cb) => {
+    const key = cb.dataset.presence as PresenceKey | undefined;
+    if (!key || key === 'both') return;
+    cb.disabled = fallbackOnly;
+    const label = cb.closest<HTMLElement>('.ala-compare-status-item');
+    label?.classList.toggle('ala-disabled', fallbackOnly);
+    if (fallbackOnly) {
+      label?.setAttribute('title', 'Requires full list load');
+    } else {
+      label?.removeAttribute('title');
+    }
+  });
 }
 
 /**
@@ -325,11 +438,14 @@ function getActiveCompareContainer(fallback?: HTMLElement): HTMLElement | null {
 }
 
 function triggerFilterUpdate(state: CompareState, sidebar: HTMLElement, fallback?: HTMLElement): void {
-  const badge = sidebar.querySelector<HTMLElement>('.ala-compare-active-badge');
-  if (badge) badge.textContent = `${state.activeStatuses.size}/${STATUSES.length}`;
   const target = getActiveCompareContainer(fallback);
-  if (!target) return;
+  if (!target) {
+    const badge = sidebar.querySelector<HTMLElement>('.ala-compare-active-badge');
+    if (badge) badge.textContent = formatMobileBadge(state);
+    return;
+  }
   const currentEntries = Array.from(target.querySelectorAll<HTMLElement>('.entry:not(.header)'));
+  updateStatusCounts(state, sidebar, currentEntries);
   applyFilter(state, target, currentEntries);
 }
 
@@ -434,6 +550,9 @@ export function cleanupCompareView(state: CompareState): void {
   }
 
   state.lastProcessedCount = -1;
+  state.activeQuery = '';
+  state.fuzzySession = null;
+  state.fuzzyItems = [];
 }
 
 /**
@@ -455,16 +574,43 @@ function renderSidebarCard(
   sidebar.innerHTML = `
     <details class="ala-compare-card" ${isMobileScreen ? '' : 'open'}>
       <summary class="ala-compare-card-title">
-        <span>Status Filter</span>
-        <span class="ala-compare-active-badge">${state.activeStatuses.size}/${STATUSES.length}</span>
+        <span>Filter</span>
+        <span class="ala-compare-active-badge">${formatMobileBadge(state)}</span>
         <span class="ala-compare-arrow-icon">▼</span>
       </summary>
       <div class="ala-compare-content">
+        <div class="ala-compare-search-wrap">
+          <input
+            type="search"
+            class="ala-compare-search-input"
+            placeholder="Search title..."
+            aria-label="Search compare list by title"
+            autocomplete="off"
+          >
+          <button
+            type="button"
+            class="ala-compare-search-clear"
+            aria-label="Clear search"
+            hidden
+          >×</button>
+        </div>
+        <div class="ala-compare-section-label">Lists</div>
+        <div class="ala-compare-status-list ala-compare-presence-list">
+          ${PRESENCE_ITEMS.map(
+            ({ key, label }) => `
+            <label class="ala-compare-status-item">
+              <input type="checkbox" class="ala-compare-cb ala-compare-presence-cb" data-presence="${key}" ${state.activePresence.has(key) ? 'checked' : ''}>
+              <span class="ala-compare-cb-label">${label}</span>
+              <span class="ala-compare-count ala-compare-presence-count" data-presence="${key}">0</span>
+            </label>`
+          ).join('')}
+        </div>
+        <div class="ala-compare-section-label">Status</div>
         <div class="ala-compare-status-list">
           ${STATUSES.map(
             (s) => `
             <label class="ala-compare-status-item">
-              <input type="checkbox" class="ala-compare-cb" data-status="${s}" ${state.activeStatuses.has(s) ? 'checked' : ''}>
+              <input type="checkbox" class="ala-compare-cb ala-compare-status-cb" data-status="${s}" ${state.activeStatuses.has(s) ? 'checked' : ''}>
               <span class="ala-compare-cb-label">${s}</span>
               <span class="ala-compare-count" data-status="${s}">0</span>
             </label>`
@@ -500,7 +646,16 @@ function renderSidebarCard(
   };
   rc.listen(window, 'resize', syncDetailsOpen);
 
-  sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-cb').forEach((cb) => {
+  sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-presence-cb').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const key = cb.dataset.presence as PresenceKey;
+      if (cb.checked) state.activePresence.add(key);
+      else state.activePresence.delete(key);
+      triggerFilterUpdate(state, sidebar, compareRoot);
+    });
+  });
+
+  sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-status-cb').forEach((cb) => {
     cb.addEventListener('change', () => {
       const st = cb.dataset.status!;
       if (cb.checked) state.activeStatuses.add(st);
@@ -511,15 +666,59 @@ function renderSidebarCard(
 
   sidebar.querySelector('#ala-compare-all')?.addEventListener('click', () => {
     for (const s of STATUSES) state.activeStatuses.add(s);
-    sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-cb').forEach((cb) => (cb.checked = true));
+    sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-status-cb').forEach((cb) => (cb.checked = true));
     triggerFilterUpdate(state, sidebar, compareRoot);
   });
 
   sidebar.querySelector('#ala-compare-none')?.addEventListener('click', () => {
     state.activeStatuses.clear();
-    sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-cb').forEach((cb) => (cb.checked = false));
+    sidebar.querySelectorAll<HTMLInputElement>('.ala-compare-status-cb').forEach((cb) => (cb.checked = false));
     triggerFilterUpdate(state, sidebar, compareRoot);
   });
+
+  const searchInput = sidebar.querySelector<HTMLInputElement>('.ala-compare-search-input');
+  const searchClear = sidebar.querySelector<HTMLButtonElement>('.ala-compare-search-clear');
+  if (searchInput) {
+    searchInput.value = state.activeQuery;
+    if (searchClear) searchClear.hidden = !searchInput.value;
+
+    let cancelSearchTimer: (() => void) | null = null;
+    const cancelPendingSearch = () => {
+      cancelSearchTimer?.();
+      cancelSearchTimer = null;
+    };
+    const scheduleSearch = (val: string) => {
+      cancelPendingSearch();
+      cancelSearchTimer = rc.timeout(() => {
+        cancelSearchTimer = null;
+        state.activeQuery = val;
+        triggerFilterUpdate(state, sidebar, compareRoot);
+      }, 80);
+    };
+
+    rc.listen(searchInput, 'input', () => {
+      const val = searchInput.value;
+      if (searchClear) searchClear.hidden = !val;
+      if (!val.trim()) {
+        cancelPendingSearch();
+        state.activeQuery = '';
+        triggerFilterUpdate(state, sidebar, compareRoot);
+      } else {
+        scheduleSearch(val);
+      }
+    });
+
+    if (searchClear) {
+      rc.listen(searchClear, 'click', () => {
+        cancelPendingSearch();
+        searchInput.value = '';
+        searchClear.hidden = true;
+        state.activeQuery = '';
+        triggerFilterUpdate(state, sidebar, compareRoot);
+        searchInput.focus();
+      });
+    }
+  }
 }
 
 /**

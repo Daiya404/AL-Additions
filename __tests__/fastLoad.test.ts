@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
 import { bootModuleForTest, runMigrations } from '../src/core/registry';
 import { CoreHooks } from '../src/core/bus';
-import { Settings } from '../src/settings/settings';
+import { Settings, ROWS } from '../src/settings/settings';
 import { store as gmStore } from '../src/utils/helpers';
 import { AniList } from '../src/api/anilist';
 import { bootModuleForTest as _boot, disposeFeature, runMigrations as _runMig } from '../src/core/registry';
@@ -21,14 +21,19 @@ import {
   isUnfilteredMediaListQuery,
   hashMediaListSelection,
   buildQueryCacheKey,
-  isRpcBlocked
+  isRpcBlocked,
+  getQueryTtl,
+  MEDIA_LIST_TTL_MS,
+  SLOW_ENTITY_TTL_MS
 } from '../src/modules/fastLoad/helpers';
 import { makeKey } from '../src/modules/fastLoad/graphql';
 import {
   learned,
+  learnedRpc,
   loadRoutes,
   initRoutes,
   cleanupRoutes,
+  rememberRpcQuery,
   scheduleAutoPrefetch,
   autoPrefetchListsForCurrentRoute,
   prefetchFor
@@ -373,33 +378,35 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
 
     it('serves stale cached snapshot when network fetch encounters an HTTP 500 error', async () => {
       vi.useFakeTimers();
-      const initialData = { data: { Media: { id: 99, title: { romaji: 'Steins;Gate' } } } };
+      try {
+        const initialData = { data: { Media: { id: 99, title: { romaji: 'Steins;Gate' } } } };
 
-      mockNativeFetch.mockResolvedValueOnce(createJsonResponse(initialData));
+        mockNativeFetch.mockResolvedValueOnce(createJsonResponse(initialData));
 
-      const queryBody = JSON.stringify({ query: 'query StaleTest { Media(id: 99) { id title { romaji } } }' });
-      const res1 = await window.fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: queryBody
-      });
-      expect(await res1.json()).toEqual(initialData);
+        const queryBody = JSON.stringify({ query: 'query StaleTest { Media(id: 99) { id title { romaji } } }' });
+        const res1 = await window.fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: queryBody
+        });
+        expect(await res1.json()).toEqual(initialData);
 
-      await vi.advanceTimersByTimeAsync(20_000);
+        await vi.advanceTimersByTimeAsync(SLOW_ENTITY_TTL_MS + 1000);
 
-      mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ error: 'Server down' }, 500, 'Internal Server Error'));
+        mockNativeFetch.mockResolvedValueOnce(createJsonResponse({ error: 'Server down' }, 500, 'Internal Server Error'));
 
-      const res2 = await window.fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: queryBody
-      });
+        const res2 = await window.fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: queryBody
+        });
 
-      const data2 = await res2.json();
-      expect(data2).toEqual(initialData);
-      expect((window as any).__ALFL_STATS__.staleServed).toBe(1);
-
-      vi.useRealTimers();
+        const data2 = await res2.json();
+        expect(data2).toEqual(initialData);
+        expect((window as any).__ALFL_STATS__.staleServed).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('serves MediaListCollection from RPC cache when queried via window.fetch without network request', async () => {
@@ -1245,6 +1252,7 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
     });
 
     it('restores DOM prototypes, styles, globals, fetch, and Worker on cleanup and re-boots cleanly', async () => {
+      disposeFeature('fastLoad');
       const origCreate = Document.prototype.createElement;
       const origInsert = Element.prototype.insertAdjacentHTML;
       const origInnerDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
@@ -1643,7 +1651,8 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       }
     });
 
-    it('BUG-24: installLazyMedia avoids double-wrapping doc.createElement and restores prototype inheritance cleanly', () => {
+    it('BUG-24: installLazyMedia avoids double-wrapping doc.createElement and restores prototype inheritance cleanly', async () => {
+      disposeFeature('fastLoad');
       const origProtoCreate = Document.prototype.createElement;
       expect(Object.prototype.hasOwnProperty.call(document, 'createElement')).toBe(false);
 
@@ -1669,6 +1678,8 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         expect(postImg.decoding).not.toBe('async');
       } finally {
         Document.prototype.createElement = origProtoCreate;
+        window.fetch = ((...args: any[]) => mockNativeFetch(...args)) as any;
+        await _boot('fastLoad');
       }
     });
 
@@ -2173,6 +2184,517 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
         unsubGql();
         (window as any).Worker = origWorker;
         vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('Sub-Switch Toggles & Gating', () => {
+    const ALL_SUB_KEYS = [
+      'fastLoadGqlCache',
+      'fastLoadWorkerCache',
+      'fastLoadPrefetch',
+      'fastLoadEarlyStart',
+      'fastLoadLazyMedia',
+      'fastLoadRowSkipping',
+      'fastLoadCoalesceObservers'
+    ] as const;
+
+    const setFlags = (overrides: Partial<Record<(typeof ALL_SUB_KEYS)[number], boolean>>) => {
+      for (const k of ALL_SUB_KEYS) {
+        Settings.set(k, overrides[k] ?? true);
+      }
+    };
+
+    const rebootWith = async (overrides: Partial<Record<(typeof ALL_SUB_KEYS)[number], boolean>>) => {
+      disposeFeature('fastLoad');
+      setFlags(overrides);
+      await _boot('fastLoad');
+    };
+
+    it('registers all 7 sub-switches defaulting to true with expected sibling dependencies', () => {
+      for (const k of ALL_SUB_KEYS) {
+        expect(ROWS[k], `missing ROWS[${k}]`).toBeDefined();
+        expect(ROWS[k].type).toBe('toggle');
+        expect(ROWS[k].def).toBe(true);
+      }
+      expect(ROWS.fastLoadPrefetch.dependsOnAny).toEqual(['fastLoadGqlCache', 'fastLoadWorkerCache']);
+      expect(ROWS.fastLoadEarlyStart.dependsOnAny).toEqual(['fastLoadGqlCache', 'fastLoadWorkerCache']);
+    });
+
+    it('decouples Worker RPC caching from GraphQL fetch caching', async () => {
+      const origWorker = (window as any).Worker;
+      const origFetch = window.fetch;
+      const markSpy = vi.spyOn(CoreHooks, 'markFetchOwner');
+      const createdWorkers: any[] = [];
+      class FakeWorker extends EventTarget {
+        postMessage = vi.fn();
+        terminate = vi.fn();
+        constructor(_url: string) {
+          super();
+          createdWorkers.push(this);
+        }
+      }
+
+      try {
+        // gqlCache off + workerCache on: fetch stays unwrapped, Worker hooks, bridge registers.
+        (window as any).Worker = FakeWorker;
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+        markSpy.mockClear();
+
+        await rebootWith({ fastLoadGqlCache: false, fastLoadWorkerCache: true });
+
+        expect(window.fetch).toBe(baseFetch);
+        expect(markSpy).not.toHaveBeenCalledWith(true);
+        expect(CoreHooks.getCacheBridge()).not.toBeNull();
+        expect((window as any).Worker).not.toBe(FakeWorker);
+
+        // gqlCache on + workerCache off: fetch wraps, markFetchOwner(true) called, Worker stays unhooked.
+        (window as any).Worker = FakeWorker;
+        window.fetch = baseFetch as any;
+        markSpy.mockClear();
+
+        await rebootWith({ fastLoadGqlCache: true, fastLoadWorkerCache: false });
+
+        expect(window.fetch).not.toBe(baseFetch);
+        expect(markSpy).toHaveBeenCalledWith(true);
+        expect(CoreHooks.getCacheBridge()).not.toBeNull();
+        expect((window as any).Worker).toBe(FakeWorker);
+
+        // Worker list prefetch is skipped when workerCache is off.
+        const anchor = document.createElement('a');
+        anchor.href = 'https://anilist.co/user/Alice/animelist';
+        prefetchFor(anchor, () => false);
+        expect(createdWorkers).toHaveLength(0);
+      } finally {
+        markSpy.mockRestore();
+        (window as any).Worker = origWorker;
+        window.fetch = origFetch;
+        await rebootWith({});
+      }
+    });
+
+    it('skips cache bridge and prefetch listeners when disabled or when both caches are off', async () => {
+      const origWorker = (window as any).Worker;
+      const origFetch = window.fetch;
+      const addSpy = vi.spyOn(document, 'addEventListener');
+      class FakeWorker extends EventTarget {
+        postMessage = vi.fn();
+        terminate = vi.fn();
+      }
+
+      try {
+        (window as any).Worker = FakeWorker;
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+
+        addSpy.mockClear();
+        await rebootWith({ fastLoadGqlCache: false, fastLoadWorkerCache: false });
+
+        expect(CoreHooks.getCacheBridge()).toBeNull();
+        expect(window.fetch).toBe(baseFetch);
+        expect((window as any).Worker).toBe(FakeWorker);
+        expect(addSpy.mock.calls.some(([type]) => type === 'pointerover' || type === 'pointerdown')).toBe(false);
+
+        addSpy.mockClear();
+        await rebootWith({ fastLoadPrefetch: false });
+
+        expect(addSpy.mock.calls.some(([type]) => type === 'pointerover' || type === 'pointerdown')).toBe(false);
+      } finally {
+        addSpy.mockRestore();
+        (window as any).Worker = origWorker;
+        window.fetch = origFetch;
+        await rebootWith({});
+      }
+    });
+
+    it('gates lazyMedia, rowSkipping, coalesceObservers, and earlyStart individually', async () => {
+      disposeFeature('fastLoad');
+      const origMO = window.MutationObserver;
+      const origCreate = Document.prototype.createElement;
+      const origFetch = window.fetch;
+      const routesKey = 'ala_mod_fastLoad_routes:v4';
+      const seededRoute = {
+        'anime/': {
+          t: Date.now(),
+          id: 1,
+          static: false,
+          reqs: [
+            {
+              url: 'https://graphql.anilist.co',
+              body: JSON.stringify({ query: 'query ($id: Int) { Media(id: $id) { id } }', variables: { id: 1 } }),
+              headers: { 'content-type': 'application/json' },
+              auth: false
+            }
+          ]
+        }
+      };
+
+      try {
+        const baseFetch = vi.fn(async () => createJsonResponse({ data: {} }));
+        window.fetch = baseFetch as any;
+        history.replaceState({}, '', '/anime/1/Test');
+        gmStore.set(routesKey, seededRoute);
+
+        await rebootWith({
+          fastLoadLazyMedia: false,
+          fastLoadRowSkipping: false,
+          fastLoadCoalesceObservers: false,
+          fastLoadEarlyStart: false
+        });
+
+        expect(Document.prototype.createElement).toBe(origCreate);
+        expect(window.MutationObserver).toBe(origMO);
+        const offStyles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
+        expect(offStyles.some((txt) => txt.includes('content-visibility: auto'))).toBe(false);
+        expect(baseFetch).not.toHaveBeenCalled();
+
+        await rebootWith({
+          fastLoadLazyMedia: true,
+          fastLoadRowSkipping: true,
+          fastLoadCoalesceObservers: true,
+          fastLoadEarlyStart: true
+        });
+        await flushAsync();
+
+        expect(Document.prototype.createElement).not.toBe(origCreate);
+        expect(window.MutationObserver).not.toBe(origMO);
+        const onStyles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
+        expect(onStyles.some((txt) => txt.includes('content-visibility: auto'))).toBe(true);
+        expect(baseFetch).toHaveBeenCalled();
+      } finally {
+        gmStore.del(routesKey);
+        learned.clear();
+        history.replaceState({}, '', '/');
+        window.fetch = origFetch;
+        await rebootWith({});
+      }
+    });
+  });
+
+  describe('Tiered TTLs, RPC Stale Fallback, RPC Prefetch, Hero Images & Row Skipping', () => {
+    it('computes tiered fresh cache TTLs across query families', () => {
+      const def = 15_000;
+      const tax = 24 * 3600_000;
+      expect(getQueryTtl({ query: 'query { GenreCollection }' }, def, tax)).toBe(tax);
+      expect(getQueryTtl({ query: 'query { MediaListCollection(type: ANIME) { lists { name } } }' }, def, tax)).toBe(
+        MEDIA_LIST_TTL_MS
+      );
+      expect(getQueryTtl({ query: 'query { Viewer { id } }' }, def, tax)).toBe(MEDIA_LIST_TTL_MS);
+      for (const q of [
+        'query ($name: String) { User(name: $name) { id favourites { anime { nodes { id } } } } }',
+        'query ($name: String) { User(name: $name) { statistics { anime { count } } } }',
+        'query ($id: Int) { Media(id: $id) { id } }',
+        'query ($id: Int) { Character(id: $id) { id } }',
+        'query ($id: Int) { Staff(id: $id) { id } }',
+        'query ($id: Int) { Studio(id: $id) { id } }',
+        'query ($id: Int!) { Page(page: 1) { following(userId: $id) { id name } } }',
+        'query ($id: Int!) { Page(page: 1) { followers(userId: $id) { id name } } }'
+      ]) {
+        expect(getQueryTtl({ query: q }, def, tax), q).toBe(SLOW_ENTITY_TTL_MS);
+      }
+      // Volatile social queries stay on default TTL (and are bypassed by cache guards).
+      expect(getQueryTtl({ query: 'query ($id: Int) { User(id: $id) { id } Page { activities(userId: $id) { id } } }' }, def, tax)).toBe(
+        def
+      );
+      expect(getQueryTtl({ query: 'query { Page { media(search: "foo") { id } } }' }, def, tax)).toBe(def);
+    });
+
+    it('serves stale Worker RPC snapshots only on transient errors without refreshing timestamp', async () => {
+      vi.useFakeTimers();
+      const origWorker = (window as any).Worker;
+      const statsObj = (window as any).__ALFL_STATS__;
+      const startStale = statsObj.staleServed;
+      let nextError: any = null;
+
+      class MockWorker extends EventTarget {
+        constructor(_url: string) {
+          super();
+        }
+        postMessage(msg: any) {
+          setTimeout(() => {
+            this.dispatchEvent(
+              new MessageEvent('message', {
+                data: nextError != null ? { type: 'RPC', id: msg.id, error: nextError } : { type: 'RPC', id: msg.id, result: { Media: { id: 42 } } }
+              })
+            );
+          }, 0);
+        }
+        terminate() {}
+      }
+
+      let stopHook: (() => void) | null = null;
+      try {
+        (window as any).Worker = MockWorker;
+        stopHook = hookWorker(() => false);
+        const w = new window.Worker('/app.worker.js');
+        const replies: any[] = [];
+        w.addEventListener('message', (ev: MessageEvent) => replies.push(ev.data));
+
+        const params = ['/graphql', 'query ($id: Int) { Media(id: $id) { id } }', { id: 42 }, {}];
+        w.postMessage({ type: 'RPC', id: 'r1', method: 'fetch', params });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(replies).toHaveLength(1);
+        expect(replies[0].result.Media.id).toBe(42);
+
+        const key = rpcKey(params);
+        const cachedTime = flRpcCache.get(key)!.time;
+
+        // Advance past fresh 3m TTL but within 10m stale window.
+        await vi.advanceTimersByTimeAsync(4 * 60_000);
+        nextError = { status: 429, message: 'Too Many Requests' };
+        w.postMessage({ type: 'RPC', id: 'r2', method: 'fetch', params });
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(replies).toHaveLength(2);
+        expect(replies[1].error).toBeUndefined();
+        expect(replies[1].result.Media.id).toBe(42);
+        expect(statsObj.staleServed).toBe(startStale + 1);
+        expect(flRpcCache.get(key)!.time).toBe(cachedTime);
+
+        // Definitive 404 must NOT be masked by stale cache.
+        nextError = { status: 404, message: 'Not Found' };
+        w.postMessage({ type: 'RPC', id: 'r3', method: 'fetch', params });
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(replies).toHaveLength(3);
+        expect(replies[2].error).toEqual({ status: 404, message: 'Not Found' });
+        expect(statsObj.staleServed).toBe(startStale + 1);
+      } finally {
+        stopHook?.();
+        (window as any).Worker = origWorker;
+        vi.useRealTimers();
+      }
+    });
+
+    it('learns non-list Worker RPC routes without auth tokens and replays on hover prefetch', async () => {
+      vi.useFakeTimers();
+      const origWorker = (window as any).Worker;
+      const dispatched: any[] = [];
+      const routesHttpKey = 'ala_mod_fastLoad_routes:v4';
+      const routesRpcKey = 'ala_mod_fastLoad_rpcRoutes:v1';
+
+      class MockWorker extends EventTarget {
+        constructor(_url: string) {
+          super();
+        }
+        postMessage(msg: any) {
+          dispatched.push(msg);
+        }
+        terminate() {}
+      }
+
+      let stopHook: (() => void) | null = null;
+      try {
+        gmStore.del(routesHttpKey);
+        gmStore.del(routesRpcKey);
+        learned.clear();
+        learnedRpc.clear();
+        (window as any).Worker = MockWorker;
+        stopHook = hookWorker(() => false, rememberRpcQuery);
+
+        history.replaceState({}, '', '/user/Alice/favorites');
+        initRoutes({ timeout: (fn, ms) => { const id = setTimeout(fn, ms); return () => clearTimeout(id); }, debounce: (fn, ms) => { let t: any; const wrapped: any = (...a: any[]) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; wrapped.cancel = () => clearTimeout(t); return wrapped; } }, { gqlCache: true, workerCache: true, prefetch: true, earlyStart: true });
+
+        // Instantiate page worker so workerUrl is captured.
+        const pageWorker = new window.Worker('https://anilist.co/js/app.worker.js');
+        pageWorker.postMessage({
+          type: 'RPC',
+          id: 'fav-1',
+          method: 'fetch',
+          params: [
+            '/graphql',
+            'query ($name: String) { User(name: $name) { id name favourites { anime { nodes { id } } } } }',
+            { name: 'Alice' },
+            { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' }
+          ]
+        });
+
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(learnedRpc.has('user/favorites')).toBe(true);
+        const persistedRpc = gmStore.get<any>(routesRpcKey, null);
+        expect(persistedRpc?.['user/favorites']?.reqs).toHaveLength(1);
+        expect(persistedRpc['user/favorites'].reqs[0].headers.Authorization).toBeUndefined();
+        expect(persistedRpc['user/favorites'].reqs[0].headers.authorization).toBeUndefined();
+        expect(persistedRpc['user/favorites'].reqs[0].auth).toBe(true);
+        expect(gmStore.get<any>(routesHttpKey, null)).toBeNull();
+
+        // Hover Bob's favorites link: rewrites name to Bob and injects live auth header.
+        dispatched.length = 0;
+        const anchor = document.createElement('a');
+        anchor.href = 'https://anilist.co/user/Bob/favorites';
+        prefetchFor(anchor, () => false);
+
+        expect(dispatched).toHaveLength(1);
+        expect(String(dispatched[0].id)).toMatch(/^alfl_prefetch_route_/);
+        expect(dispatched[0].params[2]).toEqual({ name: 'Bob' });
+        expect(dispatched[0].params[3].Authorization).toBe('Bearer secret-token');
+      } finally {
+        stopHook?.();
+        gmStore.del(routesRpcKey);
+        learnedRpc.clear();
+        history.replaceState({}, '', '/');
+        (window as any).Worker = origWorker;
+        vi.useRealTimers();
+      }
+    });
+
+    it('rewrites options.page.id on Worker RPC route replay and refuses to cache mismatched page IDs', async () => {
+      vi.useFakeTimers();
+      const origWorker = (window as any).Worker;
+      const dispatched: any[] = [];
+      let returnWrongPageId = false;
+
+      class MockWorker extends EventTarget {
+        constructor(_url: string) {
+          super();
+        }
+        postMessage(msg: any) {
+          dispatched.push(msg);
+          if (String(msg.id).startsWith('alfl_prefetch_route_')) {
+            setTimeout(() => {
+              const pageId = returnWrongPageId ? 'mediaFollowing-152677' : msg.params[4]?.page?.id;
+              this.dispatchEvent(
+                new MessageEvent('message', {
+                  data: {
+                    type: 'RPC',
+                    id: msg.id,
+                    result: { entities: { page: { [pageId]: { pageData: [1] } } }, result: pageId }
+                  }
+                })
+              );
+            }, 0);
+          }
+        }
+        terminate() {}
+      }
+
+      let stopHook: (() => void) | null = null;
+      try {
+        flRpcCache.clear();
+        learnedRpc.clear();
+        (window as any).Worker = MockWorker;
+        stopHook = hookWorker(() => false, rememberRpcQuery);
+
+        history.replaceState({}, '', '/anime/152677/');
+        initRoutes(
+          {
+            timeout: (fn, ms) => {
+              const id = setTimeout(fn, ms);
+              return () => clearTimeout(id);
+            },
+            debounce: (fn, ms) => {
+              let t: any;
+              const wrapped: any = (...a: any[]) => {
+                clearTimeout(t);
+                t = setTimeout(() => fn(...a), ms);
+              };
+              wrapped.cancel = () => clearTimeout(t);
+              return wrapped;
+            }
+          },
+          { gqlCache: true, workerCache: true, prefetch: true, earlyStart: true }
+        );
+
+        const pageWorker = new window.Worker('https://anilist.co/js/app.worker.js');
+        const followingQuery =
+          'query($id:Int,$page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){mediaList(mediaId:$id,isFollowing:true){id}}}';
+        const forumQuery =
+          'query($id:Int,$page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){threads(mediaCategoryId:$id){id}}}';
+
+        pageWorker.postMessage({
+          type: 'RPC',
+          id: 'follow-1',
+          method: 'fetch',
+          params: ['/graphql', followingQuery, { id: 152677, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-152677' } }]
+        });
+        pageWorker.postMessage({
+          type: 'RPC',
+          id: 'forum-1',
+          method: 'fetch',
+          params: ['/graphql', forumQuery, { id: 152677, page: 1, perPage: 2 }, {}, { page: { id: 'forumFeed-recent-{"media":152677}' } }]
+        });
+
+        dispatched.length = 0;
+        const anchor = document.createElement('a');
+        anchor.href = 'https://anilist.co/anime/128712/';
+        prefetchFor(anchor, () => false);
+
+        expect(dispatched).toHaveLength(2);
+        expect(dispatched[0].params[2]).toEqual({ id: 128712, page: 1, perPage: 5 });
+        expect(dispatched[0].params[4]).toEqual({ page: { id: 'mediaFollowing-128712' } });
+        expect(dispatched[1].params[2]).toEqual({ id: 128712, page: 1, perPage: 2 });
+        expect(dispatched[1].params[4]).toEqual({ page: { id: 'forumFeed-recent-{"media":128712}' } });
+
+        await vi.advanceTimersByTimeAsync(10);
+        const goodFollowKey = rpcKey(['/graphql', followingQuery, { id: 128712, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-128712' } }]);
+        expect(flRpcCache.get(goodFollowKey)?.msg?.result?.result).toBe('mediaFollowing-128712');
+
+        // Distinct options.page.id must not collide in rpcKey.
+        const otherKey = rpcKey(['/graphql', followingQuery, { id: 128712, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-999' } }]);
+        expect(otherKey).not.toBe(goodFollowKey);
+
+        // If a Worker ever replies with a mismatched normalizr page ID, refuse to cache it.
+        flRpcCache.clear();
+        returnWrongPageId = true;
+        const anchor2 = document.createElement('a');
+        anchor2.href = 'https://anilist.co/anime/20811/';
+        prefetchFor(anchor2, () => false);
+        await vi.advanceTimersByTimeAsync(10);
+        const badFollowKey = rpcKey(['/graphql', followingQuery, { id: 20811, page: 1, perPage: 5 }, {}, { page: { id: 'mediaFollowing-20811' } }]);
+        expect(flRpcCache.has(badFollowKey)).toBe(false);
+      } finally {
+        stopHook?.();
+        flRpcCache.clear();
+        learnedRpc.clear();
+        gmStore.del('ala_mod_fastLoad_rpcRoutes:v1');
+        history.replaceState({}, '', '/');
+        (window as any).Worker = origWorker;
+        vi.useRealTimers();
+      }
+    });
+
+    it('exempts hero cover, avatar, and logo images from lazy loading and adds all 6 row-skipping selectors', () => {
+      document.body.innerHTML = `
+        <div class="nav"><div class="logo"><img loading="lazy" decoding="async" alt="logo"></div></div>
+        <div class="cover-wrap"><img class="cover" loading="lazy" decoding="async" alt="cover"></div>
+        <div class="banner-content"><img class="avatar" loading="lazy" decoding="async" alt="avatar"></div>
+        <div class="results"><div class="media-card"><img class="image" alt="card"></div></div>
+      `;
+
+      const undoLazy = installLazyMedia();
+      const undoRows = installRowSkipping();
+      try {
+        const cover = document.querySelector<HTMLImageElement>('.cover-wrap img.cover')!;
+        const avatar = document.querySelector<HTMLImageElement>('.banner-content img.avatar')!;
+        const logo = document.querySelector<HTMLImageElement>('.logo img')!;
+        expect(cover.loading).toBe('eager');
+        expect(cover.decoding).toBe('sync');
+        expect((cover as any).fetchPriority).toBe('high');
+        expect(avatar.loading).toBe('eager');
+        expect(avatar.decoding).toBe('sync');
+        expect(logo.loading).toBe('eager');
+        expect(logo.decoding).toBe('sync');
+
+        const createdImg = document.createElement('img');
+        expect(createdImg.loading).toBe('lazy');
+
+        const styles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
+        const sheet = styles.find((txt) => txt.includes('content-visibility: auto')) || '';
+        for (const sel of [
+          '.results .media-card',
+          '.favourites-wrap .favourite',
+          '.media-preview-card',
+          '.role-card',
+          '.recommendation-card',
+          '.review-card'
+        ]) {
+          expect(sheet, `missing selector ${sel}`).toContain(sel);
+        }
+      } finally {
+        undoRows();
+        undoLazy();
+        document.body.innerHTML = '';
       }
     });
   });

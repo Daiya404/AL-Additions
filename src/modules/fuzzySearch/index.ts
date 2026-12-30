@@ -7,12 +7,109 @@ import {
   createLazyCatalogIndex,
   extractMediaSearchStrings,
   extractPersonSearchStrings,
+  hasExactAcronymMatch,
   matchesMediaFilters,
+  normalizeSearchText,
+  rankCandidates,
   type FuzzyMediaItem,
   type FuzzyPersonItem,
   type RankedHit
 } from './matcher';
-import { setupUserListFuzzySearch } from './userList';
+import {
+  CJK_CHAR_RE,
+  isQueryableNorm,
+  isStrongTitleMatch,
+  setupUserListFuzzySearch
+} from './userList';
+
+export interface FuzzyMediaMatchItem {
+  id: number;
+  title?: {
+    userPreferred?: string | null;
+    romaji?: string | null;
+    english?: string | null;
+    native?: string | null;
+  } | null;
+  synonyms?: readonly string[] | null;
+}
+
+export interface FuzzyMediaMatchSession {
+  /**
+   * Returns fuzzy-matched media IDs when fuzzy expansion should run,
+   * or `null` when the query is too short or already has a strong substring match.
+   */
+  match(query: string): Set<number> | null;
+}
+
+export interface FuzzyMediaMatcherService {
+  prepare(items: readonly FuzzyMediaMatchItem[], type: 'ANIME' | 'MANGA'): FuzzyMediaMatchSession;
+}
+
+declare module '../../types' {
+  interface ServiceMap {
+    'fuzzySearch:matchMedia': FuzzyMediaMatcherService;
+  }
+}
+
+/**
+ * Builds the `fuzzySearch:matchMedia` service backed by the caller's lazy synonym maps.
+ * Mirrors `/animelist`: returns `null` when the query is too short or already has a strong substring match.
+ * @param getSynonyms Callback returning optional extra catalog synonyms for a media ID.
+ * @param warmSynonyms Callback triggering lazy catalog synonym warmup.
+ * @returns `FuzzyMediaMatcherService` implementation.
+ */
+export function createFuzzyMediaMatcherService(
+  getSynonyms: (type: 'ANIME' | 'MANGA', mediaId: number) => readonly string[] | undefined,
+  warmSynonyms: () => Promise<void>
+): FuzzyMediaMatcherService {
+  return {
+    prepare(items, type) {
+      void warmSynonyms();
+      const records = items.map((item) => {
+        const extraSyns = getSynonyms(type, item.id) ?? [];
+        return {
+          id: item.id,
+          raw: item,
+          strings: buildPreparedStrings([...extractMediaSearchStrings(item), ...extraSyns]),
+          weight: 0
+        };
+      });
+      const byId = new Map(records.map((r) => [r.id, r]));
+
+      return {
+        match(rawQuery: string) {
+          void warmSynonyms();
+          const norm = normalizeSearchText(rawQuery);
+          if (!isQueryableNorm(norm)) return null;
+          const queryTokens = norm.split(' ').filter(Boolean);
+          const isTwoCharLatin = norm.length === 2 && !CJK_CHAR_RE.test(norm);
+
+          // Mirror /animelist: skip fuzzy expansion when a substring hit is already a strong match.
+          for (const rec of records) {
+            if (!rec.strings.some((s) => s.norm.includes(norm))) continue;
+            if (isStrongTitleMatch(norm, queryTokens, isTwoCharLatin, rawQuery, rec.strings)) {
+              return null;
+            }
+          }
+
+          const ranked = rankCandidates(rawQuery, records, {
+            limit: records.length,
+            minScore: isTwoCharLatin ? 0.89 : 0.68,
+            maxDrop: 0.1,
+            maxDropMinStrong: 4,
+            filter: isTwoCharLatin
+              ? (raw) => {
+                  const rec = byId.get(raw.id);
+                  return Boolean(rec && hasExactAcronymMatch(norm, rec.strings));
+                }
+              : undefined
+          });
+          return new Set(ranked.map((r) => r.id));
+        }
+      };
+    }
+  };
+}
 
 export {
   normalizeSearchText,
@@ -344,6 +441,14 @@ defineModule({
           return type === 'ANIME' ? synonymMapAnime.get(mediaId) : synonymMapManga.get(mediaId);
         }
       });
+
+      ctx.services.provide(
+        'matchMedia',
+        createFuzzyMediaMatcherService(
+          (type, mediaId) => (type === 'ANIME' ? synonymMapAnime : synonymMapManga).get(mediaId),
+          warmSynonyms
+        )
+      );
     }
   }
 });

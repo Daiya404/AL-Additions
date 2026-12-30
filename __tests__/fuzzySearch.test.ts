@@ -15,7 +15,7 @@ import { createFuzzySearchGqlInterceptor } from '../src/modules/fuzzySearch/gqlS
 import { setupUserListFuzzySearch } from '../src/modules/fuzzySearch/userList';
 import { extractRpcPayloadData, isSearchCandidateRpc, patchRpcResultWithGqlData } from '../src/utils/rpcPayload';
 import { ROWS } from '../src/settings/settings';
-import '../src/modules/fuzzySearch';
+import { createFuzzyMediaMatcherService } from '../src/modules/fuzzySearch';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -2009,5 +2009,36 @@ describe('fuzzySearch: User List Vue Sorting & Xray Integration', () => {
     } finally {
       openSpy.mockRestore();
     }
+  });
+});
+
+describe('fuzzySearch: matchMedia Service Contract', () => {
+  it('matches typos, acronyms, and extra synonyms with /animelist parity', () => {
+    const warm = vi.fn().mockResolvedValue(undefined);
+    const service = createFuzzyMediaMatcherService(
+      (type, id) => (type === 'ANIME' && id === 30001 ? ['Short Anthology'] : undefined),
+      warm
+    );
+
+    const session = service.prepare(
+      [
+        { id: 154587, title: { userPreferred: "Frieren: Beyond Journey's End" } },
+        { id: 16498, title: { userPreferred: 'Attack on Titan' } },
+        { id: 30001, title: { userPreferred: 'Anime Tamago' } }
+      ],
+      'ANIME'
+    );
+
+    expect(warm).toHaveBeenCalled();
+    // Too short -> null (caller uses substring).
+    expect(session.match('f')).toBeNull();
+    // Typo with 0 substring hits -> returns fuzzy hit set.
+    expect([...(session.match('freiren') ?? [])]).toEqual([154587]);
+    // Typo against extra catalog synonym -> matches `30001`.
+    expect([...(session.match('antholgy') ?? [])]).toEqual([30001]);
+    // Exact strong substring match -> null (/animelist parity: avoid dragging in weaker matches).
+    expect(session.match('frieren')).toBeNull();
+    // 2-char exact acronym ("at") is not suppressed by substring "Attack on Titan".
+    expect([...(session.match('at') ?? [])]).toEqual([30001]);
   });
 });

@@ -36,6 +36,7 @@ import {
   initRoutes,
   cleanupRoutes,
   loadRoutes,
+  rememberRpcQuery,
   triggerEarlyStart,
   scheduleAutoPrefetch,
   installPointerPrefetch
@@ -50,6 +51,59 @@ defineModule({
   requiresReload: true,
   title: 'AniList Fast Load',
   help: 'Performance optimizer: lazy media, off-screen row skipping, observer coalescing, safe GraphQL cache/de-duplication with stale fallback, navigation prefetch and early request start.',
+  options: [
+    {
+      key: 'fastLoadGqlCache',
+      type: 'toggle',
+      def: true,
+      title: 'Cache Site API Requests',
+      help: "Temporarily caches AniList's own page requests (15 s–5 min fresh depending on page type, 10 min fallback on errors) and merges duplicate requests sent at the same time."
+    },
+    {
+      key: 'fastLoadWorkerCache',
+      type: 'toggle',
+      def: true,
+      title: 'Cache User List Loads',
+      help: "Caches and deduplicates AniList's background list loading (Anime/Manga lists bypass normal page requests)."
+    },
+    {
+      key: 'fastLoadPrefetch',
+      type: 'toggle',
+      def: true,
+      dependsOnAny: ['fastLoadGqlCache', 'fastLoadWorkerCache'],
+      title: 'Preload Next Pages',
+      help: 'Quietly preloads pages when you hover over links and warms Anime/Manga lists in the background while viewing a profile. Requires at least one cache option above.'
+    },
+    {
+      key: 'fastLoadEarlyStart',
+      type: 'toggle',
+      def: true,
+      dependsOnAny: ['fastLoadGqlCache', 'fastLoadWorkerCache'],
+      title: 'Start Page Requests Earlier',
+      help: "Begins fetching a page's data as soon as the URL changes instead of waiting for AniList to finish rendering the layout. Requires at least one cache option above."
+    },
+    {
+      key: 'fastLoadLazyMedia',
+      type: 'toggle',
+      def: true,
+      title: 'Lazy Media Loading',
+      help: 'Delays loading off-screen images, iframes, and videos until you scroll near them.'
+    },
+    {
+      key: 'fastLoadRowSkipping',
+      type: 'toggle',
+      def: true,
+      title: 'Skip Off-Screen List & Feed Rows',
+      help: 'Avoids rendering rows far above or below your screen in long lists and activity feeds so scrolling and opening pages feel lighter.'
+    },
+    {
+      key: 'fastLoadCoalesceObservers',
+      type: 'toggle',
+      def: true,
+      title: 'Batch Page-Change Watchers',
+      help: 'Groups rapid bursts of page DOM updates into a single pass every 80 ms to cut CPU spikes during navigation and list renders.'
+    }
+  ],
   debug: {
     label: 'Fast Load',
     title: 'Fast Load Debug',
@@ -98,23 +152,36 @@ defineModule({
       return;
     }
 
+    const gqlCacheOn = Boolean(ctx.get<boolean>('fastLoadGqlCache')) && CFG.gqlTtl > 0;
+    const workerCacheOn = Boolean(ctx.get<boolean>('fastLoadWorkerCache'));
+    const prefetchOn = Boolean(ctx.get<boolean>('fastLoadPrefetch')) && (gqlCacheOn || workerCacheOn);
+    const earlyStartOn = Boolean(ctx.get<boolean>('fastLoadEarlyStart')) && (gqlCacheOn || workerCacheOn);
+    const lazyMediaOn = Boolean(ctx.get<boolean>('fastLoadLazyMedia')) && CFG.lazyMedia;
+    const rowSkippingOn = Boolean(ctx.get<boolean>('fastLoadRowSkipping')) && CFG.rowSkipping;
+    const coalesceObserversOn = Boolean(ctx.get<boolean>('fastLoadCoalesceObservers')) && CFG.coalesceObservers;
+
     win.__ALA_FAST_LOAD__ = '0.4.3';
     builtInRunning = true;
     setCoreHooks(ctx.hooks);
     setCoreSession(ctx.session);
     setCoreStorage(ctx.storage);
     setFastLoadLogs(ctx.log, ctx.log.channel('rpc'));
-    initRoutes({ timeout: ctx.timeout, debounce: ctx.debounce });
+    initRoutes(
+      { timeout: ctx.timeout, debounce: ctx.debounce },
+      { gqlCache: gqlCacheOn, workerCache: workerCacheOn, prefetch: prefetchOn, earlyStart: earlyStartOn }
+    );
 
-    ctx.hooks.registerCacheBridge({
-      getGqlStore: () => gqlStore,
-      getRpcCache: () => rpcCache,
-      getRpcInflight: () => rpcInflight,
-      getUserMap: () => userMap,
-      getIdMap: () => idToUserMap,
-      clear: () => clearGlobalCache(),
-      clearAuth: () => clearLastAuth()
-    });
+    if (gqlCacheOn || workerCacheOn) {
+      ctx.hooks.registerCacheBridge({
+        getGqlStore: () => gqlStore,
+        getRpcCache: () => rpcCache,
+        getRpcInflight: () => rpcInflight,
+        getUserMap: () => userMap,
+        getIdMap: () => idToUserMap,
+        clear: () => clearGlobalCache(),
+        clearAuth: () => clearLastAuth()
+      });
+    }
 
     // Dynamic yield guard: if the standalone script loads after us, immediately unhook
     // `window.fetch` and release our fetch-owner lease so both scripts do not double-wrap.
@@ -185,7 +252,7 @@ defineModule({
       inflight.clear();
     });
 
-    if (CFG.gqlTtl > 0 && typeof win.fetch === 'function') {
+    if (gqlCacheOn && typeof win.fetch === 'function') {
       uninstallFetch = installGraphQLLayer(yielded);
       releaseFetchOwner = ctx.hooks.markFetchOwner(true);
       ctx.onCleanup(() => {
@@ -194,33 +261,38 @@ defineModule({
         releaseFetchOwner?.();
         releaseFetchOwner = null;
       });
-      const unhookWorker = attempt(() => hookWorker(yielded));
+    }
+    // Worker RPC list caching is independent of `window.fetch` wrapping.
+    if (workerCacheOn) {
+      const unhookWorker = attempt(() => hookWorker(yielded, rememberRpcQuery));
       if (unhookWorker) ctx.onCleanup(unhookWorker);
     }
-    if (CFG.coalesceObservers) {
+    if (coalesceObserversOn) {
       const undoObservers = attempt(installObserverCoalescing);
       if (undoObservers) ctx.onCleanup(undoObservers);
     }
-    if (CFG.lazyMedia) {
-      const undoLazyMedia = attempt(installLazyMedia);
+    if (lazyMediaOn) {
+      const undoLazyMedia = attempt(() => installLazyMedia({ listen: ctx.listen }));
       if (undoLazyMedia) ctx.onCleanup(undoLazyMedia);
     }
-    if (CFG.rowSkipping) {
+    if (rowSkippingOn) {
       const undoRowSkipping = attempt(() => installRowSkipping({ addStyle: ctx.addStyle, listen: ctx.listen }));
       if (undoRowSkipping) ctx.onCleanup(undoRowSkipping);
     }
 
-    if (CFG.earlyStart) {
+    if (earlyStartOn) {
       loadRoutes();
       triggerEarlyStart(yielded);
       navListeners.push(() => triggerEarlyStart(yielded));
-    } else if (CFG.prefetch) {
+    } else if (prefetchOn) {
       loadRoutes();
     }
 
-    if (CFG.prefetch) {
-      navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
-      ctx.ready(() => scheduleAutoPrefetch(yielded, 1000));
+    if (prefetchOn) {
+      if (workerCacheOn) {
+        navListeners.push(() => scheduleAutoPrefetch(yielded, 500));
+        ctx.ready(() => scheduleAutoPrefetch(yielded, 1000));
+      }
       installPointerPrefetch(yielded, ctx.listen, ctx.timeout);
     }
 

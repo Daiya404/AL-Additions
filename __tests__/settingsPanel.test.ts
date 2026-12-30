@@ -207,6 +207,53 @@ function ensureTestModulesRegistered(): void {
     help: 'Depends on Hot Mid Feature',
     setup: () => {}
   });
+
+  defineModule({
+    id: 'panelSiblingDepsMod',
+    key: 'panelSiblingDepsEnabled',
+    section: 'PanelTests',
+    requiresReload: false,
+    title: 'Sibling Deps Feature',
+    help: 'Tests sibling option locking',
+    options: [
+      { key: 'panelDepA', type: 'toggle', def: true, title: 'Dep A', help: 'First sibling toggle' },
+      { key: 'panelDepB', type: 'toggle', def: true, title: 'Dep B', help: 'Second sibling toggle' },
+      {
+        key: 'panelNeedsA',
+        type: 'toggle',
+        def: true,
+        dependsOn: ['panelDepA'],
+        title: 'Needs A',
+        help: 'Requires Dep A'
+      },
+      {
+        key: 'panelNeedsAny',
+        type: 'toggle',
+        def: true,
+        dependsOnAny: ['panelDepA', 'panelDepB'],
+        title: 'Needs A or B',
+        help: 'Requires Dep A or Dep B'
+      },
+      {
+        key: 'panelNeedsMissing',
+        type: 'toggle',
+        def: true,
+        dependsOn: ['doesNotExist'],
+        title: 'Needs Missing',
+        help: 'References missing sibling safely'
+      },
+      {
+        key: 'panelChildNeedsB',
+        type: 'toggle',
+        def: true,
+        childOf: 'panelDepA',
+        dependsOn: ['panelDepB'],
+        title: 'Child Needs B',
+        help: 'Nested under A and depends on B'
+      }
+    ],
+    setup: () => {}
+  });
 }
 
 describe('Settings Panel Lifecycle & Normalization (B1-20)', () => {
@@ -222,6 +269,13 @@ describe('Settings Panel Lifecycle & Normalization (B1-20)', () => {
     Settings.set('panelHotBaseNum', 10);
     Settings.set('panelHotMidEnabled', false);
     Settings.set('panelReloadDepEnabled', false);
+    Settings.set('panelSiblingDepsEnabled', false);
+    Settings.set('panelDepA', true);
+    Settings.set('panelDepB', true);
+    Settings.set('panelNeedsA', true);
+    Settings.set('panelNeedsAny', true);
+    Settings.set('panelNeedsMissing', true);
+    Settings.set('panelChildNeedsB', true);
     Settings.set('devModeEnabled', false);
     delete (window as any).__lastEditorCtxA;
     delete (window as any).__modalEditorTracker;
@@ -1596,5 +1650,72 @@ describe('Settings Panel Cycle 2 Fixes (BUG-18, BUG-19, BUG-20)', () => {
       history.replaceState({}, '', '/settings');
       sidebarWrap.remove();
     }
+  });
+
+  it('locks sibling options live via dependsOn and dependsOnAny without clearing saved values', () => {
+    Settings.set('panelSiblingDepsEnabled', true);
+    showPanel();
+
+    const getInput = (key: string) =>
+      document.querySelector<HTMLInputElement>(`input[data-key="${key}"]`)!;
+    const toggle = (key: string, checked: boolean) => {
+      const el = getInput(key);
+      el.checked = checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const main = getInput('panelSiblingDepsEnabled');
+    const needsA = getInput('panelNeedsA');
+    const needsAny = getInput('panelNeedsAny');
+    const needsMissing = getInput('panelNeedsMissing');
+    const childNeedsB = getInput('panelChildNeedsB');
+
+    expect(needsA.disabled).toBe(false);
+    expect(needsAny.disabled).toBe(false);
+    expect(needsA.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+    expect(needsAny.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+
+    // Missing sibling key fails safely to locked without throwing.
+    expect(needsMissing.disabled).toBe(true);
+    expect(needsMissing.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(true);
+
+    // Unchecking Dep A locks Needs A (keeping checked state) while Needs A or B stays active.
+    toggle('panelDepA', false);
+    expect(needsA.disabled).toBe(true);
+    expect(needsA.checked).toBe(true);
+    expect(needsA.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(true);
+    expect(needsAny.disabled).toBe(false);
+    expect(needsAny.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+    // childOf parent is off, so child remains disabled even though Dep B is still checked.
+    expect(childNeedsB.disabled).toBe(true);
+
+    // Unchecking Dep B too locks Needs A or B without clearing its checked state.
+    toggle('panelDepB', false);
+    expect(needsAny.disabled).toBe(true);
+    expect(needsAny.checked).toBe(true);
+    expect(needsAny.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(true);
+
+    // Re-checking Dep A unlocks Needs A and Needs A or B, while Child Needs B stays locked by Dep B.
+    toggle('panelDepA', true);
+    expect(needsA.disabled).toBe(false);
+    expect(needsA.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+    expect(needsAny.disabled).toBe(false);
+    expect(needsAny.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+    expect(childNeedsB.disabled).toBe(true);
+    expect(childNeedsB.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(true);
+
+    // Re-checking Dep B unlocks Child Needs B.
+    toggle('panelDepB', true);
+    expect(childNeedsB.disabled).toBe(false);
+    expect(childNeedsB.closest('.ala-row')?.classList.contains('is-option-locked')).toBe(false);
+
+    // Disabling the module toggle disables all options uniformly.
+    main.checked = false;
+    main.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(needsA.disabled).toBe(true);
+    expect(needsAny.disabled).toBe(true);
+    expect(childNeedsB.disabled).toBe(true);
+    expect(Settings.get('panelNeedsA')).toBe(true);
+    expect(Settings.get('panelNeedsAny')).toBe(true);
   });
 });
