@@ -59,8 +59,8 @@ describe('listSort: Settings & Registry', () => {
 
     const map = registry.buildDropdownMap();
     const keys = Object.keys(map);
-    expect(keys[keys.length - 1]).toBe('Rewatches ▼');
-    expect(map['Rewatches ▼']).toBe('custom:repeat:desc');
+    expect(keys[keys.length - 1]).toBe('Rewatches');
+    expect(map['Rewatches']).toBe('custom:repeat:desc');
   });
 });
 
@@ -440,11 +440,10 @@ describe('listSort: Route Matching & Vue Integration', () => {
     setupListSort(h.ctx);
 
     const labels = Object.keys(h.filtersVm.sortOptions);
-    expect(labels).toHaveLength(20);
-    expect(labels[0]).toBe('Title ▲');
-    expect(labels[1]).toBe('Title ▼');
-    expect(labels[2]).toBe('Score ▼');
-    expect(labels[3]).toBe('Score ▲');
+    expect(labels).toEqual([
+      'Title', 'Score', 'Progress', 'Last Updated', 'Last Added',
+      'Start Date', 'Completed Date', 'Release Date', 'Weighted Score', 'Popularity'
+    ]);
     expect(h.setSelected).toHaveBeenCalledTimes(1);
 
     expect(h.sectionVm.listEntries).toEqual([2, 1, 3]);
@@ -486,10 +485,24 @@ describe('listSort: Route Matching & Vue Integration', () => {
     const h = createVueListHarness({ initialSort: 'title', useXray: true });
     setupListSort(h.ctx);
     expect((globalThis as any).exportFunction).toHaveBeenCalled();
-    expect(Object.keys(h.filtersVm.sortOptions)).toHaveLength(20);
+    expect(Object.keys(h.filtersVm.sortOptions)).toHaveLength(10);
     h.sectionVm.sort = 'title:desc';
     expect(h.sectionVm.listEntries).toEqual([3, 1, 2]);
     h.disposeFeature();
+  });
+
+  it('flips the sort with the direction button and removes it on disable', () => {
+    const h = createVueListHarness({ initialSort: 'title' });
+    setupListSort(h.ctx);
+    const button = document.querySelector<HTMLButtonElement>('.list-sort-direction')!;
+
+    button.click();
+    expect(h.rootVm.sort).toBe('title:desc');
+    expect(h.filtersVm.sortOptions.Title).toBe('title:desc');
+    expect(button.dataset.direction).toBe('desc');
+
+    h.disposeFeature();
+    expect(document.querySelector('.list-sort-direction')).toBeNull();
   });
 
   it('composes cleanly with fuzzySearch filteredEntries hook on the same list-section', () => {

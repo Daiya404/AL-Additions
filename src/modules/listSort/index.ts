@@ -65,60 +65,39 @@ const wrapForPage = <T extends (...args: any[]) => any>(fn: T, pageWin: any): T 
   return fn;
 };
 
-function findListFiltersVm(rootVm: any): any {
+/** Depth-first walk over a Vue 2 component tree, yielding each VM once. */
+function* walkVms(rootVm: any): Generator<any> {
   const seen = new Set<any>();
-  const stack: any[] = rootVm ? [rootVm] : [];
+  const stack: any[] = [rootVm];
   while (stack.length > 0) {
     const vm = stack.pop();
     if (!vm || seen.has(vm)) continue;
     seen.add(vm);
-    if (vm.$options?._componentTag === 'list-filters') return vm;
+    yield vm;
     const children = vm.$children;
-    if (Array.isArray(children) || (children && typeof children.length === 'number')) {
+    if (children && typeof children.length === 'number') {
       for (let i = 0; i < children.length; i++) stack.push(children[i]);
     }
+  }
+}
+
+function findVm(rootVm: any, matches: (vm: any) => boolean): any {
+  for (const vm of walkVms(rootVm)) {
+    if (matches(vm)) return vm;
   }
   return null;
 }
 
-function findListSectionVms(rootVm: any): any[] {
-  const found: any[] = [];
-  const seen = new Set<any>();
-  const stack: any[] = rootVm ? [rootVm] : [];
-  while (stack.length > 0) {
-    const vm = stack.pop();
-    if (!vm || seen.has(vm)) continue;
-    seen.add(vm);
-    if (vm.$options?._componentTag === 'list-section') found.push(vm);
-    const children = vm.$children;
-    if (Array.isArray(children) || (children && typeof children.length === 'number')) {
-      for (let i = 0; i < children.length; i++) stack.push(children[i]);
-    }
-  }
-  return found;
-}
+const hasTag = (tag: string) => (vm: any): boolean => vm.$options?._componentTag === tag;
+
+const findSortSelectEl = (filtersVm: any): HTMLElement | null =>
+  filtersVm?.$el?.querySelector?.('input[placeholder="Sort"]')?.closest?.('.el-select') ?? null;
 
 function findSortSelectVm(filtersVm: any): any {
-  const el = filtersVm?.$el;
-  if (el && typeof el.querySelector === 'function') {
-    const input = el.querySelector('input[placeholder="Sort"]');
-    const selectEl = input?.closest?.('.el-select');
-    const vm = getVueInstance(selectEl);
-    if (vm) return vm;
-  }
-  const seen = new Set<any>();
-  const stack: any[] = filtersVm ? [filtersVm] : [];
-  while (stack.length > 0) {
-    const vm = stack.pop();
-    if (!vm || seen.has(vm)) continue;
-    seen.add(vm);
-    if (vm.$attrs?.placeholder === 'Sort' || vm.$props?.placeholder === 'Sort') return vm;
-    const children = vm.$children;
-    if (Array.isArray(children) || (children && typeof children.length === 'number')) {
-      for (let i = 0; i < children.length; i++) stack.push(children[i]);
-    }
-  }
-  return null;
+  return (
+    getVueInstance(findSortSelectEl(filtersVm)) ??
+    findVm(filtersVm, (vm) => vm.$attrs?.placeholder === 'Sort' || vm.$props?.placeholder === 'Sort')
+  );
 }
 
 function sortMapsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
@@ -157,6 +136,84 @@ function refreshSortSelectLabel(filtersVm: any): void {
     } catch {}
   }
   sync();
+}
+
+const DIRECTION_BUTTON_CLASS = 'list-sort-direction';
+
+/** The dropdown's own value is what the user sees; the root VM is only a fallback. */
+function readCurrentSort(filtersVm: any, rootVm: any): string {
+  const selected = findSortSelectVm(filtersVm)?.value;
+  if (typeof selected === 'string' && selected) return selected;
+  return typeof rootVm?.sort === 'string' ? rootVm.sort : '';
+}
+
+/** Three bars: growing downwards for ascending, shrinking for descending. */
+function createBarsIcon(descending: boolean): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  const widths = descending ? [14, 10, 6] : [6, 10, 14];
+  widths.forEach((width, i) => {
+    const bar = document.createElementNS(ns, 'rect');
+    bar.setAttribute('x', '1');
+    bar.setAttribute('y', String(2 + i * 5));
+    bar.setAttribute('width', String(width));
+    bar.setAttribute('height', '2');
+    bar.setAttribute('rx', '1');
+    svg.appendChild(bar);
+  });
+  return svg;
+}
+
+/** Shrinks the Sort select to 80% and keeps a direction toggle in the remaining 20%. */
+function syncDirectionButton(
+  filtersVm: any,
+  registry: SortOptionRegistry,
+  currentKey: string,
+  onToggle: () => void
+): HTMLButtonElement | null {
+  const selectEl = findSortSelectEl(filtersVm);
+  if (!selectEl) return null;
+
+  let button = selectEl.parentElement?.querySelector<HTMLButtonElement>(`.${DIRECTION_BUTTON_CLASS}`);
+  if (!button) {
+    button = document.createElement('button');
+    button.type = 'button';
+    button.className = DIRECTION_BUTTON_CLASS;
+    button.style.cssText =
+      'width:20%;height:32px;margin-left:6px;padding:0;border:0;border-radius:4px;cursor:pointer;' +
+      'vertical-align:top;background:rgb(var(--color-foreground));color:rgb(var(--color-text));';
+    button.addEventListener('click', onToggle);
+    selectEl.style.width = 'calc(80% - 6px)';
+    selectEl.insertAdjacentElement('afterend', button);
+  }
+
+  // Only write on change, so this doesn't retrigger the body mutation observer forever.
+  const descending = registry.get(currentKey)?.direction === 'desc';
+  const direction = descending ? 'desc' : 'asc';
+  const title = descending ? 'Descending. Click to sort ascending.' : 'Ascending. Click to sort descending.';
+  if (button.dataset.direction !== direction) {
+    button.dataset.direction = direction;
+    button.textContent = '';
+    button.appendChild(createBarsIcon(descending));
+  }
+  if (button.title !== title) {
+    button.title = title;
+    button.setAttribute('aria-label', title);
+  }
+  const disabled = !registry.getToggleKey(currentKey);
+  if (button.disabled !== disabled) button.disabled = disabled;
+  return button;
+}
+
+function removeDirectionButton(button: HTMLButtonElement): void {
+  const selectEl = button.previousElementSibling as HTMLElement | null;
+  if (selectEl) selectEl.style.width = '';
+  button.remove();
 }
 
 function patchListSectionCtor(sectionVm: any, hook: ListSectionEntriesHook, pageWin: any): PatchedListSectionSortEntry | null {
@@ -237,6 +294,7 @@ export function setupListSort(
     const patchedEntries = new Set<PatchedListSectionSortEntry>();
     let patchedFiltersVm: any = null;
     let activeRootVm: any = null;
+    let directionButton: HTMLButtonElement | null = null;
     let cleanedUp = false;
 
     const sortHook: ListSectionEntriesHook = (sectionVm, origFn) => {
@@ -253,6 +311,27 @@ export function setupListSort(
       return sortEntryIds(source, def, sectionVm?.$store ?? activeRootVm?.$store, pageArrayCtor);
     };
 
+    const toggleDirection = (): void => {
+      const filtersVm = patchedFiltersVm;
+      const next = registry.getToggleKey(readCurrentSort(filtersVm, activeRootVm));
+      if (!next) return;
+
+      // Sections created since the last sync need the hook before the sort changes.
+      syncVueBindings();
+
+      // Emit what picking a dropdown option emits, so AniList runs its own update path.
+      const selectVm = findSortSelectVm(filtersVm);
+      if (selectVm && typeof selectVm.$emit === 'function') {
+        selectVm.$emit('input', next);
+        selectVm.$emit('change', next);
+      } else {
+        activeRootVm.sort = next;
+      }
+      if (typeof filtersVm?.$nextTick === 'function') {
+        filtersVm.$nextTick(wrapForPage(syncVueBindings, getPageWin()));
+      }
+    };
+
     const syncVueBindings = (): void => {
       if (cleanedUp || rc.signal.aborted || !isEnabled()) return;
 
@@ -260,23 +339,26 @@ export function setupListSort(
       if (!rootVm) return;
       activeRootVm = rootVm;
 
-      const filtersVm = findListFiltersVm(rootVm);
+      const filtersVm = findVm(rootVm, hasTag('list-filters'));
       if (filtersVm && filtersVm.sortOptions && typeof filtersVm.sortOptions === 'object') {
         if (!originalSortOptionsByFilters.has(filtersVm)) {
           originalSortOptionsByFilters.set(filtersVm, filtersVm.sortOptions);
           debugLog('Captured native sortOptions on list-filters');
         }
-        const desired = registry.buildDropdownMap();
+        const currentSort = readCurrentSort(filtersVm, rootVm);
+        const desired = registry.buildDropdownMap(currentSort);
         if (patchedFiltersVm !== filtersVm || !sortMapsEqual(filtersVm.sortOptions, desired)) {
           filtersVm.sortOptions = buildPageObject(desired, pageWin);
           patchedFiltersVm = filtersVm;
           refreshSortSelectLabel(filtersVm);
           debugLog('Applied extended sort options:', Object.keys(desired).length);
         }
+        directionButton = syncDirectionButton(filtersVm, registry, currentSort, toggleDirection);
       }
 
-      const sections = findListSectionVms(rootVm);
-      for (const sec of sections) {
+      const isSection = hasTag('list-section');
+      for (const sec of walkVms(rootVm)) {
+        if (!isSection(sec)) continue;
         const entry = patchListSectionCtor(sec, sortHook, pageWin);
         if (entry) patchedEntries.add(entry);
       }
@@ -303,6 +385,11 @@ export function setupListSort(
       // Only reset an active custom sort when the feature itself is disposed, not on category subroute switches.
       if (ctx.signal.aborted) {
         resetSortIfCustom(activeRootVm);
+      }
+
+      if (directionButton) {
+        removeDirectionButton(directionButton);
+        directionButton = null;
       }
 
       if (patchedFiltersVm) {
@@ -337,7 +424,7 @@ defineModule({
   layer: 'feature',
   requiresReload: false,
   title: 'Extended List Sort Options',
-  help: 'Show sort direction indicators in the list sort dropdown and add reverse sorting for every built-in AniList sort option.',
+  help: 'Add an ascending/descending button beside the list sort dropdown for every built-in AniList sort option.',
   debug: {
     label: 'List Sort',
     title: 'List Sort Debug',

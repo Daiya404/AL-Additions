@@ -40,7 +40,10 @@ export interface SortOptionRegistry {
   register: (def: SortOptionDef) => void;
   get: (key: string) => SortOptionDef | undefined;
   all: () => SortOptionDef[];
-  buildDropdownMap: () => Record<string, string>;
+  /** One dropdown item per field; the field holding `currentKey` maps to that exact key. */
+  buildDropdownMap: (currentKey?: string) => Record<string, string>;
+  /** Opposite-direction key for `key`, or `undefined` when there is none. */
+  getToggleKey: (key: string) => string | undefined;
   isKnown: (key: string) => boolean;
   getFallbackKey: (key: string) => string;
 }
@@ -151,13 +154,10 @@ export const BUILT_IN_SORT_OPTIONS: readonly SortOptionDef[] = [
  * @returns Registry instance for lookup, dropdown construction, and fallback resolution.
  */
 export function createSortRegistry(initialDefs: readonly SortOptionDef[] = BUILT_IN_SORT_OPTIONS): SortOptionRegistry {
-  const order: string[] = [];
+  // A Map keeps insertion order, and replacing a key keeps its position.
   const defs = new Map<string, SortOptionDef>();
 
   const register = (def: SortOptionDef): void => {
-    if (!defs.has(def.key)) {
-      order.push(def.key);
-    }
     defs.set(def.key, def);
   };
 
@@ -165,17 +165,29 @@ export function createSortRegistry(initialDefs: readonly SortOptionDef[] = BUILT
     register(def);
   }
 
+  // Direction variants share a label once the trailing arrow is removed.
+  const fieldLabel = (def: SortOptionDef): string => def.label.replace(/\s*[▲▼]$/, '');
+
   return {
     register,
     get: (key) => defs.get(key),
-    all: () => order.map((key) => defs.get(key)!).filter(Boolean),
-    buildDropdownMap: () => {
+    all: () => Array.from(defs.values()),
+    buildDropdownMap: (currentKey) => {
       const map: Record<string, string> = {};
-      for (const key of order) {
-        const def = defs.get(key);
-        if (def) map[def.label] = def.key;
+      const current = currentKey ? defs.get(currentKey) : undefined;
+      for (const def of defs.values()) {
+        const label = fieldLabel(def);
+        // The first (native) variant is a field's default direction.
+        if (!(label in map)) map[label] = def.key;
+        if (current === def) map[label] = def.key;
       }
       return map;
+    },
+    getToggleKey: (key) => {
+      const def = defs.get(key);
+      if (!def) return undefined;
+      const label = fieldLabel(def);
+      return Array.from(defs.values()).find((other) => other.key !== key && fieldLabel(other) === label)?.key;
     },
     isKnown: (key) => defs.has(key),
     getFallbackKey: (key) => {
@@ -272,15 +284,13 @@ export function sortEntryIds(
     return a.index - b.index;
   });
 
+  const ids = rows.map((row) => row.record.id);
   if (pageArrayCtor && pageArrayCtor !== Array) {
     try {
-      const out = new pageArrayCtor(rows.length);
-      for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
+      const out = new pageArrayCtor(ids.length);
+      for (let i = 0; i < ids.length; i++) out[i] = ids[i];
       return out;
     } catch {}
   }
-
-  const out = new Array(rows.length);
-  for (let i = 0; i < rows.length; i++) out[i] = rows[i].record.id;
-  return out;
+  return ids;
 }
