@@ -288,6 +288,14 @@ export function setupListSort(
   ctx.onRoute(USER_LIST_RE, (rc: RouteContext) => {
     if (!isEnabled()) return;
 
+    // Stop AniList's `transition: .15s` shorthand (`all`) from animating `padding-bottom`
+    // and bottom corner radii when sorting swaps rows into or out of `:last-child`.
+    // Use (0,4,0) specificity to beat AniList's `.medialist.list .entry` / `.medialist.compact .entry`
+    // (0,3,0) regardless of stylesheet insertion order.
+    rc.addStyle?.(
+      '.medialist.list .entry.row,.medialist.compact .entry.row{transition-property:background-color,color,box-shadow,opacity}'
+    );
+
     const pageWin = getPageWin();
     const pageArrayCtor = pageWin?.Array && pageWin.Array !== Array ? pageWin.Array : Array;
     const requestedExtras = new Set<string>();
