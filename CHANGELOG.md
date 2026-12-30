@@ -28,6 +28,7 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ### Fixed
 
+- **Extended List Sort Options:** prevented list rows from briefly bouncing taller when changing or reversing the sort order.
 - **MyAnimeList & Nyaa Links:** raised the title's MAL/Nyaa and edit-mapping icons so they line up better with the title text.
 
 ---

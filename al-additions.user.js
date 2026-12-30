@@ -17321,6 +17321,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		const debugLog = (...args) => opts?.debugLog?.(...args);
 		ctx.onRoute(USER_LIST_RE, (rc) => {
 			if (!isEnabled()) return;
+			rc.addStyle?.(".medialist.list .entry.row,.medialist.compact .entry.row{transition-property:background-color,color,box-shadow,opacity}");
 			const pageWin = getPageWin();
 			const pageArrayCtor = pageWin?.Array && pageWin.Array !== Array ? pageWin.Array : Array;
 			const requestedExtras = new Set();

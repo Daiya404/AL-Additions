@@ -383,6 +383,14 @@ describe('listSort: Route Matching & Vue Integration', () => {
       timeout: (fn: () => void) => {
         fn();
         return () => {};
+      },
+      addStyle: (css: string) => {
+        const style = document.createElement('style');
+        style.textContent = css;
+        document.head.appendChild(style);
+        const remove = () => style.remove();
+        cleanups.push(remove);
+        return remove;
       }
     };
 
@@ -503,6 +511,22 @@ describe('listSort: Route Matching & Vue Integration', () => {
 
     h.disposeFeature();
     expect(document.querySelector('.list-sort-direction')).toBeNull();
+  });
+
+  it('scopes .entry.row transitions away from padding-bottom while active and cleans up on disable', () => {
+    const h = createVueListHarness({ initialSort: 'title' });
+    setupListSort(h.ctx);
+
+    const getRowFixStyles = () =>
+      Array.from(document.querySelectorAll('style')).filter((s) =>
+        (s.textContent || '').includes(
+          '.medialist.list .entry.row,.medialist.compact .entry.row{transition-property:background-color,color,box-shadow,opacity}'
+        )
+      );
+    expect(getRowFixStyles()).toHaveLength(1);
+
+    h.disposeFeature();
+    expect(getRowFixStyles()).toHaveLength(0);
   });
 
   it('composes cleanly with fuzzySearch filteredEntries hook on the same list-section', () => {
