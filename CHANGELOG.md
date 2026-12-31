@@ -6,6 +6,14 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **AniList Fast Load:** fixed **Skip Off-Screen List & Feed Rows** leaving anime/manga lists stretched after zooming in Firefox-based browsers, dropping hovered **Relations** cards out of their row, clipping search hover popups, and misplacing review vote badges.
+
+---
+
 ## 0.11.0
 
 ### Added

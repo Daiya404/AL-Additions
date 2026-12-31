@@ -2654,12 +2654,11 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
       }
     });
 
-    it('exempts hero cover, avatar, and logo images from lazy loading and adds all 6 row-skipping selectors', () => {
+    it('exempts hero cover, avatar, and logo images from lazy loading and excludes unsafe row-skipping selectors', () => {
       document.body.innerHTML = `
         <div class="nav"><div class="logo"><img loading="lazy" decoding="async" alt="logo"></div></div>
         <div class="cover-wrap"><img class="cover" loading="lazy" decoding="async" alt="cover"></div>
         <div class="banner-content"><img class="avatar" loading="lazy" decoding="async" alt="avatar"></div>
-        <div class="results"><div class="media-card"><img class="image" alt="card"></div></div>
       `;
 
       const undoLazy = installLazyMedia();
@@ -2681,20 +2680,42 @@ describe('FastLoad: GraphQL Performance & Cache Engine', () => {
 
         const styles = Array.from(document.querySelectorAll('style')).map((s) => s.textContent || '');
         const sheet = styles.find((txt) => txt.includes('content-visibility: auto')) || '';
-        for (const sel of [
-          '.results .media-card',
-          '.favourites-wrap .favourite',
-          '.media-preview-card',
-          '.role-card',
-          '.recommendation-card',
-          '.review-card'
-        ]) {
+        for (const sel of ['.favourites-wrap .favourite', '.role-card', '.recommendation-card']) {
           expect(sheet, `missing selector ${sel}`).toContain(sel);
+        }
+        for (const unsafe of ['.media-preview-card', '.results .media-card', '.review-card']) {
+          expect(sheet, `unsafe selector ${unsafe} should be excluded`).not.toContain(unsafe);
         }
       } finally {
         undoRows();
         undoLazy();
         document.body.innerHTML = '';
+      }
+    });
+
+    it('temporarily disables row skipping via data-alfast-reflow on zoom/width resize and cleans up', async () => {
+      vi.useFakeTimers();
+      const origDpr = window.devicePixelRatio;
+      const undoRows = installRowSkipping();
+      try {
+        expect(document.documentElement.dataset.alfastReflow).toBeUndefined();
+        Object.defineProperty(window, 'devicePixelRatio', { value: origDpr + 0.5, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        expect(document.documentElement.dataset.alfastReflow).toBe('1');
+
+        await vi.advanceTimersByTimeAsync(210);
+        expect(document.documentElement.dataset.alfastReflow).toBeUndefined();
+
+        // Also clear attribute immediately if disposed mid-reflow.
+        Object.defineProperty(window, 'devicePixelRatio', { value: origDpr + 1, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        expect(document.documentElement.dataset.alfastReflow).toBe('1');
+        undoRows();
+        expect(document.documentElement.dataset.alfastReflow).toBeUndefined();
+      } finally {
+        Object.defineProperty(window, 'devicePixelRatio', { value: origDpr, configurable: true });
+        undoRows();
+        vi.useRealTimers();
       }
     });
   });
