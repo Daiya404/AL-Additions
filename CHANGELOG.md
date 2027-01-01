@@ -6,7 +6,7 @@ Each version groups changes under **Added**, **Changed** and **Fixed**. Larger r
 
 ---
 
-## Unreleased
+## 0.11.1
 
 ### Fixed
 
