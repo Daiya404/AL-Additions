@@ -4,7 +4,7 @@ AL Additions is a userscript that adds practical tools to [AniList](https://anil
 
 | Project detail | Information                                                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Version**    | 0.11.0 ([changelog](./CHANGELOG.md))                                                                                            |
+| **Version**    | 0.11.1 ([changelog](./CHANGELOG.md))                                                                                            |
 | **License**    | [GPL-3.0-or-later](./LICENSE)                                                                                                   |
 | **Author**     | [Daiya](https://github.com/Daiya404)                                                                                            |
 | **Install**    | [GitHub userscript](https://raw.githubusercontent.com/Daiya404/AL-Additions/main/al-additions.user.js)                          |

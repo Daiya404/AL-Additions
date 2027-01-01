@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AL Additions
 // @namespace    daiya.al-additions-v3
-// @version      0.11.0
+// @version      0.11.1
 // @author       Daiya
 // @description  A userscript that adds extra tools to AniList, including a one-way AniList → MyAnimeList sync, a score and progress editor, airing indicators, OP/ED songs and quick links to other sites.
 // @license      GPL-3.0-or-later
@@ -11378,15 +11378,7 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			h: 160
 		},
 		{
-			selector: ".results .media-card",
-			h: 260
-		},
-		{
 			selector: ".favourites-wrap .favourite",
-			h: 115
-		},
-		{
-			selector: ".media-preview-card",
 			h: 115
 		},
 		{
@@ -11396,10 +11388,6 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		{
 			selector: ".recommendation-card",
 			h: 180
-		},
-		{
-			selector: ".review-card",
-			h: 120
 		}
 	];
 	function injectCSS(text) {
@@ -11425,13 +11413,13 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 	function installRowSkipping(deps) {
 		let disposed = false;
 		const cssText = `@supports (content-visibility: auto) and (contain-intrinsic-height: auto 1px) { ${ROW_GROUPS.map(({ selector, h }, i) => `
-        ${selector} {
+        :root:not([data-alfast-reflow]) ${selector} {
             content-visibility: auto;
             contain-intrinsic-height: auto var(--alfast-h${i}, ${h}px);
             overflow-clip-margin: 16px;
         }
-        ${selector}:hover,
-        ${selector}:focus-within {
+        :root:not([data-alfast-reflow]) ${selector}:hover,
+        :root:not([data-alfast-reflow]) ${selector}:focus-within {
             content-visibility: visible;
         }`).join("\n")} }`;
 		const removeStyle = deps?.addStyle ? deps.addStyle(cssText) : injectCSS(cssText);
@@ -11486,9 +11474,31 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 		if (doc.readyState !== "loading") schedule();
 		else listenerCleanups.push(addListener(doc, "DOMContentLoaded", schedule, { once: true }));
 		listenerCleanups.push(addListener(win, "load", schedule, { once: true }));
+		let lastWidth = win.innerWidth;
+		let lastDpr = win.devicePixelRatio;
+		let reflowTimer = 0;
+		const clearReflow = () => {
+			attempt(() => {
+				delete doc.documentElement?.dataset?.alfastReflow;
+			});
+		};
 		const onResize = () => {
 			clearTimeout(resizeTimer);
 			if (disposed) return;
+			if (win.innerWidth !== lastWidth || win.devicePixelRatio !== lastDpr) {
+				lastWidth = win.innerWidth;
+				lastDpr = win.devicePixelRatio;
+				attempt(() => {
+					if (doc.documentElement?.dataset) doc.documentElement.dataset.alfastReflow = "1";
+				});
+				clearTimeout(reflowTimer);
+				reflowTimer = setTimeout(() => {
+					reflowTimer = 0;
+					if (disposed) return;
+					attempt(() => void doc.documentElement?.offsetHeight);
+					clearReflow();
+				}, 200);
+			}
 			resizeTimer = setTimeout(() => {
 				resizeTimer = 0;
 				if (disposed) return;
@@ -11504,6 +11514,9 @@ mutation ($id: Int!, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
 			timers = [];
 			clearTimeout(resizeTimer);
 			resizeTimer = 0;
+			clearTimeout(reflowTimer);
+			reflowTimer = 0;
+			clearReflow();
 			const navIdx = navListeners.indexOf(schedule);
 			if (navIdx >= 0) navListeners.splice(navIdx, 1);
 			for (const unsub of listenerCleanups) attempt(unsub);
