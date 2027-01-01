@@ -209,16 +209,15 @@ export function installLazyMedia(deps?: {
 }
 
 /** Selector and fallback intrinsic height (px) for off-screen `content-visibility` groups. */
+// Exclude `.media-preview-card` (inline-grid baseline shift + overhanging hover popup),
+// `.results .media-card` (overhanging `.hover-data` popup), and `.review-card` (external `.votes` offsetParent).
 const ROW_GROUPS = [
   { selector: '.medialist .entry.row', h: 56 },
   { selector: '.medialist .entry-card', h: 220 },
   { selector: '.activity-entry', h: 160 },
-  { selector: '.results .media-card', h: 260 },
   { selector: '.favourites-wrap .favourite', h: 115 },
-  { selector: '.media-preview-card', h: 115 },
   { selector: '.role-card', h: 80 },
-  { selector: '.recommendation-card', h: 180 },
-  { selector: '.review-card', h: 120 }
+  { selector: '.recommendation-card', h: 180 }
 ];
 
 function injectCSS(text: string): CleanupFn {
@@ -256,13 +255,13 @@ export function installRowSkipping(deps?: {
   let disposed = false;
   const rules = ROW_GROUPS.map(
     ({ selector, h }, i) => `
-        ${selector} {
+        :root:not([data-alfast-reflow]) ${selector} {
             content-visibility: auto;
             contain-intrinsic-height: auto var(--alfast-h${i}, ${h}px);
             overflow-clip-margin: 16px;
         }
-        ${selector}:hover,
-        ${selector}:focus-within {
+        :root:not([data-alfast-reflow]) ${selector}:hover,
+        :root:not([data-alfast-reflow]) ${selector}:focus-within {
             content-visibility: visible;
         }`
   ).join('\n');
@@ -331,9 +330,35 @@ export function installRowSkipping(deps?: {
   else listenerCleanups.push(addListener(doc, 'DOMContentLoaded', schedule, { once: true }));
   listenerCleanups.push(addListener(win, 'load', schedule, { once: true }));
 
+  let lastWidth = win.innerWidth;
+  let lastDpr = win.devicePixelRatio;
+  let reflowTimer: any = 0;
+
+  const clearReflow = () => {
+    attempt(() => {
+      delete doc.documentElement?.dataset?.alfastReflow;
+    });
+  };
+
   const onResize = () => {
     clearTimeout(resizeTimer);
     if (disposed) return;
+    if (win.innerWidth !== lastWidth || win.devicePixelRatio !== lastDpr) {
+      lastWidth = win.innerWidth;
+      lastDpr = win.devicePixelRatio;
+      // Temporarily disable `content-visibility: auto` across zoom/width changes so Gecko
+      // discards cached inline widths instead of keeping rows stretched after zooming back in.
+      attempt(() => {
+        if (doc.documentElement?.dataset) doc.documentElement.dataset.alfastReflow = '1';
+      });
+      clearTimeout(reflowTimer);
+      reflowTimer = setTimeout(() => {
+        reflowTimer = 0;
+        if (disposed) return;
+        attempt(() => void doc.documentElement?.offsetHeight);
+        clearReflow();
+      }, 200);
+    }
     resizeTimer = setTimeout(() => {
       resizeTimer = 0;
       if (disposed) return;
@@ -350,6 +375,9 @@ export function installRowSkipping(deps?: {
     timers = [];
     clearTimeout(resizeTimer);
     resizeTimer = 0;
+    clearTimeout(reflowTimer);
+    reflowTimer = 0;
+    clearReflow();
     const navIdx = navListeners.indexOf(schedule);
     if (navIdx >= 0) navListeners.splice(navIdx, 1);
     for (const unsub of listenerCleanups) attempt(unsub);
